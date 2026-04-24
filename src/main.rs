@@ -1,0 +1,266 @@
+use anyhow::{Context, Result};
+use clap::{Parser, ValueEnum};
+use dirs;
+use env_logger;
+use log::{debug, error, info};
+use rustyline::{DefaultEditor, Result as RLResult};
+use std::path::PathBuf;
+
+mod agent;
+mod config;
+mod llm;
+mod tools;
+
+use agent::Agent;
+use config::Config;
+
+/// Cricket - A CLI coding agent for codebase operations
+#[derive(Parser, Debug)]
+#[command(name = "cricket")]
+#[command(author = "Cricket Agent")]
+#[command(version = "0.1.0")]
+#[command(about = "A CLI coding agent that helps you navigate and modify codebases", long_about = None)]
+struct Args {
+    /// Path to the codebase directory (default: current directory)
+    #[arg(short, long, value_name = "DIRECTORY")]
+    path: Option<PathBuf>,
+
+    /// LLM provider to use
+    #[arg(long, value_enum, default_value = "mistral")]
+    provider: Provider,
+
+    /// Model to use
+    #[arg(long, default_value = "mistral-tiny")]
+    model: String,
+
+    /// API key for the LLM provider
+    #[arg(short, long, env = "LLM_API_KEY")]
+    api_key: Option<String>,
+
+    /// API endpoint URL (overrides default for provider)
+    #[arg(long, env = "LLM_API_URL")]
+    api_url: Option<String>,
+
+    /// Maximum tokens in response
+    #[arg(long, default_value_t = 4096)]
+    max_tokens: usize,
+
+    /// Temperature for sampling
+    #[arg(long, default_value_t = 0.7)]
+    temperature: f32,
+
+    /// Enable verbose logging
+    #[arg(short, long)]
+    verbose: bool,
+
+    /// Start in interactive mode (default)
+    #[arg(short, long)]
+    interactive: bool,
+
+    /// Execute a single command and exit
+    #[arg(short, long, value_name = "COMMAND")]
+    command: Option<String>,
+
+    /// List available tools and exit
+    #[arg(long)]
+    list_tools: bool,
+}
+
+#[derive(
+    Copy,
+    Clone,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    ValueEnum,
+    Debug,
+    serde::Serialize,
+    serde::Deserialize,
+)]
+enum Provider {
+    /// Mistral AI API
+    Mistral,
+    /// OpenAI API
+    Openai,
+    /// Anthropic API
+    Anthropic,
+    /// Local Ollama instance
+    Ollama,
+}
+
+impl std::fmt::Display for Provider {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Provider::Mistral => write!(f, "mistral"),
+            Provider::Openai => write!(f, "openai"),
+            Provider::Anthropic => write!(f, "anthropic"),
+            Provider::Ollama => write!(f, "ollama"),
+        }
+    }
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let args = Args::parse();
+
+    // Initialize logging
+    if args.verbose {
+        env_logger::Builder::new()
+            .filter_level(log::LevelFilter::Debug)
+            .init();
+    } else {
+        env_logger::Builder::new()
+            .filter_level(log::LevelFilter::Info)
+            .init();
+    }
+
+    info!("Starting Cricket CLI Agent");
+    debug!("Args: {:?}", args);
+
+    // Build configuration
+    let config = Config {
+        codebase_path: args.path.clone().unwrap_or_else(|| PathBuf::from(".")),
+        provider: args.provider,
+        model: args.model.clone(),
+        api_key: args.api_key.clone(),
+        api_url: args.api_url.clone(),
+        max_tokens: args.max_tokens,
+        temperature: args.temperature,
+        ..Default::default()
+    };
+
+    debug!("Configuration: {:?}", config);
+
+    // Validate configuration
+    config.validate().context("Invalid configuration")?;
+
+    // Initialize LLM client
+    let llm_provider = llm::providers::create_provider(&config)
+        .await
+        .context("Failed to create LLM provider")?;
+
+    // Create agent
+    let mut agent = Agent::new(config.clone(), llm_provider)?;
+
+    // List tools and exit if requested
+    if args.list_tools {
+        println!("Available tools:");
+        for (name, description) in agent.list_tools() {
+            println!("  {}: {}", name, description);
+        }
+        return Ok(());
+    }
+
+    // Handle single command mode
+    if let Some(command) = args.command {
+        info!("Executing command: {}", command);
+        let result = agent.execute_command(&command).await;
+        match result {
+            Ok(response) => println!("{}", response),
+            Err(e) => error!("Command failed: {}", e),
+        }
+        return Ok(());
+    }
+    let interactive = args.interactive || args.command.is_none();
+    // Interactive mode
+    if interactive {
+        run_interactive_mode(&mut agent).await?;
+    }
+
+    Ok(())
+}
+
+async fn run_interactive_mode(agent: &mut Agent) -> Result<()> {
+    info!("Starting interactive mode. Type 'exit', 'quit', or 'q' to exit.");
+    info!("Type 'help' for available commands.");
+
+    let mut rl = DefaultEditor::new()?;
+    let history_file = dirs::home_dir()
+        .map(|p| p.join(".cricket_history"))
+        .unwrap_or_else(|| PathBuf::from(".cricket_history"));
+
+    if rl.load_history(&history_file).is_err() {
+        debug!("No history file found, starting fresh");
+    }
+
+    loop {
+        let prompt = format!("{} > ", agent.config().codebase_path.display());
+        let readline = rl.readline(&prompt);
+
+        match readline {
+            RLResult::Ok(line) => {
+                rl.add_history_entry(line.as_str())?;
+                rl.save_history(&history_file)?;
+
+                if line.trim().is_empty() {
+                    continue;
+                }
+
+                match line.trim() {
+                    "exit" | "quit" | "q" => {
+                        info!("Goodbye!");
+                        break;
+                    }
+                    "help" | "?" => {
+                        print_help();
+                        continue;
+                    }
+                    "clear" | "cls" => {
+                        // Clear screen - simple approach
+                        println!("\x1bc");
+                        continue;
+                    }
+                    "tools" | "list-tools" => {
+                        println!("Available tools:");
+                        for (name, description) in agent.list_tools() {
+                            println!("  {}: {}", name, description);
+                        }
+                        continue;
+                    }
+                    _ => {}
+                }
+
+                // Process the command
+                let response = agent.execute_command(&line).await;
+                match response {
+                    Ok(output) => {
+                        println!("{}", output);
+                    }
+                    Err(e) => {
+                        error!("Error: {}", e);
+                    }
+                }
+            }
+            RLResult::Err(e) => {
+                error!("Readline error: {}", e);
+                break;
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn print_help() {
+    println!("Cricket CLI Agent - Interactive Mode");
+    println!();
+    println!("Commands:");
+    println!("  help, ?          - Show this help message");
+    println!("  exit, quit, q    - Exit the agent");
+    println!("  clear, cls       - Clear the screen");
+    println!("  tools            - List available tools");
+    println!("  <command>        - Execute a command or natural language request");
+    println!();
+    println!("Tool Usage:");
+    println!("  Use natural language to request operations:");
+    println!("    - 'read src/main.rs'");
+    println!("    - 'search for TODO comments'");
+    println!("    - 'run git status'");
+    println!("    - 'list files in src/'");
+    println!("  Or use explicit tool calls:");
+    println!("    - 'read_file(path=\"src/main.rs\")'");
+    println!("    - 'grep(pattern=\"TODO\", path=\"src/\")'");
+    println!("    - 'bash(command=\"git status\")'");
+    println!();
+}
