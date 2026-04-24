@@ -1,0 +1,595 @@
+use anyhow::{Context, Result};
+use async_trait::async_trait;
+use log::{debug, error};
+use reqwest::Client;
+use serde_json::{json, Value};
+use std::sync::Arc;
+use std::time::Duration;
+
+use crate::config::Config;
+use crate::Provider;
+
+use super::{LLMRequest, LLMResponse, Usage};
+
+/// Trait for LLM providers
+#[async_trait]
+pub trait LLMProvider: Send + Sync {
+    /// Send a request to the LLM and get a response
+    async fn chat(&self, request: LLMRequest) -> Result<LLMResponse>;
+
+    /// Get the provider name
+    fn name(&self) -> &str;
+
+    /// Check if the provider is available
+    async fn is_available(&self) -> bool;
+}
+
+/// Mistral AI provider
+#[derive(Debug, Clone)]
+pub struct MistralProvider {
+    client: Client,
+    config: Config,
+}
+
+#[async_trait]
+impl LLMProvider for MistralProvider {
+    async fn chat(&self, request: LLMRequest) -> Result<LLMResponse> {
+        let url = self.config.get_api_url();
+
+        // Convert messages to Mistral format
+        let messages: Vec<Value> = request
+            .messages
+            .iter()
+            .map(|m| {
+                json!({
+                    "role": m.role,
+                    "content": m.content
+                })
+            })
+            .collect();
+
+        let payload = json!({
+            "model": request.model,
+            "messages": messages,
+            "max_tokens": request.max_tokens,
+            "temperature": request.temperature,
+            "stream": request.stream
+        });
+
+        debug!("Sending request to Mistral API: {}", url);
+
+        let mut req_builder = self.client.post(&url);
+        for (key, value) in self.config.get_headers() {
+            req_builder = req_builder.header(key, value);
+        }
+
+        let response = req_builder
+            .json(&payload)
+            .timeout(Duration::from_secs(self.config.timeout))
+            .send()
+            .await
+            .context("Failed to send request to Mistral API")?;
+
+        let status = response.status();
+        let body = response
+            .text()
+            .await
+            .context("Failed to read response from Mistral API")?;
+
+        if !status.is_success() {
+            error!("Mistral API error: {} - {}", status, body);
+            return Err(anyhow::anyhow!(
+                "API error: {} - {}",
+                status,
+                truncate_string(&body, 200)
+            ));
+        }
+
+        let json: Value = serde_json::from_str(&body)
+            .context("Failed to parse Mistral API response")?;
+
+        parse_mistral_response(&json, &request)
+    }
+
+    fn name(&self) -> &str {
+        "mistral"
+    }
+
+    async fn is_available(&self) -> bool {
+        // Check if we have API key and can reach the endpoint
+        if self.config.api_key.is_none() && self.config.provider != Provider::Ollama {
+            return false;
+        }
+
+        // Simple ping test - skip for now, just check config
+        true
+    }
+}
+
+/// OpenAI provider
+#[derive(Debug, Clone)]
+pub struct OpenAIProvider {
+    client: Client,
+    config: Config,
+}
+
+#[async_trait]
+impl LLMProvider for OpenAIProvider {
+    async fn chat(&self, request: LLMRequest) -> Result<LLMResponse> {
+        let url = self.config.get_api_url();
+
+        // Convert messages to OpenAI format
+        let messages: Vec<Value> = request
+            .messages
+            .iter()
+            .map(|m| {
+                json!({
+                    "role": m.role,
+                    "content": m.content
+                })
+            })
+            .collect();
+
+        let payload = json!({
+            "model": request.model,
+            "messages": messages,
+            "max_tokens": request.max_tokens,
+            "temperature": request.temperature,
+            "stream": request.stream
+        });
+
+        debug!("Sending request to OpenAI API: {}", url);
+
+        let mut req_builder = self.client.post(&url);
+        for (key, value) in self.config.get_headers() {
+            req_builder = req_builder.header(key, value);
+        }
+
+        let response = req_builder
+            .json(&payload)
+            .timeout(Duration::from_secs(self.config.timeout))
+            .send()
+            .await
+            .context("Failed to send request to OpenAI API")?;
+
+        let status = response.status();
+        let body = response
+            .text()
+            .await
+            .context("Failed to read response from OpenAI API")?;
+
+        if !status.is_success() {
+            error!("OpenAI API error: {} - {}", status, body);
+            return Err(anyhow::anyhow!(
+                "API error: {} - {}",
+                status,
+                truncate_string(&body, 200)
+            ));
+        }
+
+        let json: Value = serde_json::from_str(&body)
+            .context("Failed to parse OpenAI API response")?;
+
+        parse_openai_response(&json, &request)
+    }
+
+    fn name(&self) -> &str {
+        "openai"
+    }
+
+    async fn is_available(&self) -> bool {
+        self.config.api_key.is_some()
+    }
+}
+
+/// Anthropic provider
+#[derive(Debug, Clone)]
+pub struct AnthropicProvider {
+    client: Client,
+    config: Config,
+}
+
+#[async_trait]
+impl LLMProvider for AnthropicProvider {
+    async fn chat(&self, request: LLMRequest) -> Result<LLMResponse> {
+        let url = self.config.get_api_url();
+
+        // Anthropic uses a different message format
+        // Convert messages: system message goes to system field, others to messages array
+        let mut system_content = String::new();
+        let mut messages: Vec<Value> = Vec::new();
+
+        for msg in &request.messages {
+            match msg.role.as_str() {
+                "system" => {
+                    system_content = msg.content.clone();
+                }
+                _ => {
+                    messages.push(json!({
+                        "role": msg.role,
+                        "content": msg.content
+                    }));
+                }
+            }
+        }
+
+        let payload = json!({
+            "model": request.model,
+            "system": system_content,
+            "messages": messages,
+            "max_tokens": request.max_tokens,
+            "temperature": request.temperature,
+            "stream": request.stream
+        });
+
+        debug!("Sending request to Anthropic API: {}", url);
+
+        let mut req_builder = self.client.post(&url);
+        for (key, value) in self.config.get_headers() {
+            req_builder = req_builder.header(key, value);
+        }
+
+        let response = req_builder
+            .json(&payload)
+            .timeout(Duration::from_secs(self.config.timeout))
+            .send()
+            .await
+            .context("Failed to send request to Anthropic API")?;
+
+        let status = response.status();
+        let body = response
+            .text()
+            .await
+            .context("Failed to read response from Anthropic API")?;
+
+        if !status.is_success() {
+            error!("Anthropic API error: {} - {}", status, body);
+            return Err(anyhow::anyhow!(
+                "API error: {} - {}",
+                status,
+                truncate_string(&body, 200)
+            ));
+        }
+
+        let json: Value = serde_json::from_str(&body)
+            .context("Failed to parse Anthropic API response")?;
+
+        parse_anthropic_response(&json, &request)
+    }
+
+    fn name(&self) -> &str {
+        "anthropic"
+    }
+
+    async fn is_available(&self) -> bool {
+        self.config.api_key.is_some()
+    }
+}
+
+/// Ollama provider (local)
+#[derive(Debug, Clone)]
+pub struct OllamaProvider {
+    client: Client,
+    config: Config,
+}
+
+#[async_trait]
+impl LLMProvider for OllamaProvider {
+    async fn chat(&self, request: LLMRequest) -> Result<LLMResponse> {
+        let url = self.config.get_api_url();
+
+        // Ollama format is similar to OpenAI
+        let messages: Vec<Value> = request
+            .messages
+            .iter()
+            .map(|m| {
+                json!({
+                    "role": m.role,
+                    "content": m.content
+                })
+            })
+            .collect();
+
+        let payload = json!({
+            "model": request.model,
+            "messages": messages,
+            "options": {
+                "temperature": request.temperature,
+                "num_predict": request.max_tokens
+            },
+            "stream": request.stream
+        });
+
+        debug!("Sending request to Ollama API: {}", url);
+
+        let mut req_builder = self.client.post(&url);
+        // Ollama doesn't typically need auth
+        req_builder = req_builder.header("Content-Type", "application/json");
+
+        let response = req_builder
+            .json(&payload)
+            .timeout(Duration::from_secs(self.config.timeout * 2)) // Ollama can be slower
+            .send()
+            .await
+            .context("Failed to send request to Ollama API")?;
+
+        let status = response.status();
+        let body = response
+            .text()
+            .await
+            .context("Failed to read response from Ollama API")?;
+
+        if !status.is_success() {
+            error!("Ollama API error: {} - {}", status, body);
+            return Err(anyhow::anyhow!(
+                "API error: {} - {}",
+                status,
+                truncate_string(&body, 200)
+            ));
+        }
+
+        let json: Value = serde_json::from_str(&body)
+            .context("Failed to parse Ollama API response")?;
+
+        parse_ollama_response(&json, &request)
+    }
+
+    fn name(&self) -> &str {
+        "ollama"
+    }
+
+    async fn is_available(&self) -> bool {
+        // Ollama typically runs locally without API key
+        true
+    }
+}
+
+/// Create a provider based on configuration
+pub async fn create_provider(config: &Config) -> Result<Arc<dyn LLMProvider>> {
+    let client = Client::builder()
+        .timeout(Duration::from_secs(config.timeout))
+        .build()
+        .context("Failed to create HTTP client")?;
+
+    let provider = match config.provider {
+        Provider::Mistral => {
+            let p = MistralProvider {
+                client: client.clone(),
+                config: config.clone(),
+            };
+            Arc::new(p) as Arc<dyn LLMProvider>
+        }
+        Provider::Openai => {
+            let p = OpenAIProvider {
+                client: client.clone(),
+                config: config.clone(),
+            };
+            Arc::new(p) as Arc<dyn LLMProvider>
+        }
+        Provider::Anthropic => {
+            let p = AnthropicProvider {
+                client: client.clone(),
+                config: config.clone(),
+            };
+            Arc::new(p) as Arc<dyn LLMProvider>
+        }
+        Provider::Ollama => {
+            let p = OllamaProvider {
+                client: client.clone(),
+                config: config.clone(),
+            };
+            Arc::new(p) as Arc<dyn LLMProvider>
+        }
+    };
+
+    Ok(provider)
+}
+
+/// Parse Mistral API response
+fn parse_mistral_response(json: &Value, _request: &LLMRequest) -> Result<LLMResponse> {
+    let choices = json
+        .get("choices")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| anyhow::anyhow!("Invalid Mistral response: missing choices"))?;
+
+    let first_choice = choices
+        .first()
+        .ok_or_else(|| anyhow::anyhow!("Invalid Mistral response: no choices"))?;
+
+    let message = first_choice
+        .get("message")
+        .and_then(|v| v.as_object())
+        .ok_or_else(|| anyhow::anyhow!("Invalid Mistral response: missing message"))?;
+
+    let content = message
+        .get("content")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+
+    let finish_reason = first_choice
+        .get("finish_reason")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+
+    let usage = json.get("usage").and_then(|u| {
+        Some(Usage {
+            prompt_tokens: u.get("prompt_tokens")?.as_u64()? as usize,
+            completion_tokens: u.get("completion_tokens")?.as_u64()? as usize,
+            total_tokens: u.get("total_tokens")?.as_u64()? as usize,
+        })
+    });
+
+    let model = json
+        .get("model")
+        .and_then(|v| v.as_str())
+        .unwrap_or("unknown")
+        .to_string();
+
+    Ok(LLMResponse {
+        content,
+        model,
+        finish_reason,
+        usage,
+    })
+}
+
+/// Parse OpenAI API response
+fn parse_openai_response(json: &Value, _request: &LLMRequest) -> Result<LLMResponse> {
+    let choices = json
+        .get("choices")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| anyhow::anyhow!("Invalid OpenAI response: missing choices"))?;
+
+    let first_choice = choices
+        .first()
+        .ok_or_else(|| anyhow::anyhow!("Invalid OpenAI response: no choices"))?;
+
+    let message = first_choice
+        .get("message")
+        .and_then(|v| v.as_object())
+        .ok_or_else(|| anyhow::anyhow!("Invalid OpenAI response: missing message"))?;
+
+    let content = message
+        .get("content")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+
+    let finish_reason = first_choice
+        .get("finish_reason")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+
+    let usage = json.get("usage").and_then(|u| {
+        Some(Usage {
+            prompt_tokens: u.get("prompt_tokens")?.as_u64()? as usize,
+            completion_tokens: u.get("completion_tokens")?.as_u64()? as usize,
+            total_tokens: u.get("total_tokens")?.as_u64()? as usize,
+        })
+    });
+
+    let model = json
+        .get("model")
+        .and_then(|v| v.as_str())
+        .unwrap_or("unknown")
+        .to_string();
+
+    Ok(LLMResponse {
+        content,
+        model,
+        finish_reason,
+        usage,
+    })
+}
+
+/// Parse Anthropic API response
+fn parse_anthropic_response(json: &Value, _request: &LLMRequest) -> Result<LLMResponse> {
+    // Anthropic returns content directly or in a message
+    let content = if let Some(content) = json.get("content").and_then(|v| v.as_array()) {
+        content
+            .iter()
+            .filter_map(|v| {
+                if v.get("type").and_then(|t| t.as_str()) == Some("text") {
+                    v.get("text").and_then(|t| t.as_str())
+                } else {
+                    None
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("")
+    } else if let Some(content) = json.get("content").and_then(|v| v.as_str()) {
+        content.to_string()
+    } else {
+        // Try to get from first message
+        if let Some(messages) = json.get("messages").and_then(|m| m.as_array()) {
+            if let Some(last_msg) = messages.last() {
+                if let Some(content_val) = last_msg.get("content") {
+                    if let Some(content_str) = content_val.as_str() {
+                        content_str.to_string()
+                    } else {
+                        String::new()
+                    }
+                } else {
+                    String::new()
+                }
+            } else {
+                String::new()
+            }
+        } else {
+            String::new()
+        }
+    };
+
+    let finish_reason = json
+        .get("stop_reason")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+
+    // Anthropic doesn't return usage in the same format
+    let usage = None;
+
+    let model = json
+        .get("model")
+        .and_then(|v| v.as_str())
+        .unwrap_or("unknown")
+        .to_string();
+
+    Ok(LLMResponse {
+        content,
+        model,
+        finish_reason,
+        usage,
+    })
+}
+
+/// Parse Ollama API response
+fn parse_ollama_response(json: &Value, _request: &LLMRequest) -> Result<LLMResponse> {
+    let message = json
+        .get("message")
+        .and_then(|v| v.as_object())
+        .ok_or_else(|| anyhow::anyhow!("Invalid Ollama response: missing message"))?;
+
+    let content = message
+        .get("content")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+
+    let finish_reason = if json.get("done").and_then(|v| v.as_bool()).unwrap_or(false) {
+        Some("stop".to_string())
+    } else {
+        None
+    };
+
+    // Ollama doesn't always return usage info
+    let usage = None;
+
+    let model = json
+        .get("model")
+        .and_then(|v| v.as_str())
+        .unwrap_or("unknown")
+        .to_string();
+
+    Ok(LLMResponse {
+        content,
+        model,
+        finish_reason,
+        usage,
+    })
+}
+
+/// Truncate a string to a maximum length
+fn truncate_string(s: &str, max_len: usize) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    if chars.len() <= max_len {
+        s.to_string()
+    } else {
+        let mut result = String::new();
+        for c in chars.into_iter().take(max_len - 3) {
+            result.push(c);
+        }
+        result.push_str("...");
+        result
+    }
+}
