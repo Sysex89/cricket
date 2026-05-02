@@ -18,9 +18,11 @@ pub trait LLMProvider: Send + Sync {
     async fn chat(&self, request: LLMRequest) -> Result<LLMResponse>;
 
     /// Get the provider name
+    #[allow(dead_code)]
     fn name(&self) -> &str;
 
     /// Check if the provider is available
+    #[allow(dead_code)]
     async fn is_available(&self) -> bool;
 }
 
@@ -266,6 +268,158 @@ impl LLMProvider for AnthropicProvider {
     }
 }
 
+/// Qwen provider
+#[derive(Debug, Clone)]
+pub struct QwenProvider {
+    client: Client,
+    config: Config,
+}
+
+#[async_trait]
+impl LLMProvider for QwenProvider {
+    async fn chat(&self, request: LLMRequest) -> Result<LLMResponse> {
+        let url = self.config.get_api_url();
+
+        // Qwen uses OpenAI-compatible format
+        let messages: Vec<Value> = request
+            .messages
+            .iter()
+            .map(|m| {
+                json!({
+                    "role": m.role,
+                    "content": m.content
+                })
+            })
+            .collect();
+
+        let payload = json!({
+            "model": request.model,
+            "messages": messages,
+            "max_tokens": request.max_tokens,
+            "temperature": request.temperature,
+            "stream": request.stream
+        });
+
+        debug!("Sending request to Qwen API: {}", url);
+
+        let mut req_builder = self.client.post(&url);
+        for (key, value) in self.config.get_headers() {
+            req_builder = req_builder.header(key, value);
+        }
+
+        let response = req_builder
+            .json(&payload)
+            .timeout(Duration::from_secs(self.config.timeout))
+            .send()
+            .await
+            .context("Failed to send request to Qwen API")?;
+
+        let status = response.status();
+        let body = response
+            .text()
+            .await
+            .context("Failed to read response from Qwen API")?;
+
+        if !status.is_success() {
+            error!("Qwen API error: {} - {}", status, body);
+            return Err(anyhow::anyhow!(
+                "API error: {} - {}",
+                status,
+                truncate_string(&body, 200)
+            ));
+        }
+
+        let json: Value = serde_json::from_str(&body)
+            .context("Failed to parse Qwen API response")?;
+
+        parse_qwen_response(&json, &request)
+    }
+
+    fn name(&self) -> &str {
+        "qwen"
+    }
+
+    async fn is_available(&self) -> bool {
+        self.config.api_key.is_some()
+    }
+}
+
+/// Codestral provider
+#[derive(Debug, Clone)]
+pub struct CodestralProvider {
+    client: Client,
+    config: Config,
+}
+
+#[async_trait]
+impl LLMProvider for CodestralProvider {
+    async fn chat(&self, request: LLMRequest) -> Result<LLMResponse> {
+        let url = self.config.get_api_url();
+
+        // Codestral uses OpenAI-compatible format
+        let messages: Vec<Value> = request
+            .messages
+            .iter()
+            .map(|m| {
+                json!({
+                    "role": m.role,
+                    "content": m.content
+                })
+            })
+            .collect();
+
+        let payload = json!({
+            "model": request.model,
+            "messages": messages,
+            "max_tokens": request.max_tokens,
+            "temperature": request.temperature,
+            "stream": request.stream
+        });
+
+        debug!("Sending request to Codestral API: {}", url);
+
+        let mut req_builder = self.client.post(&url);
+        for (key, value) in self.config.get_headers() {
+            req_builder = req_builder.header(key, value);
+        }
+
+        let response = req_builder
+            .json(&payload)
+            .timeout(Duration::from_secs(self.config.timeout))
+            .send()
+            .await
+            .context("Failed to send request to Codestral API")?;
+
+        let status = response.status();
+        let body = response
+            .text()
+            .await
+            .context("Failed to read response from Codestral API")?;
+
+        if !status.is_success() {
+            error!("Codestral API error: {} - {}", status, body);
+            return Err(anyhow::anyhow!(
+                "API error: {} - {}",
+                status,
+                truncate_string(&body, 200)
+            ));
+        }
+
+        let json: Value = serde_json::from_str(&body)
+            .context("Failed to parse Codestral API response")?;
+
+        parse_codestral_response(&json, &request)
+    }
+
+    fn name(&self) -> &str {
+        "codestral"
+    }
+
+    async fn is_available(&self) -> bool {
+        self.config.api_key.is_some()
+    }
+}
+
 /// Ollama provider (local)
 #[derive(Debug, Clone)]
 pub struct OllamaProvider {
@@ -375,6 +529,20 @@ pub async fn create_provider(config: &Config) -> Result<Arc<dyn LLMProvider>> {
         }
         Provider::Ollama => {
             let p = OllamaProvider {
+                client: client.clone(),
+                config: config.clone(),
+            };
+            Arc::new(p) as Arc<dyn LLMProvider>
+        }
+        Provider::Qwen => {
+            let p = QwenProvider {
+                client: client.clone(),
+                config: config.clone(),
+            };
+            Arc::new(p) as Arc<dyn LLMProvider>
+        }
+        Provider::Codestral => {
+            let p = CodestralProvider {
                 client: client.clone(),
                 config: config.clone(),
             };
@@ -564,6 +732,104 @@ fn parse_ollama_response(json: &Value, _request: &LLMRequest) -> Result<LLMRespo
 
     // Ollama doesn't always return usage info
     let usage = None;
+
+    let model = json
+        .get("model")
+        .and_then(|v| v.as_str())
+        .unwrap_or("unknown")
+        .to_string();
+
+    Ok(LLMResponse {
+        content,
+        model,
+        finish_reason,
+        usage,
+    })
+}
+
+/// Parse Qwen API response (OpenAI-compatible format)
+fn parse_qwen_response(json: &Value, _request: &LLMRequest) -> Result<LLMResponse> {
+    let choices = json
+        .get("choices")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| anyhow::anyhow!("Invalid Qwen response: missing choices"))?;
+
+    let first_choice = choices
+        .first()
+        .ok_or_else(|| anyhow::anyhow!("Invalid Qwen response: no choices"))?;
+
+    let message = first_choice
+        .get("message")
+        .and_then(|v| v.as_object())
+        .ok_or_else(|| anyhow::anyhow!("Invalid Qwen response: missing message"))?;
+
+    let content = message
+        .get("content")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+
+    let finish_reason = first_choice
+        .get("finish_reason")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+
+    let usage = json.get("usage").and_then(|u| {
+        Some(Usage {
+            prompt_tokens: u.get("prompt_tokens")?.as_u64()? as usize,
+            completion_tokens: u.get("completion_tokens")?.as_u64()? as usize,
+            total_tokens: u.get("total_tokens")?.as_u64()? as usize,
+        })
+    });
+
+    let model = json
+        .get("model")
+        .and_then(|v| v.as_str())
+        .unwrap_or("unknown")
+        .to_string();
+
+    Ok(LLMResponse {
+        content,
+        model,
+        finish_reason,
+        usage,
+    })
+}
+
+/// Parse Codestral API response (OpenAI-compatible format)
+fn parse_codestral_response(json: &Value, _request: &LLMRequest) -> Result<LLMResponse> {
+    let choices = json
+        .get("choices")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| anyhow::anyhow!("Invalid Codestral response: missing choices"))?;
+
+    let first_choice = choices
+        .first()
+        .ok_or_else(|| anyhow::anyhow!("Invalid Codestral response: no choices"))?;
+
+    let message = first_choice
+        .get("message")
+        .and_then(|v| v.as_object())
+        .ok_or_else(|| anyhow::anyhow!("Invalid Codestral response: missing message"))?;
+
+    let content = message
+        .get("content")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+
+    let finish_reason = first_choice
+        .get("finish_reason")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+
+    let usage = json.get("usage").and_then(|u| {
+        Some(Usage {
+            prompt_tokens: u.get("prompt_tokens")?.as_u64()? as usize,
+            completion_tokens: u.get("completion_tokens")?.as_u64()? as usize,
+            total_tokens: u.get("total_tokens")?.as_u64()? as usize,
+        })
+    });
 
     let model = json
         .get("model")

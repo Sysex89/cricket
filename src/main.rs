@@ -9,6 +9,7 @@ use std::path::PathBuf;
 mod agent;
 mod config;
 mod llm;
+mod repl;
 mod tools;
 
 use agent::Agent;
@@ -64,6 +65,10 @@ struct Args {
     /// List available tools and exit
     #[arg(long)]
     list_tools: bool,
+
+    /// Start in REPL mode (direct LLM chat)
+    #[arg(long)]
+    repl: bool,
 }
 
 #[derive(
@@ -87,6 +92,10 @@ enum Provider {
     Anthropic,
     /// Local Ollama instance
     Ollama,
+    /// Qwen API
+    Qwen,
+    /// Codestral API
+    Codestral,
 }
 
 impl std::fmt::Display for Provider {
@@ -96,6 +105,8 @@ impl std::fmt::Display for Provider {
             Provider::Openai => write!(f, "openai"),
             Provider::Anthropic => write!(f, "anthropic"),
             Provider::Ollama => write!(f, "ollama"),
+            Provider::Qwen => write!(f, "qwen"),
+            Provider::Codestral => write!(f, "codestral"),
         }
     }
 }
@@ -150,6 +161,17 @@ async fn main() -> Result<()> {
             println!("  {}: {}", name, description);
         }
         return Ok(());
+    }
+
+    // REPL mode (direct LLM chat)
+    if args.repl {
+        return repl::run_standalone_repl(
+            Some(args.provider.to_string()),
+            Some(args.model.clone()),
+            args.api_key.clone(),
+            args.api_url.clone(),
+        )
+        .await;
     }
 
     // Handle single command mode

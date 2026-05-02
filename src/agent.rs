@@ -313,15 +313,6 @@ impl Agent {
         tool_registry.register(Arc::new(crate::tools::git_tools::GitCommitTool));
     }
 
-    /// Clear conversation history
-    pub fn clear_history(&mut self) {
-        self.conversation.clear();
-    }
-
-    /// Enable or disable history
-    pub fn set_history_enabled(&mut self, enabled: bool) {
-        self.history_enabled = enabled;
-    }
 }
 
 /// Extract path from input string

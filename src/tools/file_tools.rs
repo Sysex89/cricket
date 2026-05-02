@@ -5,7 +5,6 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::Read;
 use std::path::PathBuf;
-use std::sync::Arc;
 
 use super::Tool;
 
@@ -344,17 +343,4 @@ pub async fn delete_file(path: &str) -> Result<String> {
     Ok(format!("Successfully deleted {}", path.display()))
 }
 
-/// Collection of file-related tools
-#[derive(Debug, Clone)]
-pub struct FileTools;
 
-impl FileTools {
-    pub fn create_tools() -> Vec<Arc<dyn Tool>> {
-        vec![
-            Arc::new(ReadFileTool),
-            Arc::new(WriteFileTool),
-            Arc::new(ListFilesTool),
-            Arc::new(DeleteFileTool),
-        ]
-    }
-}

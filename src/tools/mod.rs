@@ -19,6 +19,7 @@ pub trait Tool: Send + Sync {
     fn description(&self) -> &str;
 
     /// Get the schema of parameters this tool accepts
+    #[allow(dead_code)]
     fn parameters(&self) -> &str;
 
     /// Execute the tool with the given arguments

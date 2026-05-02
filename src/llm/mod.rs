@@ -1,7 +1,5 @@
 pub mod providers;
 
-pub use providers::{create_provider, LLMProvider};
-
 /// Message in a conversation
 #[derive(Debug, Clone)]
 pub struct Message {
@@ -44,16 +42,22 @@ impl Default for LLMRequest {
 #[derive(Debug, Clone)]
 pub struct LLMResponse {
     pub content: String,
+    #[allow(dead_code)]
     pub model: String,
+    #[allow(dead_code)]
     pub finish_reason: Option<String>,
+    #[allow(dead_code)]
     pub usage: Option<Usage>,
 }
 
 /// Token usage information
 #[derive(Debug, Clone)]
 pub struct Usage {
+    #[allow(dead_code)]
     pub prompt_tokens: usize,
+    #[allow(dead_code)]
     pub completion_tokens: usize,
+    #[allow(dead_code)]
     pub total_tokens: usize,
 }
 
@@ -105,16 +109,6 @@ impl Conversation {
         self.messages.clone()
     }
 
-    pub fn clear(&mut self) {
-        // Keep system message if present
-        let system_messages: Vec<_> = self
-            .messages
-            .iter()
-            .filter(|m| m.role == "system")
-            .cloned()
-            .collect();
-        self.messages = system_messages;
-    }
 }
 
 /// Builder for creating LLM requests
@@ -158,11 +152,6 @@ impl RequestBuilder {
         self.request
             .messages
             .push(Message::new("system", content));
-        self
-    }
-
-    pub fn add_user_message(mut self, content: &str) -> Self {
-        self.request.messages.push(Message::new("user", content));
         self
     }
 

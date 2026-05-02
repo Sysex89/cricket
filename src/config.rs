@@ -106,6 +106,16 @@ impl Config {
                     .clone()
                     .unwrap_or_else(|| "http://localhost:11434/api/chat".to_string())
             }
+            Provider::Qwen => {
+                self.api_url
+                    .clone()
+                    .unwrap_or_else(|| "https://api.qwen.ai/v1/chat/completions".to_string())
+            }
+            Provider::Codestral => {
+                self.api_url
+                    .clone()
+                    .unwrap_or_else(|| "https://api.codestral.ai/v1/chat/completions".to_string())
+            }
         }
     }
 
@@ -119,7 +129,7 @@ impl Config {
         // Add authorization if API key is provided
         if let Some(ref api_key) = self.api_key {
             let auth_header = match self.provider {
-                Provider::Mistral | Provider::Openai => {
+                Provider::Mistral | Provider::Openai | Provider::Qwen | Provider::Codestral => {
                     format!("Bearer {}", api_key)
                 }
                 Provider::Anthropic => {
