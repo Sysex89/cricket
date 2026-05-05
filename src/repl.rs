@@ -31,6 +31,7 @@ impl Repl {
             "ollama" => crate::Provider::Ollama,
             "qwen" => crate::Provider::Qwen,
             "codestral" => crate::Provider::Codestral,
+            "openrouter" => crate::Provider::Openrouter,
             _ => {
                 eprintln!("Unknown provider: {}. Using qwen.", provider);
                 crate::Provider::Qwen
@@ -142,6 +143,7 @@ impl Repl {
             crate::Provider::Openai => "openai> ".bright_white().to_string(),
             crate::Provider::Anthropic => "anthropic> ".bright_blue().to_string(),
             crate::Provider::Ollama => "ollama> ".bright_green().to_string(),
+            crate::Provider::Openrouter => "openrouter> ".bright_cyan().to_string(),
         }
     }
 

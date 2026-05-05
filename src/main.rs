@@ -5,10 +5,12 @@ use env_logger;
 use log::{debug, error, info};
 use rustyline::{DefaultEditor, Result as RLResult};
 use std::path::PathBuf;
+use std::fs;
 
 mod agent;
 mod config;
 mod llm;
+mod models;
 mod repl;
 mod tools;
 
@@ -34,8 +36,8 @@ struct Args {
     #[arg(long, default_value = "mistral-tiny")]
     model: String,
 
-    /// API key for the LLM provider
-    #[arg(short, long, env = "LLM_API_KEY")]
+    /// API key for the LLM provider (overrides key files and LLM_API_KEY env var)
+    #[arg(short, long)]
     api_key: Option<String>,
 
     /// API endpoint URL (overrides default for provider)
@@ -78,12 +80,13 @@ struct Args {
     Eq,
     PartialOrd,
     Ord,
+    Hash,
     ValueEnum,
     Debug,
     serde::Serialize,
     serde::Deserialize,
 )]
-enum Provider {
+pub enum Provider {
     /// Mistral AI API
     Mistral,
     /// OpenAI API
@@ -96,6 +99,8 @@ enum Provider {
     Qwen,
     /// Codestral API
     Codestral,
+    /// OpenRouter API (multi-model gateway)
+    Openrouter,
 }
 
 impl std::fmt::Display for Provider {
@@ -107,7 +112,66 @@ impl std::fmt::Display for Provider {
             Provider::Ollama => write!(f, "ollama"),
             Provider::Qwen => write!(f, "qwen"),
             Provider::Codestral => write!(f, "codestral"),
+            Provider::Openrouter => write!(f, "openrouter"),
         }
+    }
+}
+
+/// Read a `key.<provider>` file, returning the trimmed contents if non-empty.
+fn read_provider_key_file(provider: Provider) -> Option<String> {
+    let path = format!("key.{}", provider);
+    fs::read_to_string(&path)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+/// Read the generic `key` file (legacy fallback).
+fn read_generic_key_file() -> Option<String> {
+    fs::read_to_string("key")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+/// Keys loaded for every known provider. Built once at startup so future
+/// routing logic can dispatch to whichever provider it picks.
+#[derive(Debug, Clone, Default)]
+struct ProviderKeys {
+    keys: std::collections::HashMap<Provider, String>,
+}
+
+impl ProviderKeys {
+    /// Load keys for all providers from `key.<provider>` files.
+    fn load_all() -> Self {
+        let mut keys = std::collections::HashMap::new();
+        for p in [
+            Provider::Mistral,
+            Provider::Openai,
+            Provider::Anthropic,
+            Provider::Qwen,
+            Provider::Codestral,
+            Provider::Openrouter,
+        ] {
+            if let Some(k) = read_provider_key_file(p) {
+                keys.insert(p, k);
+            }
+        }
+        ProviderKeys { keys }
+    }
+
+    fn get(&self, provider: Provider) -> Option<&String> {
+        self.keys.get(&provider)
+    }
+
+    fn set(&mut self, provider: Provider, key: String) {
+        self.keys.insert(provider, key);
+    }
+
+    fn loaded_providers(&self) -> Vec<Provider> {
+        let mut v: Vec<_> = self.keys.keys().copied().collect();
+        v.sort();
+        v
     }
 }
 
@@ -129,12 +193,42 @@ async fn main() -> Result<()> {
     info!("Starting Cricket CLI Agent");
     debug!("Args: {:?}", args);
 
-    // Build configuration
+    // Resolve the active model: registry lookup wins, otherwise fall back to
+    // the raw --provider/--model values supplied on the CLI.
+    let (active_provider, active_model_id) = match models::lookup(&args.model) {
+        Some(m) => (m.provider, m.model_id.to_string()),
+        None => (args.provider, args.model.clone()),
+    };
+
+    // Load keys for every provider that has a key.<provider> file. This is
+    // groundwork for cross-provider routing — even unused keys stay loaded.
+    let mut keys = ProviderKeys::load_all();
+
+    // Active-provider overrides: --api-key > LLM_API_KEY > generic `key` file.
+    if let Some(cli_key) = args.api_key.clone() {
+        keys.set(active_provider, cli_key);
+    } else if let Ok(env_key) = std::env::var("LLM_API_KEY") {
+        if !env_key.is_empty() {
+            keys.set(active_provider, env_key);
+        }
+    } else if keys.get(active_provider).is_none() {
+        if let Some(generic) = read_generic_key_file() {
+            keys.set(active_provider, generic);
+        }
+    }
+
+    info!(
+        "Loaded keys for: {:?}; active: {} ({})",
+        keys.loaded_providers(),
+        active_provider,
+        active_model_id
+    );
+
     let config = Config {
         codebase_path: args.path.clone().unwrap_or_else(|| PathBuf::from(".")),
-        provider: args.provider,
-        model: args.model.clone(),
-        api_key: args.api_key.clone(),
+        provider: active_provider,
+        model: active_model_id,
+        api_key: keys.get(active_provider).cloned(),
         api_url: args.api_url.clone(),
         max_tokens: args.max_tokens,
         temperature: args.temperature,

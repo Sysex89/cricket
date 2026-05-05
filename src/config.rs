@@ -116,6 +116,11 @@ impl Config {
                     .clone()
                     .unwrap_or_else(|| "https://api.codestral.ai/v1/chat/completions".to_string())
             }
+            Provider::Openrouter => {
+                self.api_url
+                    .clone()
+                    .unwrap_or_else(|| "https://openrouter.ai/api/v1/chat/completions".to_string())
+            }
         }
     }
 
@@ -129,7 +134,11 @@ impl Config {
         // Add authorization if API key is provided
         if let Some(ref api_key) = self.api_key {
             let auth_header = match self.provider {
-                Provider::Mistral | Provider::Openai | Provider::Qwen | Provider::Codestral => {
+                Provider::Mistral
+                | Provider::Openai
+                | Provider::Qwen
+                | Provider::Codestral
+                | Provider::Openrouter => {
                     format!("Bearer {}", api_key)
                 }
                 Provider::Anthropic => {

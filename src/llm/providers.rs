@@ -420,6 +420,72 @@ impl LLMProvider for CodestralProvider {
     }
 }
 
+/// OpenRouter provider (multi-model gateway, OpenAI-compatible)
+#[derive(Debug, Clone)]
+pub struct OpenRouterProvider {
+    client: Client,
+    config: Config,
+}
+
+#[async_trait]
+impl LLMProvider for OpenRouterProvider {
+    async fn chat(&self, request: LLMRequest) -> Result<LLMResponse> {
+        let url = self.config.get_api_url();
+
+        let messages: Vec<Value> = request
+            .messages
+            .iter()
+            .map(|m| json!({"role": m.role, "content": m.content}))
+            .collect();
+
+        let payload = json!({
+            "model": request.model,
+            "messages": messages,
+            "max_tokens": request.max_tokens,
+            "temperature": request.temperature,
+            "stream": request.stream
+        });
+
+        debug!("Sending request to OpenRouter API: {}", url);
+
+        let mut req_builder = self.client.post(&url);
+        for (key, value) in self.config.get_headers() {
+            req_builder = req_builder.header(key, value);
+        }
+
+        let response = req_builder
+            .json(&payload)
+            .timeout(Duration::from_secs(self.config.timeout))
+            .send()
+            .await
+            .context("Failed to send request to OpenRouter API")?;
+
+        let status = response.status();
+        let body = response
+            .text()
+            .await
+            .context("Failed to read response from OpenRouter API")?;
+
+        if !status.is_success() {
+            error!("OpenRouter API error: {} - {}", status, body);
+            return Err(anyhow::anyhow!("API error: {} - {}", status, truncate_string(&body, 200)));
+        }
+
+        let json: Value = serde_json::from_str(&body)
+            .context("Failed to parse OpenRouter API response")?;
+
+        parse_openai_response(&json, &request)
+    }
+
+    fn name(&self) -> &str {
+        "openrouter"
+    }
+
+    async fn is_available(&self) -> bool {
+        self.config.api_key.is_some()
+    }
+}
+
 /// Ollama provider (local)
 #[derive(Debug, Clone)]
 pub struct OllamaProvider {
@@ -543,6 +609,13 @@ pub async fn create_provider(config: &Config) -> Result<Arc<dyn LLMProvider>> {
         }
         Provider::Codestral => {
             let p = CodestralProvider {
+                client: client.clone(),
+                config: config.clone(),
+            };
+            Arc::new(p) as Arc<dyn LLMProvider>
+        }
+        Provider::Openrouter => {
+            let p = OpenRouterProvider {
                 client: client.clone(),
                 config: config.clone(),
             };
