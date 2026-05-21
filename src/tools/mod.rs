@@ -18,9 +18,10 @@ pub trait Tool: Send + Sync {
     /// Get a description of what the tool does
     fn description(&self) -> &str;
 
-    /// Get the schema of parameters this tool accepts
-    #[allow(dead_code)]
-    fn parameters(&self) -> &str;
+    /// JSON Schema describing the parameters this tool accepts.
+    /// Must be a JSON object with `type`, `properties`, and `required` fields,
+    /// suitable for use as the `parameters` field of an OpenAI-style tool definition.
+    fn parameters(&self) -> Value;
 
     /// Execute the tool with the given arguments
     async fn execute(&self, args: HashMap<String, Value>) -> Result<String>;

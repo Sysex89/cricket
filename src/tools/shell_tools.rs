@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::io::Read;
 use std::process::{Command, Stdio};
 
-use serde_json::Value;
+use serde_json::{json, Value};
 use super::Tool;
 
 /// Tool for executing shell commands
@@ -21,8 +21,16 @@ impl Tool for ShellTool {
         "Execute a shell command"
     }
 
-    fn parameters(&self) -> &str {
-        r#"{"command": "string (required) - Shell command to execute", "timeout": "number (optional, default: 30) - Timeout in seconds", "cwd": "string (optional) - Working directory"}"#
+    fn parameters(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "command": {"type": "string", "description": "Shell command to execute"},
+                "timeout": {"type": "integer", "description": "Timeout in seconds", "default": 30},
+                "cwd": {"type": "string", "description": "Working directory"}
+            },
+            "required": ["command"]
+        })
     }
 
     async fn execute(&self, args: HashMap<String, Value>) -> Result<String> {

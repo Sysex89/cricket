@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
 use async_trait::async_trait;
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::fs;
 use std::io::Read;
@@ -22,8 +22,16 @@ impl Tool for ReadFileTool {
         "Read the content of a file"
     }
 
-    fn parameters(&self) -> &str {
-        r#"{"path": "string (required) - Path to the file", "offset": "number (optional, default: 0) - Line number to start from", "limit": "number (optional, default: null) - Maximum number of lines to read"}"#
+    fn parameters(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "Path to the file to read"},
+                "offset": {"type": "integer", "description": "Line number to start from (0-indexed)", "default": 0},
+                "limit": {"type": "integer", "description": "Maximum number of lines to read"}
+            },
+            "required": ["path"]
+        })
     }
 
     async fn execute(&self, args: HashMap<String, Value>) -> Result<String> {
@@ -61,8 +69,16 @@ impl Tool for WriteFileTool {
         "Write content to a file"
     }
 
-    fn parameters(&self) -> &str {
-        r#"{"path": "string (required) - Path to the file", "content": "string (required) - Content to write", "overwrite": "boolean (optional, default: false) - Whether to overwrite existing file"}"#
+    fn parameters(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "Path to the file to write"},
+                "content": {"type": "string", "description": "Content to write to the file"},
+                "overwrite": {"type": "boolean", "description": "Whether to overwrite existing file", "default": false}
+            },
+            "required": ["path", "content"]
+        })
     }
 
     async fn execute(&self, args: HashMap<String, Value>) -> Result<String> {
@@ -101,8 +117,16 @@ impl Tool for ListFilesTool {
         "List files in a directory"
     }
 
-    fn parameters(&self) -> &str {
-        r#"{"path": "string (required) - Path to the directory", "recursive": "boolean (optional, default: false) - List recursively", "pattern": "string (optional) - Filter by pattern"}"#
+    fn parameters(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "Path to the directory to list"},
+                "recursive": {"type": "boolean", "description": "List recursively", "default": false},
+                "pattern": {"type": "string", "description": "Filter entries by substring match"}
+            },
+            "required": ["path"]
+        })
     }
 
     async fn execute(&self, args: HashMap<String, Value>) -> Result<String> {
@@ -140,8 +164,14 @@ impl Tool for DeleteFileTool {
         "Delete a file"
     }
 
-    fn parameters(&self) -> &str {
-        r#"{"path": "string (required) - Path to the file to delete"}"#
+    fn parameters(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "Path to the file to delete"}
+            },
+            "required": ["path"]
+        })
     }
 
     async fn execute(&self, args: HashMap<String, Value>) -> Result<String> {
