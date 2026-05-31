@@ -1,10 +1,29 @@
 pub mod providers;
 
+use serde_json::Value;
+
+/// A single tool/function call requested by the model (OpenAI shape).
+#[derive(Debug, Clone)]
+pub struct ToolCall {
+    /// Provider-issued id; must be echoed back on the matching tool result message.
+    pub id: String,
+    /// Name of the tool/function to invoke.
+    pub name: String,
+    /// Parsed JSON object of arguments (already de-stringified).
+    pub arguments: Value,
+}
+
 /// Message in a conversation
 #[derive(Debug, Clone)]
 pub struct Message {
-    pub role: String, // "system", "user", "assistant"
+    pub role: String, // "system", "user", "assistant", "tool"
     pub content: String,
+    /// Tool calls requested by an assistant message (empty otherwise).
+    pub tool_calls: Vec<ToolCall>,
+    /// Set on role=="tool" result messages to link back to the originating call.
+    pub tool_call_id: Option<String>,
+    /// Tool name on role=="tool" messages (some APIs use it).
+    pub name: Option<String>,
 }
 
 impl Message {
@@ -12,6 +31,31 @@ impl Message {
         Message {
             role: role.to_string(),
             content: content.to_string(),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+            name: None,
+        }
+    }
+
+    /// Build an assistant message that carries one or more tool calls.
+    pub fn assistant_with_tool_calls(content: &str, tool_calls: Vec<ToolCall>) -> Self {
+        Message {
+            role: "assistant".to_string(),
+            content: content.to_string(),
+            tool_calls,
+            tool_call_id: None,
+            name: None,
+        }
+    }
+
+    /// Build a tool-result message answering a specific tool call.
+    pub fn tool_result(tool_call_id: &str, name: &str, content: &str) -> Self {
+        Message {
+            role: "tool".to_string(),
+            content: content.to_string(),
+            tool_calls: Vec::new(),
+            tool_call_id: Some(tool_call_id.to_string()),
+            name: Some(name.to_string()),
         }
     }
 }
@@ -24,6 +68,8 @@ pub struct LLMRequest {
     pub max_tokens: usize,
     pub temperature: f32,
     pub stream: bool,
+    /// OpenAI-style tool definitions; empty when no tools are offered.
+    pub tools: Vec<Value>,
 }
 
 impl Default for LLMRequest {
@@ -34,6 +80,7 @@ impl Default for LLMRequest {
             max_tokens: 4096,
             temperature: 0.7,
             stream: false,
+            tools: Vec::new(),
         }
     }
 }
@@ -48,6 +95,8 @@ pub struct LLMResponse {
     pub finish_reason: Option<String>,
     #[allow(dead_code)]
     pub usage: Option<Usage>,
+    /// Tool calls requested by the model; empty when it returned only text.
+    pub tool_calls: Vec<ToolCall>,
 }
 
 /// Token usage information
@@ -143,15 +192,13 @@ impl RequestBuilder {
         self
     }
 
-    pub fn with_messages(mut self, messages: Vec<Message>) -> Self {
-        self.request.messages = messages;
+    pub fn with_tools(mut self, tools: Vec<Value>) -> Self {
+        self.request.tools = tools;
         self
     }
 
-    pub fn add_system_message(mut self, content: &str) -> Self {
-        self.request
-            .messages
-            .push(Message::new("system", content));
+    pub fn with_messages(mut self, messages: Vec<Message>) -> Self {
+        self.request.messages = messages;
         self
     }
 

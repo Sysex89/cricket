@@ -1,6 +1,6 @@
 use anyhow::Result;
 use async_trait::async_trait;
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::collections::HashMap;
 
 use super::shell_tools::execute_command;
@@ -20,8 +20,16 @@ impl Tool for GitTool {
         "Execute git commands"
     }
 
-    fn parameters(&self) -> &str {
-        r#"{"command": "string (required) - Git command to execute (e.g., 'status', 'log --oneline -10', 'diff')", "timeout": "number (optional, default: 30) - Timeout in seconds", "cwd": "string (optional) - Working directory (defaults to codebase path)"}"#
+    fn parameters(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "command": {"type": "string", "description": "Git command to execute (e.g., 'status', 'log --oneline -10', 'diff')"},
+                "timeout": {"type": "integer", "description": "Timeout in seconds", "default": 30},
+                "cwd": {"type": "string", "description": "Working directory (defaults to codebase path)"}
+            },
+            "required": ["command"]
+        })
     }
 
     async fn execute(&self, args: HashMap<String, Value>) -> Result<String> {
@@ -67,8 +75,14 @@ impl Tool for GitStatusTool {
         "Show git status"
     }
 
-    fn parameters(&self) -> &str {
-        r#"{"cwd": "string (optional) - Working directory"}"#
+    fn parameters(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "cwd": {"type": "string", "description": "Working directory"}
+            },
+            "required": []
+        })
     }
 
     async fn execute(&self, args: HashMap<String, Value>) -> Result<String> {
@@ -95,8 +109,15 @@ impl Tool for GitDiffTool {
         "Show git diff"
     }
 
-    fn parameters(&self) -> &str {
-        r#"{"range": "string (optional) - Commit range (e.g., 'HEAD~1'), defaults to unstaged changes", "cwd": "string (optional) - Working directory"}"#
+    fn parameters(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "range": {"type": "string", "description": "Commit range (e.g., 'HEAD~1'); defaults to unstaged changes"},
+                "cwd": {"type": "string", "description": "Working directory"}
+            },
+            "required": []
+        })
     }
 
     async fn execute(&self, args: HashMap<String, Value>) -> Result<String> {
@@ -135,8 +156,16 @@ impl Tool for GitLogTool {
         "Show git log"
     }
 
-    fn parameters(&self) -> &str {
-        r#"{"max_count": "number (optional, default: 10) - Maximum number of commits to show", "oneline": "boolean (optional, default: true) - Use oneline format", "cwd": "string (optional) - Working directory"}"#
+    fn parameters(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "max_count": {"type": "integer", "description": "Maximum number of commits to show", "default": 10},
+                "oneline": {"type": "boolean", "description": "Use oneline format", "default": true},
+                "cwd": {"type": "string", "description": "Working directory"}
+            },
+            "required": []
+        })
     }
 
     async fn execute(&self, args: HashMap<String, Value>) -> Result<String> {
@@ -181,8 +210,21 @@ impl Tool for GitCommitTool {
         "Create a git commit"
     }
 
-    fn parameters(&self) -> &str {
-        r#"{"message": "string (required) - Commit message", "all": "boolean (optional, default: false) - Commit all changes", "amend": "boolean (optional, default: false) - Amend previous commit", "cwd": "string (optional) - Working directory"}"#
+    fn is_destructive(&self) -> bool {
+        true
+    }
+
+    fn parameters(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "message": {"type": "string", "description": "Commit message"},
+                "all": {"type": "boolean", "description": "Commit all changes", "default": false},
+                "amend": {"type": "boolean", "description": "Amend previous commit", "default": false},
+                "cwd": {"type": "string", "description": "Working directory"}
+            },
+            "required": ["message"]
+        })
     }
 
     async fn execute(&self, args: HashMap<String, Value>) -> Result<String> {
@@ -240,8 +282,20 @@ impl Tool for GitAddTool {
         "Stage files for commit"
     }
 
-    fn parameters(&self) -> &str {
-        r#"{"files": "string (required) - Files to stage (space-separated or use '.' for all)", "all": "boolean (optional, default: false) - Stage all changes", "cwd": "string (optional) - Working directory"}"#
+    fn is_destructive(&self) -> bool {
+        true
+    }
+
+    fn parameters(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "files": {"type": "string", "description": "Files to stage (space-separated or use '.' for all)"},
+                "all": {"type": "boolean", "description": "Stage all changes", "default": false},
+                "cwd": {"type": "string", "description": "Working directory"}
+            },
+            "required": ["files"]
+        })
     }
 
     async fn execute(&self, args: HashMap<String, Value>) -> Result<String> {

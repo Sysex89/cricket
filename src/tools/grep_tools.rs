@@ -277,3 +277,31 @@ fn collect_files(
 
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn grep_finds_pattern() {
+        let dir = std::env::temp_dir().join("cricket_grep_test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("data.txt");
+        std::fs::write(&file, "alpha\nNEEDLE here\nbeta\n").unwrap();
+
+        let mut args = HashMap::new();
+        args.insert("pattern".to_string(), Value::String("NEEDLE".to_string()));
+        args.insert("path".to_string(), Value::String(dir.to_string_lossy().into_owned()));
+        let out = GrepTool.execute(args).await.unwrap();
+        assert!(out.contains("NEEDLE"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn grep_requires_pattern() {
+        let mut args = HashMap::new();
+        args.insert("path".to_string(), Value::String(".".to_string()));
+        assert!(GrepTool.execute(args).await.is_err());
+    }
+}

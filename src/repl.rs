@@ -159,6 +159,7 @@ impl Repl {
             max_tokens: self.config.max_tokens,
             temperature: self.config.temperature,
             stream: self.config.stream,
+            tools: Vec::new(),
         };
 
         debug!("Sending request to LLM: {:?}", request);

@@ -23,6 +23,13 @@ pub trait Tool: Send + Sync {
     /// suitable for use as the `parameters` field of an OpenAI-style tool definition.
     fn parameters(&self) -> Value;
 
+    /// Whether this tool mutates state (filesystem, shell, git) and therefore
+    /// requires user confirmation before the agent runs it autonomously.
+    /// Read-only tools leave this `false`.
+    fn is_destructive(&self) -> bool {
+        false
+    }
+
     /// Execute the tool with the given arguments
     async fn execute(&self, args: HashMap<String, Value>) -> Result<String>;
 }
@@ -65,6 +72,27 @@ impl ToolRegistry {
             .ok_or_else(|| anyhow::anyhow!("Tool '{}' not found", name))?;
 
         tool.execute(args).await.context(format!("Failed to execute tool '{}'", name))
+    }
+
+    /// Build OpenAI-style tool definitions for all registered tools.
+    /// Each entry is `{"type": "function", "function": {name, description, parameters}}`.
+    /// Sorted by name for stable output.
+    pub fn tool_specs(&self) -> Vec<Value> {
+        let mut tools: Vec<&Arc<dyn Tool>> = self.tools.values().collect();
+        tools.sort_by(|a, b| a.name().cmp(b.name()));
+        tools
+            .iter()
+            .map(|t| {
+                serde_json::json!({
+                    "type": "function",
+                    "function": {
+                        "name": t.name(),
+                        "description": t.description(),
+                        "parameters": t.parameters(),
+                    }
+                })
+            })
+            .collect()
     }
 }
 
@@ -152,5 +180,31 @@ mod tests {
     fn test_parse_tool_call_with_quotes() {
         let result = parse_tool_call(r#"grep(pattern="TODO", path="src/")"#);
         assert!(result.is_some());
+    }
+
+    #[test]
+    fn test_parse_tool_call_typed_values() {
+        let (name, args) = parse_tool_call("bash(command='ls', timeout=10, all=true)").unwrap();
+        assert_eq!(name, "bash");
+        assert_eq!(args.get("timeout"), Some(&Value::from(10)));
+        assert_eq!(args.get("all"), Some(&Value::Bool(true)));
+        assert_eq!(args.get("command"), Some(&Value::String("ls".to_string())));
+    }
+
+    #[test]
+    fn test_parse_tool_call_without_parens_is_none() {
+        assert!(parse_tool_call("just some natural language").is_none());
+    }
+
+    #[test]
+    fn tool_specs_have_openai_shape() {
+        let mut registry = ToolRegistry::new();
+        registry.register(Arc::new(crate::tools::file_tools::ReadFileTool));
+        let specs = registry.tool_specs();
+        assert_eq!(specs.len(), 1);
+        let spec = &specs[0];
+        assert_eq!(spec["type"], "function");
+        assert_eq!(spec["function"]["name"], "read_file");
+        assert_eq!(spec["function"]["parameters"]["type"], "object");
     }
 }

@@ -6,18 +6,59 @@ use std::sync::Arc;
 
 use crate::config::Config;
 use crate::llm::providers::LLMProvider;
-use crate::llm::{Conversation, RequestBuilder};
+use crate::llm::{Conversation, Message, RequestBuilder};
 use crate::tools::parse_tool_call;
 use crate::tools::ToolRegistry;
+
+/// Maximum number of tool-call iterations before the agentic loop gives up.
+const MAX_TOOL_ITERATIONS: usize = 10;
+
+/// Decides whether a destructive tool call may proceed. The agent consults this
+/// before autonomously running any tool whose `is_destructive()` is true.
+pub trait Confirmer: Send + Sync {
+    /// Return `true` to allow the action. `prompt` describes what will run.
+    fn confirm(&self, prompt: &str) -> bool;
+}
+
+/// Approves every action (used by the `--yes` flag).
+pub struct AllowAll;
+impl Confirmer for AllowAll {
+    fn confirm(&self, _prompt: &str) -> bool {
+        true
+    }
+}
+
+/// Declines every action — the safe default for non-interactive runs.
+pub struct DenyAll;
+impl Confirmer for DenyAll {
+    fn confirm(&self, _prompt: &str) -> bool {
+        false
+    }
+}
+
+/// Prompts the user on the terminal for a yes/no answer (interactive mode).
+pub struct StdinConfirmer;
+impl Confirmer for StdinConfirmer {
+    fn confirm(&self, prompt: &str) -> bool {
+        use std::io::Write;
+        print!("{} [y/N] ", prompt);
+        let _ = std::io::stdout().flush();
+        let mut input = String::new();
+        if std::io::stdin().read_line(&mut input).is_err() {
+            return false;
+        }
+        matches!(input.trim().to_lowercase().as_str(), "y" | "yes")
+    }
+}
 
 /// The main agent that orchestrates tool usage and LLM interaction
 pub struct Agent {
     config: Config,
     tool_registry: ToolRegistry,
-    #[allow(dead_code)]
     llm_provider: Arc<dyn LLMProvider + Send + Sync>,
     conversation: Conversation,
     history_enabled: bool,
+    confirmer: Arc<dyn Confirmer>,
 }
 
 impl Agent {
@@ -37,7 +78,15 @@ impl Agent {
             llm_provider,
             conversation: Conversation::new(50), // Keep 50 messages in history
             history_enabled: true,
+            // Default to approving actions; the binary overrides this per run mode.
+            confirmer: Arc::new(AllowAll),
         })
+    }
+
+    /// Set the confirmation policy for destructive tool calls.
+    pub fn with_confirmer(mut self, confirmer: Arc<dyn Confirmer>) -> Self {
+        self.confirmer = confirmer;
+        self
     }
 
     /// Get the agent's configuration
@@ -52,177 +101,130 @@ impl Agent {
         tools
     }
 
-    /// Execute a command (can be natural language or explicit tool call)
+    /// Execute a command: explicit `tool(name=val)` syntax runs directly and
+    /// offline; everything else is routed through the LLM tool-calling loop.
     pub async fn execute_command(&mut self, input: &str) -> Result<String> {
-        // Try to parse as explicit tool call first
+        // Backward-compatible fast path: explicit tool-call syntax bypasses the LLM.
         if let Some((tool_name, args)) = parse_tool_call(input) {
-            debug!("Parsed as tool call: {} with args {:?}", tool_name, args);
+            debug!("Parsed as explicit tool call: {} with args {:?}", tool_name, args);
             return self.execute_tool(&tool_name, args).await;
         }
 
-        // Otherwise, treat as natural language and use LLM to understand intent
-        // For now, we'll try to map natural language to tool calls
-        self.execute_natural_language(input).await
+        // Otherwise, let the model decide which tools to call.
+        self.run_agentic_loop(input).await
     }
 
-    /// Execute a natural language command
-    pub async fn execute_natural_language(&mut self, input: &str) -> Result<String> {
-        info!("Processing natural language request: {}", input);
+    /// Drive the LLM in a loop: send the conversation plus tool specs, execute any
+    /// requested tool calls, feed the results back, and repeat until the model
+    /// answers with plain text (or the iteration cap is reached).
+    pub async fn run_agentic_loop(&mut self, input: &str) -> Result<String> {
+        info!("Running agentic loop for request: {}", input);
 
-        // Try to map to tool calls based on patterns
-        let result = self.map_natural_language_to_tool(input).await;
-
-        if let Some(tool_result) = result {
-            return tool_result;
+        // Persist the user's input to durable history as a single clean message.
+        if self.history_enabled {
+            self.conversation.add_message("user", input);
         }
 
-        // If we can't map to a tool, and we have LLM, ask the LLM
-        // For now, just return a message about available tools
-        let response = self.handle_with_llm(input).await?;
-        Ok(response)
-    }
+        // Build the working message vector for this turn. It is kept local rather
+        // than routed through `Conversation`, whose trimming could separate an
+        // assistant tool-call message from its required tool-result follow-up.
+        let mut messages = vec![Message::new("system", &self.config.get_system_prompt())];
+        messages.extend(self.conversation.get_messages());
 
-    /// Try to map natural language to tool calls
-    async fn map_natural_language_to_tool(&mut self, input: &str) -> Option<Result<String>> {
-        let input_lower = input.to_lowercase();
-        let input_lower = input_lower.trim();
+        let specs = self.tool_registry.tool_specs();
 
-        // Check for file read patterns
-        if input_lower.starts_with("read ") || input_lower.contains("read file") {
-            let path = extract_path_from_input(input);
-            if let Some(p) = path {
-                let mut args = HashMap::new();
-                args.insert("path".to_string(), Value::String(p));
-                return Some(self.execute_tool("read_file", args).await);
-            }
-        }
+        for iteration in 0..MAX_TOOL_ITERATIONS {
+            let request = RequestBuilder::new()
+                .with_model(&self.config.model)
+                .with_max_tokens(self.config.max_tokens)
+                .with_temperature(self.config.temperature)
+                .with_stream(false) // tool calling requires non-streaming responses
+                .with_messages(messages.clone())
+                .with_tools(specs.clone())
+                .build();
 
-        // Check for grep/search patterns
-        if input_lower.contains("search for")
-            || input_lower.contains("grep")
-            || input_lower.contains("find")
-        {
-            return self.handle_search_request(input).await;
-        }
+            let response = self
+                .llm_provider
+                .chat(request)
+                .await
+                .context("Failed to get response from LLM")?;
 
-        // Check for list files patterns
-        if input_lower.starts_with("list ")
-            || input_lower.contains("list files")
-            || input_lower.contains("ls")
-        {
-            let path = extract_path_from_input(input)
-                .unwrap_or_else(|| self.config.codebase_path.to_string_lossy().into_owned());
-            let mut args = HashMap::new();
-            args.insert("path".to_string(), Value::String(path));
-            args.insert("recursive".to_string(), Value::Bool(false));
-            return Some(self.execute_tool("list_files", args).await);
-        }
-
-        // Check for bash/shell patterns
-        if input_lower.starts_with("run ")
-            || input_lower.starts_with("exec ")
-            || input_lower.starts_with("sh ")
-            || input_lower.starts_with("bash ")
-        {
-            let command = input.trim().split_whitespace().skip(1).collect::<Vec<_>>().join(" ");
-            if !command.is_empty() {
-                let mut args = HashMap::new();
-                args.insert("command".to_string(), Value::String(command));
-                return Some(self.execute_tool("bash", args).await);
-            }
-        }
-
-        // Check for git patterns
-        if input_lower.starts_with("git ") || input_lower == "git" {
-            let command = if input_lower.len() > 4 {
-                &input[4..]
-            } else {
-                "status"
-            };
-            let mut args = HashMap::new();
-            args.insert("command".to_string(), Value::String(command.trim().to_string()));
-            return Some(self.execute_tool("git", args).await);
-        }
-
-        // Check for write file patterns
-        if input_lower.starts_with("write ")
-            || input_lower.contains("create file")
-            || input_lower.contains("write to")
-        {
-            return Some(Err(anyhow::anyhow!(
-                "File write operations require explicit tool call. Use: write_file(path='...', content='...')"
-            )));
-        }
-
-        None
-    }
-
-    /// Handle search requests
-    async fn handle_search_request(&mut self, input: &str) -> Option<Result<String>> {
-        let input_lower = input.to_lowercase();
-
-        // Extract pattern and path
-        let (pattern, path) = if input_lower.contains("search for") {
-            let parts: Vec<&str> = input.splitn(3, "search for ").collect();
-            if parts.len() >= 2 {
-                let pattern_part = parts[1];
-                // Split by " in " or " at " to get path
-                if let Some(in_idx) = pattern_part.to_lowercase().find(" in ") {
-                    let (pattern, path) = pattern_part.split_at(in_idx);
-                    (pattern.trim().to_string(), path[4..].trim().to_string())
-                } else {
-                    (pattern_part.trim().to_string(), self.config.codebase_path.to_string_lossy().into_owned())
+            if response.tool_calls.is_empty() {
+                // Final answer: record it in durable history and return.
+                if self.history_enabled {
+                    self.conversation.add_message("assistant", &response.content);
                 }
-            } else {
-                return None;
+                return Ok(response.content);
             }
-        } else if input_lower.contains("grep") {
-            let parts: Vec<&str> = input.splitn(2, "grep").collect();
-            if parts.len() >= 2 {
-                let args = parts[1].trim();
-                let args_parts: Vec<&str> = args.split_whitespace().collect();
-                if args_parts.len() >= 2 {
-                    (args_parts[0].to_string(), args_parts[1..].join(" "))
-                } else if args_parts.len() == 1 {
-                    (args_parts[0].to_string(), self.config.codebase_path.to_string_lossy().into_owned())
-                } else {
-                    return None;
-                }
-            } else {
-                return None;
+
+            debug!(
+                "Iteration {}: model requested {} tool call(s)",
+                iteration,
+                response.tool_calls.len()
+            );
+
+            // The assistant message carrying the tool calls must precede the results.
+            messages.push(Message::assistant_with_tool_calls(
+                &response.content,
+                response.tool_calls.clone(),
+            ));
+
+            // Execute each requested tool and append its result. Tool errors are fed
+            // back as content so the model can self-correct rather than aborting.
+            for call in &response.tool_calls {
+                let result = self
+                    .execute_tool_for_loop(&call.name, &call.arguments)
+                    .await
+                    .unwrap_or_else(|e| format!("Error: {}", e));
+                messages.push(Message::tool_result(&call.id, &call.name, &result));
             }
-        } else {
-            return None;
-        };
+        }
 
-        // Sanitize path - if it's not a valid path, use codebase path
-        let search_path = std::path::PathBuf::from(&path);
-        let final_path = if search_path.exists() {
-            path
-        } else {
-            self.config.codebase_path.to_string_lossy().into_owned()
-        };
-
-        let mut args = HashMap::new();
-        args.insert("pattern".to_string(), Value::String(pattern));
-        args.insert("path".to_string(), Value::String(final_path));
-        args.insert("case_sensitive".to_string(), Value::Bool(false));
-        args.insert("recursive".to_string(), Value::Bool(true));
-
-        Some(self.execute_tool("grep", args).await)
+        let msg = format!(
+            "Reached the maximum of {} tool iterations without a final answer; stopping to avoid a loop.",
+            MAX_TOOL_ITERATIONS
+        );
+        if self.history_enabled {
+            self.conversation.add_message("assistant", &msg);
+        }
+        Ok(msg)
     }
 
-    /// Execute a tool by name with arguments
-    pub async fn execute_tool(
-        &mut self,
-        tool_name: &str,
-        args: HashMap<String, Value>,
-    ) -> Result<String> {
-        debug!("Executing tool: {} with args {:?}", tool_name, args);
+    /// Convert a tool call's JSON arguments into the registry's argument map,
+    /// resolve relative paths, and execute the tool. Used by the agentic loop.
+    async fn execute_tool_for_loop(&self, name: &str, arguments: &Value) -> Result<String> {
+        let mut args: HashMap<String, Value> = arguments
+            .as_object()
+            .map(|m| m.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+            .unwrap_or_default();
+        self.absolutize_path_args(&mut args);
 
-        // Convert relative paths to absolute if needed
-        let mut args_clone = args.clone();
-        if let Some(path_val) = args_clone.get_mut("path") {
+        // Safety gate: destructive tools require confirmation before running. A
+        // decline is fed back as a normal result so the model can adapt.
+        let is_destructive = self
+            .tool_registry
+            .get(name)
+            .map(|t| t.is_destructive())
+            .unwrap_or(false);
+        if is_destructive {
+            let prompt = format!(
+                "Cricket wants to run the destructive tool '{}' with arguments {:?}. Allow?",
+                name, args
+            );
+            if !self.confirmer.confirm(&prompt) {
+                return Ok(format!(
+                    "Action declined: the user did not approve running the '{}' tool.",
+                    name
+                ));
+            }
+        }
+
+        self.tool_registry.execute(name, args).await
+    }
+
+    /// Resolve a relative `path` argument against the configured codebase path.
+    fn absolutize_path_args(&self, args: &mut HashMap<String, Value>) {
+        if let Some(path_val) = args.get_mut("path") {
             if let Some(path_str) = path_val.as_str() {
                 let path = std::path::PathBuf::from(path_str);
                 if !path.is_absolute() {
@@ -233,6 +235,19 @@ impl Agent {
                 }
             }
         }
+    }
+
+    /// Execute a tool by name with arguments (explicit-call path).
+    pub async fn execute_tool(
+        &mut self,
+        tool_name: &str,
+        args: HashMap<String, Value>,
+    ) -> Result<String> {
+        debug!("Executing tool: {} with args {:?}", tool_name, args);
+
+        // Convert relative paths to absolute if needed
+        let mut args_clone = args.clone();
+        self.absolutize_path_args(&mut args_clone);
 
         // Add to conversation history first (with original args)
         if self.history_enabled {
@@ -243,7 +258,7 @@ impl Agent {
         // Execute the tool
         let result = self
             .tool_registry
-            .execute(&tool_name, args_clone)
+            .execute(tool_name, args_clone)
             .await
             .context(format!("Failed to execute tool: {}", tool_name))?;
 
@@ -253,39 +268,6 @@ impl Agent {
         }
 
         Ok(result)
-    }
-
-    /// Handle input with LLM
-    pub async fn handle_with_llm(&mut self, input: &str) -> Result<String> {
-        // Add user message to conversation
-        self.conversation.add_message("user", input);
-
-        // Build system message
-        let system_prompt = self.config.get_system_prompt();
-
-        // Build request
-        let request = RequestBuilder::new()
-            .with_model(&self.config.model)
-            .with_max_tokens(self.config.max_tokens)
-            .with_temperature(self.config.temperature)
-            .with_stream(false)
-            .add_system_message(&system_prompt)
-            .with_messages(self.conversation.get_messages())
-            .build();
-
-        // Send to LLM
-        let response = self
-            .llm_provider
-            .chat(request)
-            .await
-            .context("Failed to get response from LLM")?;
-
-        // Add assistant response to conversation
-        self.conversation
-            .add_message("assistant", &response.content);
-
-        // Return the response
-        Ok(response.content)
     }
 
     /// Register all default tools
@@ -312,37 +294,250 @@ impl Agent {
         tool_registry.register(Arc::new(crate::tools::git_tools::GitAddTool));
         tool_registry.register(Arc::new(crate::tools::git_tools::GitCommitTool));
     }
-
 }
 
-/// Extract path from input string
-fn extract_path_from_input(input: &str) -> Option<String> {
-    // Look for quotes or typical path patterns
-    if input.contains('"') {
-        let parts: Vec<&str> = input.split('"').collect();
-        for (i, part) in parts.iter().enumerate() {
-            if i % 2 == 1 {
-                // This is inside quotes
-                return Some(part.to_string());
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::llm::{LLMRequest, LLMResponse, ToolCall};
+    use async_trait::async_trait;
+    use serde_json::json;
+    use std::collections::VecDeque;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex;
+
+    /// A scripted LLM provider for testing the agentic loop offline. It returns
+    /// queued responses in order and records every request it receives.
+    struct MockProvider {
+        responses: Mutex<VecDeque<LLMResponse>>,
+        requests: Mutex<Vec<LLMRequest>>,
+    }
+
+    impl MockProvider {
+        fn new(responses: Vec<LLMResponse>) -> Self {
+            MockProvider {
+                responses: Mutex::new(responses.into_iter().collect()),
+                requests: Mutex::new(Vec::new()),
             }
         }
     }
 
-    if input.contains('\'') {
-        let parts: Vec<&str> = input.split('\'').collect();
-        for (i, part) in parts.iter().enumerate() {
-            if i % 2 == 1 {
-                return Some(part.to_string());
+    #[async_trait]
+    impl LLMProvider for MockProvider {
+        async fn chat(&self, request: LLMRequest) -> Result<LLMResponse> {
+            self.requests.lock().unwrap().push(request);
+            let resp = self
+                .responses
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or_else(|| text_response("(no more scripted responses)"));
+            Ok(resp)
+        }
+
+        fn name(&self) -> &str {
+            "mock"
+        }
+
+        async fn is_available(&self) -> bool {
+            true
+        }
+    }
+
+    fn text_response(content: &str) -> LLMResponse {
+        LLMResponse {
+            content: content.to_string(),
+            model: "mock".to_string(),
+            finish_reason: Some("stop".to_string()),
+            usage: None,
+            tool_calls: Vec::new(),
+        }
+    }
+
+    fn tool_call_response(id: &str, name: &str, arguments: Value) -> LLMResponse {
+        LLMResponse {
+            content: String::new(),
+            model: "mock".to_string(),
+            finish_reason: Some("tool_calls".to_string()),
+            usage: None,
+            tool_calls: vec![ToolCall {
+                id: id.to_string(),
+                name: name.to_string(),
+                arguments,
+            }],
+        }
+    }
+
+    fn test_agent(provider: Arc<dyn LLMProvider>) -> Agent {
+        Agent::new(Config::default(), provider).unwrap()
+    }
+
+    /// A confirmer that returns a fixed answer and counts how often it is asked.
+    struct RecordingConfirmer {
+        answer: bool,
+        calls: AtomicUsize,
+    }
+
+    impl RecordingConfirmer {
+        fn new(answer: bool) -> Self {
+            RecordingConfirmer {
+                answer,
+                calls: AtomicUsize::new(0),
             }
         }
-    }
 
-    // Try to extract last word that looks like a path (contains / or \)
-    for word in input.split_whitespace().rev() {
-        if word.contains('/') || word.contains('\\') || word.ends_with(".rs") || word.ends_with(".py") || word.ends_with(".js") {
-            return Some(word.to_string());
+        fn calls(&self) -> usize {
+            self.calls.load(Ordering::SeqCst)
         }
     }
 
-    None
+    impl Confirmer for RecordingConfirmer {
+        fn confirm(&self, _prompt: &str) -> bool {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.answer
+        }
+    }
+
+    #[tokio::test]
+    async fn returns_text_when_no_tool_calls() {
+        let provider = Arc::new(MockProvider::new(vec![text_response("hello there")]));
+        let mut agent = test_agent(provider.clone());
+        let out = agent.run_agentic_loop("hi").await.unwrap();
+        assert_eq!(out, "hello there");
+        // The tool registry must not have been touched: a single request was made.
+        assert_eq!(provider.requests.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn executes_tool_then_returns_final_text() {
+        let provider = Arc::new(MockProvider::new(vec![
+            tool_call_response("call_1", "read_file", json!({"path": "Cargo.toml"})),
+            text_response("done reading"),
+        ]));
+        let mut agent = test_agent(provider.clone());
+        let out = agent.run_agentic_loop("read the manifest").await.unwrap();
+        assert_eq!(out, "done reading");
+
+        // Two round-trips, and the second must carry a tool-role result that echoes
+        // the originating call id and contains the file's contents.
+        let requests = provider.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        let tool_msg = requests[1]
+            .messages
+            .iter()
+            .find(|m| m.role == "tool")
+            .expect("a tool-role message should be present in the follow-up request");
+        assert_eq!(tool_msg.tool_call_id.as_deref(), Some("call_1"));
+        assert!(tool_msg.content.contains("[package]"));
+    }
+
+    #[tokio::test]
+    async fn unknown_tool_error_is_fed_back() {
+        let provider = Arc::new(MockProvider::new(vec![
+            tool_call_response("call_1", "does_not_exist", json!({})),
+            text_response("recovered"),
+        ]));
+        let mut agent = test_agent(provider.clone());
+        let out = agent.run_agentic_loop("do a thing").await.unwrap();
+        assert_eq!(out, "recovered");
+
+        let requests = provider.requests.lock().unwrap();
+        let tool_msg = requests[1]
+            .messages
+            .iter()
+            .find(|m| m.role == "tool")
+            .expect("the failed tool call should still produce a tool-role result");
+        assert!(tool_msg.content.contains("not found"));
+    }
+
+    #[tokio::test]
+    async fn stops_after_max_iterations() {
+        // Always request a tool call so the model never produces a final answer.
+        let responses: Vec<LLMResponse> = (0..MAX_TOOL_ITERATIONS + 5)
+            .map(|i| tool_call_response(&format!("call_{}", i), "does_not_exist", json!({})))
+            .collect();
+        let provider = Arc::new(MockProvider::new(responses));
+        let mut agent = test_agent(provider.clone());
+        let out = agent.run_agentic_loop("loop forever").await.unwrap();
+
+        assert!(out.contains("maximum"));
+        assert_eq!(
+            provider.requests.lock().unwrap().len(),
+            MAX_TOOL_ITERATIONS
+        );
+    }
+
+    #[tokio::test]
+    async fn destructive_tool_declined_is_not_run() {
+        let target = std::env::temp_dir().join("cricket_test_declined_write.txt");
+        let _ = std::fs::remove_file(&target);
+
+        let provider = Arc::new(MockProvider::new(vec![
+            tool_call_response(
+                "call_1",
+                "write_file",
+                json!({"path": target.to_string_lossy(), "content": "nope", "overwrite": true}),
+            ),
+            text_response("ok"),
+        ]));
+        let confirmer = Arc::new(RecordingConfirmer::new(false));
+        let mut agent = Agent::new(Config::default(), provider.clone())
+            .unwrap()
+            .with_confirmer(confirmer.clone());
+
+        let out = agent.run_agentic_loop("write a file").await.unwrap();
+        assert_eq!(out, "ok");
+        assert_eq!(confirmer.calls(), 1, "the destructive tool should prompt once");
+        assert!(!target.exists(), "declined write must not create the file");
+
+        let requests = provider.requests.lock().unwrap();
+        let tool_msg = requests[1]
+            .messages
+            .iter()
+            .find(|m| m.role == "tool")
+            .unwrap();
+        assert!(tool_msg.content.contains("declined"));
+    }
+
+    #[tokio::test]
+    async fn destructive_tool_approved_runs() {
+        let target = std::env::temp_dir().join("cricket_test_approved_write.txt");
+        let _ = std::fs::remove_file(&target);
+
+        let provider = Arc::new(MockProvider::new(vec![
+            tool_call_response(
+                "call_1",
+                "write_file",
+                json!({"path": target.to_string_lossy(), "content": "yes", "overwrite": true}),
+            ),
+            text_response("ok"),
+        ]));
+        let confirmer = Arc::new(RecordingConfirmer::new(true));
+        let mut agent = Agent::new(Config::default(), provider.clone())
+            .unwrap()
+            .with_confirmer(confirmer.clone());
+
+        let out = agent.run_agentic_loop("write a file").await.unwrap();
+        assert_eq!(out, "ok");
+        assert_eq!(confirmer.calls(), 1);
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "yes");
+
+        let _ = std::fs::remove_file(&target);
+    }
+
+    #[tokio::test]
+    async fn read_only_tool_never_prompts() {
+        let provider = Arc::new(MockProvider::new(vec![
+            tool_call_response("call_1", "read_file", json!({"path": "Cargo.toml"})),
+            text_response("done"),
+        ]));
+        let confirmer = Arc::new(RecordingConfirmer::new(true));
+        let mut agent = Agent::new(Config::default(), provider.clone())
+            .unwrap()
+            .with_confirmer(confirmer.clone());
+
+        let out = agent.run_agentic_loop("read the manifest").await.unwrap();
+        assert_eq!(out, "done");
+        assert_eq!(confirmer.calls(), 0, "read-only tools must not prompt");
+    }
 }

@@ -69,6 +69,10 @@ impl Tool for WriteFileTool {
         "Write content to a file"
     }
 
+    fn is_destructive(&self) -> bool {
+        true
+    }
+
     fn parameters(&self) -> Value {
         json!({
             "type": "object",
@@ -162,6 +166,10 @@ impl Tool for DeleteFileTool {
 
     fn description(&self) -> &str {
         "Delete a file"
+    }
+
+    fn is_destructive(&self) -> bool {
+        true
     }
 
     fn parameters(&self) -> Value {
@@ -371,6 +379,53 @@ pub async fn delete_file(path: &str) -> Result<String> {
         .with_context(|| format!("Failed to delete file: {}", path.display()))?;
 
     Ok(format!("Successfully deleted {}", path.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn arg(path: &std::path::Path) -> HashMap<String, Value> {
+        let mut args = HashMap::new();
+        args.insert("path".to_string(), Value::String(path.to_string_lossy().into_owned()));
+        args
+    }
+
+    #[tokio::test]
+    async fn write_read_list_delete_roundtrip() {
+        let dir = std::env::temp_dir().join("cricket_ft_roundtrip");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("note.txt");
+        let _ = std::fs::remove_file(&file);
+
+        // write
+        let mut args = arg(&file);
+        args.insert("content".to_string(), Value::String("hello world".to_string()));
+        args.insert("overwrite".to_string(), Value::Bool(true));
+        WriteFileTool.execute(args).await.unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "hello world");
+
+        // read
+        let read = ReadFileTool.execute(arg(&file)).await.unwrap();
+        assert!(read.contains("hello world"));
+
+        // list
+        let listing = ListFilesTool.execute(arg(&dir)).await.unwrap();
+        assert!(listing.contains("note.txt"));
+
+        // delete
+        DeleteFileTool.execute(arg(&file)).await.unwrap();
+        assert!(!file.exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn read_missing_file_errors() {
+        let missing = std::env::temp_dir().join("cricket_ft_does_not_exist.txt");
+        let _ = std::fs::remove_file(&missing);
+        assert!(ReadFileTool.execute(arg(&missing)).await.is_err());
+    }
 }
 
 

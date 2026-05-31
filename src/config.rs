@@ -171,29 +171,19 @@ impl Config {
         format!(
             r#"You are Cricket, a CLI coding agent that helps developers navigate and modify codebases.
 
-Your capabilities include:
-- Reading, writing, and searching files
-- Executing shell commands
-- Running git operations
-- Searching for patterns in code
+You can read, write, and search files, run shell commands, and perform git operations. These
+capabilities are exposed to you as callable tools via the API's native function-calling
+interface (the available tool names, descriptions, and parameter schemas are provided with the
+request). Call those tools directly rather than describing the calls in prose.
 
 You are currently operating in the directory: {}
 
 Guidelines:
-1. Always confirm file operations before making changes
-2. Use tools to gather information before answering
-3. Be concise and precise in your responses
-4. When asked to modify code, read the file first to understand context
-5. For complex tasks, break them down into steps and confirm with the user
-
-Available tools (use these for precise operations):
-- read_file(path="...", offset=0, limit=100)
-- write_file(path="...", content="...", overwrite=true/false)
-- grep(pattern="...", path="...", max_matches=20)
-- bash(command="...", timeout=30)
-- git(command="..."): git status, git diff, git log, etc.
-
-For natural language requests, I will translate them to tool calls.
+1. Use tools to gather the information you need before answering.
+2. When asked to modify code, read the file first to understand its context.
+3. Once you have gathered enough information, stop calling tools and answer directly.
+4. Do not call a tool unless it is actually needed for the task.
+5. Be concise and precise in your responses.
 "#,
             self.codebase_path.display()
         )
@@ -211,5 +201,42 @@ impl fmt::Display for Config {
             self.max_tokens,
             self.temperature
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_config_is_valid() {
+        assert!(Config::default().validate().is_ok());
+    }
+
+    #[test]
+    fn rejects_out_of_range_temperature() {
+        let cfg = Config {
+            temperature: 2.0,
+            ..Default::default()
+        };
+        assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn rejects_zero_max_tokens() {
+        let cfg = Config {
+            max_tokens: 0,
+            ..Default::default()
+        };
+        assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn rejects_missing_codebase_path() {
+        let cfg = Config {
+            codebase_path: PathBuf::from("/no/such/dir/xyz123"),
+            ..Default::default()
+        };
+        assert!(cfg.validate().is_err());
     }
 }

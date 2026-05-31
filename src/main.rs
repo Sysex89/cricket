@@ -5,6 +5,7 @@ use env_logger;
 use log::{debug, error, info};
 use rustyline::{DefaultEditor, Result as RLResult};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::fs;
 
 mod agent;
@@ -63,6 +64,10 @@ struct Args {
     /// Execute a single command and exit
     #[arg(short, long, value_name = "COMMAND")]
     command: Option<String>,
+
+    /// Auto-approve destructive tool calls (write/delete/bash/git) without prompting
+    #[arg(short = 'y', long)]
+    yes: bool,
 
     /// List available tools and exit
     #[arg(long)]
@@ -245,8 +250,18 @@ async fn main() -> Result<()> {
         .await
         .context("Failed to create LLM provider")?;
 
+    // Choose a confirmation policy for destructive tool calls: --yes approves
+    // everything; interactive sessions prompt; non-interactive (-c) declines.
+    let confirmer: Arc<dyn agent::Confirmer> = if args.yes {
+        Arc::new(agent::AllowAll)
+    } else if args.command.is_some() {
+        Arc::new(agent::DenyAll)
+    } else {
+        Arc::new(agent::StdinConfirmer)
+    };
+
     // Create agent
-    let mut agent = Agent::new(config.clone(), llm_provider)?;
+    let mut agent = Agent::new(config.clone(), llm_provider)?.with_confirmer(confirmer);
 
     // List tools and exit if requested
     if args.list_tools {

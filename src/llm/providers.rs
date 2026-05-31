@@ -9,7 +9,96 @@ use std::time::Duration;
 use crate::config::Config;
 use crate::Provider;
 
-use super::{LLMRequest, LLMResponse, Usage};
+use super::{LLMRequest, LLMResponse, Message, ToolCall, Usage};
+
+/// Serialize messages into OpenAI chat format, including assistant tool calls
+/// and `tool`-role results. `function.arguments` is sent as a JSON string per spec.
+fn openai_messages(messages: &[Message]) -> Vec<Value> {
+    messages
+        .iter()
+        .map(|m| {
+            let mut obj = serde_json::Map::new();
+            obj.insert("role".to_string(), json!(m.role));
+            obj.insert("content".to_string(), json!(m.content));
+            if !m.tool_calls.is_empty() {
+                let calls: Vec<Value> = m
+                    .tool_calls
+                    .iter()
+                    .map(|tc| {
+                        json!({
+                            "id": tc.id,
+                            "type": "function",
+                            "function": {
+                                "name": tc.name,
+                                "arguments": tc.arguments.to_string(),
+                            }
+                        })
+                    })
+                    .collect();
+                obj.insert("tool_calls".to_string(), Value::Array(calls));
+            }
+            if let Some(id) = &m.tool_call_id {
+                obj.insert("tool_call_id".to_string(), json!(id));
+            }
+            if let Some(name) = &m.name {
+                obj.insert("name".to_string(), json!(name));
+            }
+            Value::Object(obj)
+        })
+        .collect()
+}
+
+/// Parse OpenAI-style `tool_calls` from a response message object.
+/// `arguments` arrives as a JSON string; malformed JSON falls back to `{}`.
+fn parse_openai_tool_calls(message: &serde_json::Map<String, Value>) -> Vec<ToolCall> {
+    message
+        .get("tool_calls")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|tc| {
+                    let id = tc.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                    let function = tc.get("function")?;
+                    let name = function.get("name").and_then(|v| v.as_str())?.to_string();
+                    let raw_args = function
+                        .get("arguments")
+                        .and_then(|a| a.as_str())
+                        .unwrap_or("{}");
+                    let arguments = serde_json::from_str(raw_args)
+                        .unwrap_or_else(|_| Value::Object(serde_json::Map::new()));
+                    Some(ToolCall { id, name, arguments })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Parse Ollama-style `tool_calls`, where `arguments` is already a JSON object
+/// and no call id is issued (one is synthesized from the index).
+fn parse_ollama_tool_calls(message: &serde_json::Map<String, Value>) -> Vec<ToolCall> {
+    message
+        .get("tool_calls")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .enumerate()
+                .filter_map(|(i, tc)| {
+                    let function = tc.get("function")?;
+                    let name = function.get("name").and_then(|v| v.as_str())?.to_string();
+                    let arguments = function
+                        .get("arguments")
+                        .cloned()
+                        .unwrap_or_else(|| Value::Object(serde_json::Map::new()));
+                    Some(ToolCall {
+                        id: format!("call_{}", i),
+                        name,
+                        arguments,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
 
 /// Trait for LLM providers
 #[async_trait]
@@ -38,25 +127,20 @@ impl LLMProvider for MistralProvider {
     async fn chat(&self, request: LLMRequest) -> Result<LLMResponse> {
         let url = self.config.get_api_url();
 
-        // Convert messages to Mistral format
-        let messages: Vec<Value> = request
-            .messages
-            .iter()
-            .map(|m| {
-                json!({
-                    "role": m.role,
-                    "content": m.content
-                })
-            })
-            .collect();
+        // Convert messages to Mistral format (OpenAI-compatible)
+        let messages = openai_messages(&request.messages);
 
-        let payload = json!({
+        let mut payload = json!({
             "model": request.model,
             "messages": messages,
             "max_tokens": request.max_tokens,
             "temperature": request.temperature,
             "stream": request.stream
         });
+        if !request.tools.is_empty() {
+            payload["tools"] = json!(request.tools);
+            payload["tool_choice"] = json!("auto");
+        }
 
         debug!("Sending request to Mistral API: {}", url);
 
@@ -121,24 +205,19 @@ impl LLMProvider for OpenAIProvider {
         let url = self.config.get_api_url();
 
         // Convert messages to OpenAI format
-        let messages: Vec<Value> = request
-            .messages
-            .iter()
-            .map(|m| {
-                json!({
-                    "role": m.role,
-                    "content": m.content
-                })
-            })
-            .collect();
+        let messages = openai_messages(&request.messages);
 
-        let payload = json!({
+        let mut payload = json!({
             "model": request.model,
             "messages": messages,
             "max_tokens": request.max_tokens,
             "temperature": request.temperature,
             "stream": request.stream
         });
+        if !request.tools.is_empty() {
+            payload["tools"] = json!(request.tools);
+            payload["tool_choice"] = json!("auto");
+        }
 
         debug!("Sending request to OpenAI API: {}", url);
 
@@ -281,24 +360,19 @@ impl LLMProvider for QwenProvider {
         let url = self.config.get_api_url();
 
         // Qwen uses OpenAI-compatible format
-        let messages: Vec<Value> = request
-            .messages
-            .iter()
-            .map(|m| {
-                json!({
-                    "role": m.role,
-                    "content": m.content
-                })
-            })
-            .collect();
+        let messages = openai_messages(&request.messages);
 
-        let payload = json!({
+        let mut payload = json!({
             "model": request.model,
             "messages": messages,
             "max_tokens": request.max_tokens,
             "temperature": request.temperature,
             "stream": request.stream
         });
+        if !request.tools.is_empty() {
+            payload["tools"] = json!(request.tools);
+            payload["tool_choice"] = json!("auto");
+        }
 
         debug!("Sending request to Qwen API: {}", url);
 
@@ -357,24 +431,19 @@ impl LLMProvider for CodestralProvider {
         let url = self.config.get_api_url();
 
         // Codestral uses OpenAI-compatible format
-        let messages: Vec<Value> = request
-            .messages
-            .iter()
-            .map(|m| {
-                json!({
-                    "role": m.role,
-                    "content": m.content
-                })
-            })
-            .collect();
+        let messages = openai_messages(&request.messages);
 
-        let payload = json!({
+        let mut payload = json!({
             "model": request.model,
             "messages": messages,
             "max_tokens": request.max_tokens,
             "temperature": request.temperature,
             "stream": request.stream
         });
+        if !request.tools.is_empty() {
+            payload["tools"] = json!(request.tools);
+            payload["tool_choice"] = json!("auto");
+        }
 
         debug!("Sending request to Codestral API: {}", url);
 
@@ -432,19 +501,19 @@ impl LLMProvider for OpenRouterProvider {
     async fn chat(&self, request: LLMRequest) -> Result<LLMResponse> {
         let url = self.config.get_api_url();
 
-        let messages: Vec<Value> = request
-            .messages
-            .iter()
-            .map(|m| json!({"role": m.role, "content": m.content}))
-            .collect();
+        let messages = openai_messages(&request.messages);
 
-        let payload = json!({
+        let mut payload = json!({
             "model": request.model,
             "messages": messages,
             "max_tokens": request.max_tokens,
             "temperature": request.temperature,
             "stream": request.stream
         });
+        if !request.tools.is_empty() {
+            payload["tools"] = json!(request.tools);
+            payload["tool_choice"] = json!("auto");
+        }
 
         debug!("Sending request to OpenRouter API: {}", url);
 
@@ -499,18 +568,9 @@ impl LLMProvider for OllamaProvider {
         let url = self.config.get_api_url();
 
         // Ollama format is similar to OpenAI
-        let messages: Vec<Value> = request
-            .messages
-            .iter()
-            .map(|m| {
-                json!({
-                    "role": m.role,
-                    "content": m.content
-                })
-            })
-            .collect();
+        let messages = openai_messages(&request.messages);
 
-        let payload = json!({
+        let mut payload = json!({
             "model": request.model,
             "messages": messages,
             "options": {
@@ -519,6 +579,10 @@ impl LLMProvider for OllamaProvider {
             },
             "stream": request.stream
         });
+        // Best-effort: tool-capable local models accept a top-level `tools` array.
+        if !request.tools.is_empty() {
+            payload["tools"] = json!(request.tools);
+        }
 
         debug!("Sending request to Ollama API: {}", url);
 
@@ -667,11 +731,14 @@ fn parse_mistral_response(json: &Value, _request: &LLMRequest) -> Result<LLMResp
         .unwrap_or("unknown")
         .to_string();
 
+    let tool_calls = parse_openai_tool_calls(message);
+
     Ok(LLMResponse {
         content,
         model,
         finish_reason,
         usage,
+        tool_calls,
     })
 }
 
@@ -716,11 +783,14 @@ fn parse_openai_response(json: &Value, _request: &LLMRequest) -> Result<LLMRespo
         .unwrap_or("unknown")
         .to_string();
 
+    let tool_calls = parse_openai_tool_calls(message);
+
     Ok(LLMResponse {
         content,
         model,
         finish_reason,
         usage,
+        tool_calls,
     })
 }
 
@@ -776,11 +846,14 @@ fn parse_anthropic_response(json: &Value, _request: &LLMRequest) -> Result<LLMRe
         .unwrap_or("unknown")
         .to_string();
 
+    // Anthropic tool calling uses a different content-block format and is not
+    // wired up yet; this provider returns text only. See follow-up task.
     Ok(LLMResponse {
         content,
         model,
         finish_reason,
         usage,
+        tool_calls: Vec::new(),
     })
 }
 
@@ -812,11 +885,14 @@ fn parse_ollama_response(json: &Value, _request: &LLMRequest) -> Result<LLMRespo
         .unwrap_or("unknown")
         .to_string();
 
+    let tool_calls = parse_ollama_tool_calls(message);
+
     Ok(LLMResponse {
         content,
         model,
         finish_reason,
         usage,
+        tool_calls,
     })
 }
 
@@ -861,11 +937,14 @@ fn parse_qwen_response(json: &Value, _request: &LLMRequest) -> Result<LLMRespons
         .unwrap_or("unknown")
         .to_string();
 
+    let tool_calls = parse_openai_tool_calls(message);
+
     Ok(LLMResponse {
         content,
         model,
         finish_reason,
         usage,
+        tool_calls,
     })
 }
 
@@ -910,11 +989,14 @@ fn parse_codestral_response(json: &Value, _request: &LLMRequest) -> Result<LLMRe
         .unwrap_or("unknown")
         .to_string();
 
+    let tool_calls = parse_openai_tool_calls(message);
+
     Ok(LLMResponse {
         content,
         model,
         finish_reason,
         usage,
+        tool_calls,
     })
 }
 
