@@ -2,11 +2,13 @@ use anyhow::{Context, Result};
 use log::{debug, info};
 use serde_json::Value;
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::Arc;
 
 use crate::config::Config;
 use crate::llm::providers::LLMProvider;
 use crate::llm::{Conversation, Message, RequestBuilder};
+use crate::rag::{RetrievalEngine, DEFAULT_TOP_K};
 use crate::tools::parse_tool_call;
 use crate::tools::ToolRegistry;
 
@@ -59,6 +61,9 @@ pub struct Agent {
     conversation: Conversation,
     history_enabled: bool,
     confirmer: Arc<dyn Confirmer>,
+    /// Project-scoped retrieval index (T2), driving the retrieve-then-reason
+    /// pass (A2). Shared with the `search_api` tool so the index is built once.
+    retrieval: Arc<RetrievalEngine>,
 }
 
 impl Agent {
@@ -69,8 +74,11 @@ impl Agent {
     ) -> Result<Self> {
         let mut tool_registry = ToolRegistry::new();
 
+        // Build the retrieval engine first so it can be shared with the tools.
+        let retrieval = Arc::new(RetrievalEngine::new(config.codebase_path.clone()));
+
         // Register all tools
-        Self::register_default_tools(&mut tool_registry);
+        Self::register_default_tools(&mut tool_registry, &config.codebase_path, retrieval.clone());
 
         Ok(Agent {
             config: config.clone(),
@@ -80,6 +88,7 @@ impl Agent {
             history_enabled: true,
             // Default to approving actions; the binary overrides this per run mode.
             confirmer: Arc::new(AllowAll),
+            retrieval,
         })
     }
 
@@ -129,6 +138,17 @@ impl Agent {
         // than routed through `Conversation`, whose trimming could separate an
         // assistant tool-call message from its required tool-result follow-up.
         let mut messages = vec![Message::new("system", &self.config.get_system_prompt())];
+
+        // A2 — retrieve-then-reason: query the project index with the user's
+        // input and inject the version-pinned context bundle as a system message
+        // at index 1, BEFORE any generation step. This is the only LLM entry
+        // point, so retrieval is structurally guaranteed to precede reasoning.
+        // The bundle is always non-empty (it states when nothing matched), which
+        // keeps the pass auditable. It sits ahead of any tool-call/result pair,
+        // so it can never split one.
+        let bundle = self.retrieval.bundle_for(input, DEFAULT_TOP_K);
+        messages.push(Message::new("system", &bundle));
+
         messages.extend(self.conversation.get_messages());
 
         let specs = self.tool_registry.tool_specs();
@@ -270,8 +290,13 @@ impl Agent {
         Ok(result)
     }
 
-    /// Register all default tools
-    fn register_default_tools(tool_registry: &mut ToolRegistry) {
+    /// Register all default tools. `codebase_path` fixes the build/test working
+    /// directory; `retrieval` is the shared index for the `search_api` tool.
+    fn register_default_tools(
+        tool_registry: &mut ToolRegistry,
+        codebase_path: &Path,
+        retrieval: Arc<RetrievalEngine>,
+    ) {
         use std::sync::Arc;
 
         // File tools
@@ -293,6 +318,16 @@ impl Agent {
         tool_registry.register(Arc::new(crate::tools::git_tools::GitLogTool));
         tool_registry.register(Arc::new(crate::tools::git_tools::GitAddTool));
         tool_registry.register(Arc::new(crate::tools::git_tools::GitCommitTool));
+
+        // Build/test harness (T1)
+        tool_registry.register(Arc::new(
+            crate::tools::build_test_tool::BuildTestTool::new(codebase_path.to_path_buf()),
+        ));
+
+        // Project retrieval — explicit query path (T2)
+        tool_registry.register(Arc::new(crate::tools::retrieve_tool::RetrieveTool::new(
+            retrieval,
+        )));
     }
 }
 
@@ -539,5 +574,50 @@ mod tests {
         let out = agent.run_agentic_loop("read the manifest").await.unwrap();
         assert_eq!(out, "done");
         assert_eq!(confirmer.calls(), 0, "read-only tools must not prompt");
+    }
+
+    /// A2: the retrieve-then-reason pass must populate the context bundle before
+    /// the very first generation call, with the relevant project snippet in it.
+    #[tokio::test]
+    async fn retrieval_runs_before_generation() {
+        let dir = std::env::temp_dir().join(format!("cricket_rag_a2_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(
+            dir.join("src").join("lib.rs"),
+            "/// Telemetry counter.\npub fn zzqq_unique_symbol(x: i32) -> i32 { x + 1 }\n",
+        )
+        .unwrap();
+
+        let provider = Arc::new(MockProvider::new(vec![text_response("done")]));
+        let config = Config {
+            codebase_path: dir.clone(),
+            ..Config::default()
+        };
+        let mut agent = Agent::new(config, provider.clone()).unwrap();
+        let _ = agent
+            .run_agentic_loop("where is zzqq_unique_symbol defined?")
+            .await
+            .unwrap();
+
+        let requests = provider.requests.lock().unwrap();
+        assert!(!requests.is_empty());
+        let first = &requests[0];
+        assert!(
+            first
+                .messages
+                .iter()
+                .any(|m| m.role == "system" && m.content.contains("Retrieved project context")),
+            "the retrieval bundle must be injected before generation"
+        );
+        assert!(
+            first
+                .messages
+                .iter()
+                .any(|m| m.content.contains("zzqq_unique_symbol")),
+            "the retrieved snippet for the queried symbol should be present"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

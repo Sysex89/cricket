@@ -4,9 +4,11 @@ use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+pub mod build_test_tool;
 pub mod file_tools;
 pub mod git_tools;
 pub mod grep_tools;
+pub mod retrieve_tool;
 pub mod shell_tools;
 
 /// Trait for all tools that can be executed by the agent

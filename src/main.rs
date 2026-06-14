@@ -10,8 +10,10 @@ use std::fs;
 
 mod agent;
 mod config;
+mod harness;
 mod llm;
 mod models;
+mod rag;
 mod repl;
 mod tools;
 
