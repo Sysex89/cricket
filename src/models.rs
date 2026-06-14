@@ -9,16 +9,6 @@ pub struct Model {
 
 pub const MODELS: &[Model] = &[
     Model {
-        name: "devstral",
-        provider: Provider::Mistral,
-        model_id: "devstral-latest",
-    },
-    Model {
-        name: "devstral-latest",
-        provider: Provider::Mistral,
-        model_id: "devstral-latest",
-    },
-    Model {
         name: "mistral-small",
         provider: Provider::Mistral,
         model_id: "mistral-small-latest",

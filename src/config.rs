@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use crate::Provider;
 
 /// Configuration for the Cricket agent
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Config {
     /// Path to the codebase directory
     pub codebase_path: PathBuf,
@@ -35,7 +35,7 @@ impl Default for Config {
         Config {
             codebase_path: PathBuf::from("."),
             provider: Provider::Mistral,
-            model: "mistral-tiny".to_string(),
+            model: "mistral-small-latest".to_string(),
             api_key: None,
             api_url: None,
             max_tokens: 4096,
@@ -187,6 +187,24 @@ Guidelines:
 "#,
             self.codebase_path.display()
         )
+    }
+}
+
+impl fmt::Debug for Config {
+    /// Like the derived Debug, but never prints the API key in plaintext.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Config")
+            .field("codebase_path", &self.codebase_path)
+            .field("provider", &self.provider)
+            .field("model", &self.model)
+            .field("api_key", &self.api_key.as_ref().map(|_| "<redacted>"))
+            .field("api_url", &self.api_url)
+            .field("max_tokens", &self.max_tokens)
+            .field("temperature", &self.temperature)
+            .field("timeout", &self.timeout)
+            .field("stream", &self.stream)
+            .field("extra_headers", &self.extra_headers)
+            .finish()
     }
 }
 

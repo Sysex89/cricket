@@ -76,7 +76,7 @@ impl Default for LLMRequest {
     fn default() -> Self {
         LLMRequest {
             messages: Vec::new(),
-            model: "mistral-tiny".to_string(),
+            model: "mistral-small-latest".to_string(),
             max_tokens: 4096,
             temperature: 0.7,
             stream: false,

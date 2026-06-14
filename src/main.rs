@@ -34,7 +34,7 @@ struct Args {
     provider: Provider,
 
     /// Model to use
-    #[arg(long, default_value = "mistral-tiny")]
+    #[arg(long, default_value = "mistral-small")]
     model: String,
 
     /// API key for the LLM provider (overrides key files and LLM_API_KEY env var)
