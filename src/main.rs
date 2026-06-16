@@ -70,6 +70,10 @@ struct Args {
     #[arg(short = 'y', long)]
     yes: bool,
 
+    /// Start in read-only plan mode (investigate and propose a plan only)
+    #[arg(long)]
+    plan: bool,
+
     /// Disable streaming of assistant output
     #[arg(long)]
     no_stream: bool,
@@ -180,6 +184,7 @@ async fn main() -> Result<()> {
     agent.set_stream(!args.no_stream);
     agent.set_auto_save(!args.no_save);
     agent.set_compaction(!args.no_compact);
+    agent.set_plan_mode(args.plan);
 
     // List sessions and exit if requested
     if args.list_sessions {
@@ -258,7 +263,8 @@ async fn run_interactive_mode(agent: &mut Agent) -> Result<()> {
     }
 
     loop {
-        let prompt = format!("{} > ", agent.config().codebase_path.display());
+        let mode = if agent.plan_mode() { " (plan)" } else { "" };
+        let prompt = format!("{}{} > ", agent.config().codebase_path.display(), mode);
         let readline = rl.readline(&prompt);
 
         match readline {
@@ -318,10 +324,21 @@ async fn run_interactive_mode(agent: &mut Agent) -> Result<()> {
                         println!("Started new session {}", agent.session_id());
                         continue;
                     }
+                    "plan" => {
+                        agent.set_plan_mode(true);
+                        println!("Plan mode ON - read-only. Describe the task; I'll propose a plan.");
+                        continue;
+                    }
+                    "plan off" | "execute" => {
+                        agent.set_plan_mode(false);
+                        println!("Plan mode OFF - changes are now allowed.");
+                        continue;
+                    }
                     _ => {}
                 }
 
                 // Process the command
+                let was_plan = agent.plan_mode();
                 let response = agent.execute_command(&line).await;
                 match response {
                     Ok(output) => {
@@ -332,6 +349,23 @@ async fn run_interactive_mode(agent: &mut Agent) -> Result<()> {
                     }
                     Err(e) => {
                         error!("Error: {}", e);
+                    }
+                }
+
+                // After producing a plan, offer to carry it out.
+                if was_plan && agent.plan_mode() && prompt_yes_no("\nExecute this plan now?") {
+                    agent.set_plan_mode(false);
+                    println!("Switching to execution mode...");
+                    match agent
+                        .execute_command("Proceed with the implementation as planned.")
+                        .await
+                    {
+                        Ok(output) => {
+                            if !output.is_empty() {
+                                println!("{}", output);
+                            }
+                        }
+                        Err(e) => error!("Error: {}", e),
                     }
                 }
             }
@@ -345,6 +379,18 @@ async fn run_interactive_mode(agent: &mut Agent) -> Result<()> {
     Ok(())
 }
 
+/// Prompt the user for a yes/no answer, defaulting to no.
+fn prompt_yes_no(question: &str) -> bool {
+    use std::io::{self, Write};
+    print!("{} [y/N] ", question);
+    let _ = io::stdout().flush();
+    let mut line = String::new();
+    if io::stdin().read_line(&mut line).is_err() {
+        return false;
+    }
+    matches!(line.trim().to_lowercase().as_str(), "y" | "yes")
+}
+
 fn print_help() {
     println!("Cricket CLI Agent - Interactive Mode");
     println!();
@@ -356,6 +402,8 @@ fn print_help() {
     println!("  sessions         - List saved sessions");
     println!("  save             - Save the current session to disk");
     println!("  new              - Start a fresh session");
+    println!("  plan             - Enter read-only plan mode");
+    println!("  plan off         - Leave plan mode (allow changes)");
     println!("  <command>        - Execute a command or natural language request");
     println!();
     println!("Tool Usage:");
