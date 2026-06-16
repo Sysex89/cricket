@@ -86,7 +86,7 @@ Usage: cricket [OPTIONS]
 Options:
   -p, --path <DIRECTORY>      Codebase directory (default: current directory)
       --provider <PROVIDER>   LLM provider [default: mistral]
-                              [possible values: mistral, openai, anthropic, ollama]
+                              [possible values: mistral, openai, ollama]
       --model <MODEL>         Model to use [default: mistral-small-latest]
       --light-model <MODEL>   Smaller model for light tasks like compaction
                               (default on Mistral: ministral-3b-2512)
@@ -205,12 +205,17 @@ also available for explicit calls.
 
 ## Supported LLM Providers
 
+All providers speak the OpenAI standard chat/tools format. Cricket is built and
+tuned around Mistral and other open-weights models.
+
 | Provider | Endpoint | Tool calling | Streaming |
 |----------|----------|--------------|-----------|
 | **Mistral** (default) | `https://api.mistral.ai/v1/chat/completions` | native + text fallback | yes |
-| **OpenAI** | `https://api.openai.com/v1/chat/completions` | native + text fallback | yes |
+| **OpenAI-compatible** | `https://api.openai.com/v1/chat/completions` | native + text fallback | yes |
 | **Ollama** (local) | `http://localhost:11434/api/chat` | native + text fallback | yes |
-| **Anthropic** | `https://api.anthropic.com/v1/messages` | text fallback only | falls back to non-streaming |
+
+Point `--provider openai --api-url <url>` at any OpenAI-standard endpoint (e.g. a
+local vLLM/llama.cpp server or a hosted open-weights gateway) to use it.
 
 ## Architecture
 

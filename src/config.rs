@@ -101,11 +101,6 @@ impl Config {
                     .clone()
                     .unwrap_or_else(|| "https://api.openai.com/v1/chat/completions".to_string())
             }
-            Provider::Anthropic => {
-                self.api_url
-                    .clone()
-                    .unwrap_or_else(|| "https://api.anthropic.com/v1/messages".to_string())
-            }
             Provider::Ollama => {
                 self.api_url
                     .clone()
@@ -121,34 +116,22 @@ impl Config {
         // Add content type
         headers.push(("Content-Type".to_string(), "application/json".to_string()));
 
-        // Add authorization if API key is provided
+        // Add authorization if an API key is provided. All supported providers
+        // speak the OpenAI standard and authenticate with a Bearer token; Ollama
+        // runs locally and usually needs none.
         if let Some(ref api_key) = self.api_key {
             let auth_header = match self.provider {
                 Provider::Mistral | Provider::Openai => {
                     format!("Bearer {}", api_key)
                 }
-                Provider::Anthropic => {
-                    // Anthropic authenticates via the x-api-key header (added
-                    // below), not Authorization: Bearer.
-                    String::new()
-                }
                 Provider::Ollama => {
-                    // Ollama doesn't typically need API key
+                    // Ollama doesn't typically need an API key.
                     String::new()
                 }
             };
             if !auth_header.is_empty() {
                 headers.push(("Authorization".to_string(), auth_header));
             }
-        }
-
-        // Provider-specific headers
-        match self.provider {
-            Provider::Anthropic => {
-                headers.push(("x-api-key".to_string(), self.api_key.clone().unwrap_or_default()));
-                headers.push(("anthropic-version".to_string(), "2023-06-01".to_string()));
-            }
-            _ => {}
         }
 
         headers
