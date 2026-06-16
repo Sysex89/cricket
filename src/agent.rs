@@ -2,56 +2,36 @@ use anyhow::{Context, Result};
 use log::{debug, info};
 use serde_json::Value;
 use std::collections::HashMap;
-use std::path::Path;
 use std::sync::Arc;
 
 use crate::config::Config;
 use crate::llm::providers::LLMProvider;
-use crate::llm::{Conversation, Message, RequestBuilder};
-use crate::rag::{RetrievalEngine, DEFAULT_TOP_K};
+use crate::llm::{Conversation, Message, RequestBuilder, StdoutSink, ToolCall, Usage};
+use crate::router::{ModelRouter, TaskKind};
+use crate::session::{self, Session};
 use crate::tools::parse_tool_call;
 use crate::tools::ToolRegistry;
 
-/// Maximum number of tool-call iterations before the agentic loop gives up.
-const MAX_TOOL_ITERATIONS: usize = 10;
+/// Tools advertised to the model. Kept deliberately small so cheaper
+/// open-weights models stay focused and we spend fewer prompt tokens. Other
+/// registered tools remain callable if the model names them explicitly.
+const ADVERTISED_TOOLS: &[&str] = &[
+    "read_file",
+    "edit_file",
+    "write_file",
+    "list_files",
+    "delete_file",
+    "grep",
+    "bash",
+    "git",
+];
 
-/// Decides whether a destructive tool call may proceed. The agent consults this
-/// before autonomously running any tool whose `is_destructive()` is true.
-pub trait Confirmer: Send + Sync {
-    /// Return `true` to allow the action. `prompt` describes what will run.
-    fn confirm(&self, prompt: &str) -> bool;
-}
-
-/// Approves every action (used by the `--yes` flag).
-pub struct AllowAll;
-impl Confirmer for AllowAll {
-    fn confirm(&self, _prompt: &str) -> bool {
-        true
-    }
-}
-
-/// Declines every action — the safe default for non-interactive runs.
-pub struct DenyAll;
-impl Confirmer for DenyAll {
-    fn confirm(&self, _prompt: &str) -> bool {
-        false
-    }
-}
-
-/// Prompts the user on the terminal for a yes/no answer (interactive mode).
-pub struct StdinConfirmer;
-impl Confirmer for StdinConfirmer {
-    fn confirm(&self, prompt: &str) -> bool {
-        use std::io::Write;
-        print!("{} [y/N] ", prompt);
-        let _ = std::io::stdout().flush();
-        let mut input = String::new();
-        if std::io::stdin().read_line(&mut input).is_err() {
-            return false;
-        }
-        matches!(input.trim().to_lowercase().as_str(), "y" | "yes")
-    }
-}
+/// Appended to the system prompt while in plan mode.
+const PLAN_MODE_SUFFIX: &str = "\n\nPLAN MODE (read-only): Investigate the \
+codebase using only read-only tools (read_file, list_files, grep, git status/\
+diff/log). Do NOT modify files or run shell commands. When you understand the \
+task, respond with a concise, numbered implementation plan and stop. The user \
+will review the plan before anything is executed.";
 
 /// The main agent that orchestrates tool usage and LLM interaction
 pub struct Agent {
@@ -59,48 +39,140 @@ pub struct Agent {
     tool_registry: ToolRegistry,
     llm_provider: Arc<dyn LLMProvider + Send + Sync>,
     conversation: Conversation,
-    history_enabled: bool,
-    confirmer: Arc<dyn Confirmer>,
-    /// Project-scoped retrieval index (T2), driving the retrieve-then-reason
-    /// pass (A2). Shared with the `search_api` tool so the index is built once.
-    retrieval: Arc<RetrievalEngine>,
+    /// Max LLM<->tool round trips per user turn before giving up
+    max_iterations: usize,
+    /// Skip the approval prompt for destructive tools (non-interactive use)
+    auto_approve: bool,
+    /// Stream assistant text to stdout as it arrives
+    stream: bool,
+    /// Cumulative token usage across the session
+    total_usage: Usage,
+    /// The session this agent is recording into
+    session: Session,
+    /// Persist the session to disk after each turn
+    auto_save: bool,
+    /// Summarize older history once it grows past `compact_threshold` tokens
+    compact_enabled: bool,
+    /// Estimated-token threshold that triggers compaction
+    compact_threshold: usize,
+    /// Number of most-recent messages kept verbatim during compaction
+    keep_recent: usize,
+    /// Read-only planning mode: destructive tools are blocked
+    plan_mode: bool,
+    /// Routes tasks to models (main vs. light)
+    router: ModelRouter,
 }
 
 impl Agent {
     /// Create a new agent
-    pub fn new(
-        config: Config,
-        llm_provider: Arc<dyn LLMProvider>,
-    ) -> Result<Self> {
+    pub fn new(config: Config, llm_provider: Arc<dyn LLMProvider>) -> Result<Self> {
         let mut tool_registry = ToolRegistry::new();
+        Self::register_default_tools(&mut tool_registry);
 
-        // Build the retrieval engine first so it can be shared with the tools.
-        let retrieval = Arc::new(RetrievalEngine::new(config.codebase_path.clone()));
-
-        // Register all tools
-        Self::register_default_tools(&mut tool_registry, &config.codebase_path, retrieval.clone());
+        let session = Session::new(&config.model);
+        let router = ModelRouter::new(
+            config.provider,
+            config.model.clone(),
+            config.light_model.clone(),
+        );
 
         Ok(Agent {
             config: config.clone(),
             tool_registry,
             llm_provider,
-            conversation: Conversation::new(50), // Keep 50 messages in history
-            history_enabled: true,
-            // Default to approving actions; the binary overrides this per run mode.
-            confirmer: Arc::new(AllowAll),
-            retrieval,
+            conversation: Conversation::new(200),
+            max_iterations: 10,
+            auto_approve: false,
+            stream: false,
+            total_usage: Usage::default(),
+            session,
+            auto_save: true,
+            compact_enabled: true,
+            compact_threshold: 6000,
+            keep_recent: 8,
+            plan_mode: false,
+            router,
         })
-    }
-
-    /// Set the confirmation policy for destructive tool calls.
-    pub fn with_confirmer(mut self, confirmer: Arc<dyn Confirmer>) -> Self {
-        self.confirmer = confirmer;
-        self
     }
 
     /// Get the agent's configuration
     pub fn config(&self) -> &Config {
         &self.config
+    }
+
+    /// Set the maximum number of tool iterations per user turn
+    pub fn set_max_iterations(&mut self, max: usize) {
+        self.max_iterations = max.max(1);
+    }
+
+    /// Auto-approve destructive tool calls without prompting
+    pub fn set_auto_approve(&mut self, auto: bool) {
+        self.auto_approve = auto;
+    }
+
+    /// Stream assistant text to stdout as it is generated
+    pub fn set_stream(&mut self, stream: bool) {
+        self.stream = stream;
+    }
+
+    /// Persist the session to disk after each turn
+    pub fn set_auto_save(&mut self, auto_save: bool) {
+        self.auto_save = auto_save;
+    }
+
+    /// Enable/disable automatic history compaction
+    pub fn set_compaction(&mut self, enabled: bool) {
+        self.compact_enabled = enabled;
+    }
+
+    /// Enter/leave read-only plan mode
+    pub fn set_plan_mode(&mut self, enabled: bool) {
+        self.plan_mode = enabled;
+    }
+
+    /// Whether the agent is currently in plan mode
+    pub fn plan_mode(&self) -> bool {
+        self.plan_mode
+    }
+
+    /// The id of the current session
+    pub fn session_id(&self) -> &str {
+        &self.session.id
+    }
+
+    /// Resume a previously saved session, loading its messages.
+    pub fn resume(&mut self, session: Session) {
+        self.conversation.set_messages(session.messages.clone());
+        self.session = session;
+    }
+
+    /// Start a fresh session, clearing history.
+    pub fn new_session(&mut self) {
+        self.conversation.clear();
+        self.session = Session::new(&self.config.model);
+    }
+
+    /// Force-save the current session regardless of the auto-save setting.
+    pub fn save_session(&mut self) -> Result<std::path::PathBuf> {
+        self.sync_session();
+        self.session.save()
+    }
+
+    /// Copy the live conversation into the session record.
+    fn sync_session(&mut self) {
+        self.session.messages = self.conversation.get_messages();
+        self.session.updated_at = session::now_secs();
+    }
+
+    /// Persist after a turn if auto-save is on (failures are logged, not fatal).
+    fn persist(&mut self) {
+        if !self.auto_save {
+            return;
+        }
+        self.sync_session();
+        if let Err(e) = self.session.save() {
+            log::warn!("Failed to save session: {}", e);
+        }
     }
 
     /// List all available tools
@@ -110,140 +182,158 @@ impl Agent {
         tools
     }
 
-    /// Execute a command: explicit `tool(name=val)` syntax runs directly and
-    /// offline; everything else is routed through the LLM tool-calling loop.
+    /// Execute a command. An explicit `tool(args)` call is run directly as a
+    /// convenience; anything else is handed to the agent loop.
     pub async fn execute_command(&mut self, input: &str) -> Result<String> {
-        // Backward-compatible fast path: explicit tool-call syntax bypasses the LLM.
         if let Some((tool_name, args)) = parse_tool_call(input) {
-            debug!("Parsed as explicit tool call: {} with args {:?}", tool_name, args);
-            return self.execute_tool(&tool_name, args).await;
+            if self.tool_registry.get(&tool_name).is_some() {
+                debug!("Direct tool call: {} with args {:?}", tool_name, args);
+                if self.plan_mode && self.tool_registry.is_destructive(&tool_name) {
+                    return Ok(format!(
+                        "Blocked: '{}' is not allowed in plan mode (read-only).",
+                        tool_name
+                    ));
+                }
+                if self.tool_registry.is_destructive(&tool_name) && !self.approve(&tool_name, &args) {
+                    return Ok(format!("Skipped: user declined to run {}.", tool_name));
+                }
+                return self.invoke_tool(&tool_name, args).await;
+            }
         }
 
-        // Otherwise, let the model decide which tools to call.
-        self.run_agentic_loop(input).await
+        self.run_turn(input).await
     }
 
-    /// Drive the LLM in a loop: send the conversation plus tool specs, execute any
-    /// requested tool calls, feed the results back, and repeat until the model
-    /// answers with plain text (or the iteration cap is reached).
-    pub async fn run_agentic_loop(&mut self, input: &str) -> Result<String> {
-        info!("Running agentic loop for request: {}", input);
+    /// Run one user turn and persist the session afterward.
+    pub async fn run_turn(&mut self, input: &str) -> Result<String> {
+        let result = self.run_turn_inner(input).await;
+        self.persist();
+        result
+    }
 
-        // Persist the user's input to durable history as a single clean message.
-        if self.history_enabled {
-            self.conversation.add_message("user", input);
+    /// Run one user turn through the agent loop: call the model, execute any
+    /// tools it requests, feed the results back, and repeat until it produces a
+    /// final answer or we hit the iteration cap.
+    async fn run_turn_inner(&mut self, input: &str) -> Result<String> {
+        self.conversation.add_message("user", input);
+
+        let mut system_prompt = self.config.get_system_prompt();
+        if self.plan_mode {
+            system_prompt.push_str(PLAN_MODE_SUFFIX);
         }
+        let tools = self.tool_registry.tool_specs(ADVERTISED_TOOLS);
 
-        // Build the working message vector for this turn. It is kept local rather
-        // than routed through `Conversation`, whose trimming could separate an
-        // assistant tool-call message from its required tool-result follow-up.
-        let mut messages = vec![Message::new("system", &self.config.get_system_prompt())];
+        for _ in 0..self.max_iterations {
+            // Summarize older history if the conversation has grown too large.
+            self.maybe_compact().await;
 
-        // A2 — retrieve-then-reason: query the project index with the user's
-        // input and inject the version-pinned context bundle as a system message
-        // at index 1, BEFORE any generation step. This is the only LLM entry
-        // point, so retrieval is structurally guaranteed to precede reasoning.
-        // The bundle is always non-empty (it states when nothing matched), which
-        // keeps the pass auditable. It sits ahead of any tool-call/result pair,
-        // so it can never split one.
-        let bundle = self.retrieval.bundle_for(input, DEFAULT_TOP_K);
-        messages.push(Message::new("system", &bundle));
-
-        messages.extend(self.conversation.get_messages());
-
-        let specs = self.tool_registry.tool_specs();
-
-        for iteration in 0..MAX_TOOL_ITERATIONS {
             let request = RequestBuilder::new()
-                .with_model(&self.config.model)
+                .with_model(self.router.model_for(TaskKind::Reasoning))
                 .with_max_tokens(self.config.max_tokens)
                 .with_temperature(self.config.temperature)
-                .with_stream(false) // tool calling requires non-streaming responses
-                .with_messages(messages.clone())
-                .with_tools(specs.clone())
+                .with_stream(false)
+                .add_system_message(&system_prompt)
+                .with_messages(self.conversation.get_messages())
+                .with_tools(tools.clone())
                 .build();
 
-            let response = self
-                .llm_provider
-                .chat(request)
-                .await
-                .context("Failed to get response from LLM")?;
+            let response = if self.stream {
+                let mut sink = StdoutSink;
+                self.llm_provider
+                    .chat_stream(request, &mut sink)
+                    .await
+                    .context("Failed to get response from LLM")?
+            } else {
+                self.llm_provider
+                    .chat(request)
+                    .await
+                    .context("Failed to get response from LLM")?
+            };
 
+            self.record_usage(&response.usage);
+
+            // No tool calls => this is the final answer.
             if response.tool_calls.is_empty() {
-                // Final answer: record it in durable history and return.
-                if self.history_enabled {
-                    self.conversation.add_message("assistant", &response.content);
+                self.conversation.add_message("assistant", &response.content);
+                if self.stream {
+                    // Text was already streamed to stdout; just end the line.
+                    println!();
+                    return Ok(String::new());
                 }
                 return Ok(response.content);
             }
 
-            debug!(
-                "Iteration {}: model requested {} tool call(s)",
-                iteration,
-                response.tool_calls.len()
-            );
-
-            // The assistant message carrying the tool calls must precede the results.
-            messages.push(Message::assistant_with_tool_calls(
+            // Record the assistant's tool-call turn, surfacing any interim text.
+            if self.stream {
+                // Streamed live; terminate the line if anything was printed.
+                if !response.content.trim().is_empty() {
+                    println!();
+                }
+            } else if !response.content.trim().is_empty() {
+                println!("{}", response.content);
+            }
+            self.conversation.push(Message::assistant_tool_calls(
                 &response.content,
                 response.tool_calls.clone(),
             ));
 
-            // Execute each requested tool and append its result. Tool errors are fed
-            // back as content so the model can self-correct rather than aborting.
-            for call in &response.tool_calls {
-                let result = self
-                    .execute_tool_for_loop(&call.name, &call.arguments)
-                    .await
-                    .unwrap_or_else(|e| format!("Error: {}", e));
-                messages.push(Message::tool_result(&call.id, &call.name, &result));
+            // Execute each requested call and feed results back. Tool errors are
+            // returned to the model so it can recover rather than aborting.
+            for call in response.tool_calls.clone() {
+                let result_text = match self.run_tool_call(&call).await {
+                    Ok(text) => text,
+                    Err(e) => format!("Error: {}", e),
+                };
+                self.conversation
+                    .push(Message::tool_result(&call.id, &call.name, &result_text));
             }
         }
 
-        let msg = format!(
-            "Reached the maximum of {} tool iterations without a final answer; stopping to avoid a loop.",
-            MAX_TOOL_ITERATIONS
-        );
-        if self.history_enabled {
-            self.conversation.add_message("assistant", &msg);
-        }
-        Ok(msg)
+        Ok(format!(
+            "Stopped after {} tool iterations without a final answer.",
+            self.max_iterations
+        ))
     }
 
-    /// Convert a tool call's JSON arguments into the registry's argument map,
-    /// resolve relative paths, and execute the tool. Used by the agentic loop.
-    async fn execute_tool_for_loop(&self, name: &str, arguments: &Value) -> Result<String> {
-        let mut args: HashMap<String, Value> = arguments
+    /// Validate, gate, and execute a single tool call from the model.
+    async fn run_tool_call(&mut self, call: &ToolCall) -> Result<String> {
+        if self.tool_registry.get(&call.name).is_none() {
+            return Err(anyhow::anyhow!(
+                "Unknown tool '{}'. Available tools: {}",
+                call.name,
+                ADVERTISED_TOOLS.join(", ")
+            ));
+        }
+
+        let args: HashMap<String, Value> = call
+            .arguments
             .as_object()
-            .map(|m| m.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+            .map(|o| o.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
             .unwrap_or_default();
-        self.absolutize_path_args(&mut args);
 
-        // Safety gate: destructive tools require confirmation before running. A
-        // decline is fed back as a normal result so the model can adapt.
-        let is_destructive = self
-            .tool_registry
-            .get(name)
-            .map(|t| t.is_destructive())
-            .unwrap_or(false);
-        if is_destructive {
-            let prompt = format!(
-                "Cricket wants to run the destructive tool '{}' with arguments {:?}. Allow?",
-                name, args
-            );
-            if !self.confirmer.confirm(&prompt) {
-                return Ok(format!(
-                    "Action declined: the user did not approve running the '{}' tool.",
-                    name
-                ));
-            }
+        if self.plan_mode && self.tool_registry.is_destructive(&call.name) {
+            return Ok(format!(
+                "Blocked: '{}' modifies the system and is not allowed in plan mode. \
+                 Investigate with read-only tools and present a plan instead.",
+                call.name
+            ));
         }
 
-        self.tool_registry.execute(name, args).await
+        if self.tool_registry.is_destructive(&call.name) && !self.approve(&call.name, &args) {
+            return Ok(format!("User declined to run {}.", call.name));
+        }
+
+        info!("→ {}({})", call.name, compact_args(&args));
+        self.invoke_tool(&call.name, args).await
     }
 
-    /// Resolve a relative `path` argument against the configured codebase path.
-    fn absolutize_path_args(&self, args: &mut HashMap<String, Value>) {
+    /// Normalize paths and execute a tool against the registry.
+    async fn invoke_tool(
+        &mut self,
+        tool_name: &str,
+        args: HashMap<String, Value>,
+    ) -> Result<String> {
+        let mut args = args;
         if let Some(path_val) = args.get_mut("path") {
             if let Some(path_str) = path_val.as_str() {
                 let path = std::path::PathBuf::from(path_str);
@@ -255,369 +345,421 @@ impl Agent {
                 }
             }
         }
-    }
 
-    /// Execute a tool by name with arguments (explicit-call path).
-    pub async fn execute_tool(
-        &mut self,
-        tool_name: &str,
-        args: HashMap<String, Value>,
-    ) -> Result<String> {
-        debug!("Executing tool: {} with args {:?}", tool_name, args);
-
-        // Convert relative paths to absolute if needed
-        let mut args_clone = args.clone();
-        self.absolutize_path_args(&mut args_clone);
-
-        // Add to conversation history first (with original args)
-        if self.history_enabled {
-            let user_content = format!("Tool call: {}({:?})", tool_name, args);
-            self.conversation.add_message("user", &user_content);
-        }
-
-        // Execute the tool
-        let result = self
-            .tool_registry
-            .execute(tool_name, args_clone)
+        self.tool_registry
+            .execute(tool_name, args)
             .await
-            .context(format!("Failed to execute tool: {}", tool_name))?;
-
-        // Add to conversation history
-        if self.history_enabled {
-            self.conversation.add_message("assistant", &result);
-        }
-
-        Ok(result)
+            .context(format!("Failed to execute tool: {}", tool_name))
     }
 
-    /// Register all default tools. `codebase_path` fixes the build/test working
-    /// directory; `retrieval` is the shared index for the `search_api` tool.
-    fn register_default_tools(
-        tool_registry: &mut ToolRegistry,
-        codebase_path: &Path,
-        retrieval: Arc<RetrievalEngine>,
-    ) {
+    /// Prompt the user to approve a destructive tool call.
+    fn approve(&self, name: &str, args: &HashMap<String, Value>) -> bool {
+        if self.auto_approve {
+            return true;
+        }
+
+        use std::io::{self, Write};
+        println!("\n⚠  Cricket wants to run a potentially destructive operation:");
+        println!("   {}({})", name, compact_args(args));
+        print!("   Proceed? [y/N] ");
+        let _ = io::stdout().flush();
+
+        let mut line = String::new();
+        if io::stdin().read_line(&mut line).is_err() {
+            return false;
+        }
+        matches!(line.trim().to_lowercase().as_str(), "y" | "yes")
+    }
+
+    fn record_usage(&mut self, usage: &Option<Usage>) {
+        if let Some(u) = usage {
+            self.total_usage.prompt_tokens += u.prompt_tokens;
+            self.total_usage.completion_tokens += u.completion_tokens;
+            self.total_usage.total_tokens += u.total_tokens;
+            info!(
+                "tokens: {} in + {} out = {} (session total {})",
+                u.prompt_tokens, u.completion_tokens, u.total_tokens, self.total_usage.total_tokens
+            );
+        }
+    }
+
+    /// If the conversation has grown past the threshold, summarize the older
+    /// messages with the model and replace them with a single summary, keeping
+    /// the system prompt and the most recent messages intact. Failures are
+    /// logged and left non-fatal so a turn can still proceed.
+    async fn maybe_compact(&mut self) {
+        if !self.compact_enabled || self.conversation.estimated_tokens() < self.compact_threshold {
+            return;
+        }
+
+        let messages = self.conversation.get_messages();
+        let system: Vec<Message> = messages.iter().filter(|m| m.role == "system").cloned().collect();
+        let non_system: Vec<Message> =
+            messages.iter().filter(|m| m.role != "system").cloned().collect();
+
+        if non_system.len() <= self.keep_recent {
+            return;
+        }
+
+        let split = non_system.len() - self.keep_recent;
+        let older = &non_system[..split];
+
+        // Keep the recent tail, but don't let it start with an orphaned tool
+        // result (providers reject a tool message without its preceding call).
+        let mut recent = non_system[split..].to_vec();
+        while recent.first().map(|m| m.role == "tool").unwrap_or(false) {
+            recent.remove(0);
+        }
+
+        if older.len() < 2 {
+            return;
+        }
+
+        let summary = match self.summarize(older).await {
+            Ok(s) if !s.trim().is_empty() => s,
+            Ok(_) => return,
+            Err(e) => {
+                log::warn!("Compaction skipped: {}", e);
+                return;
+            }
+        };
+
+        let mut rebuilt = system;
+        rebuilt.push(Message::new(
+            "user",
+            &format!("[Summary of earlier conversation]\n{}", summary),
+        ));
+        rebuilt.extend(recent);
+        self.conversation.set_messages(rebuilt);
+        info!(
+            "Compacted conversation: summarized {} earlier messages with {}",
+            older.len(),
+            self.router.model_for(TaskKind::Light)
+        );
+    }
+
+    /// Ask the model for a concise summary of a slice of older messages.
+    async fn summarize(&mut self, messages: &[Message]) -> Result<String> {
+        let mut transcript = String::new();
+        for m in messages {
+            if !m.content.trim().is_empty() {
+                transcript.push_str(&format!("{}: {}\n", m.role, m.content));
+            }
+            for tc in &m.tool_calls {
+                transcript.push_str(&format!("assistant called {}({})\n", tc.name, tc.arguments));
+            }
+        }
+
+        let request = RequestBuilder::new()
+            .with_model(self.router.model_for(TaskKind::Light))
+            .with_max_tokens(512)
+            .with_temperature(0.3)
+            .with_stream(false)
+            .add_system_message(
+                "Summarize this coding-session transcript concisely. Preserve key decisions, \
+                 file paths touched, important findings, and any unfinished tasks. \
+                 Output only the summary.",
+            )
+            .add_user_message(&transcript)
+            .build();
+
+        let response = self
+            .llm_provider
+            .chat(request)
+            .await
+            .context("Failed to summarize conversation for compaction")?;
+        self.record_usage(&response.usage);
+        Ok(response.content)
+    }
+
+    /// Register all default tools
+    fn register_default_tools(tool_registry: &mut ToolRegistry) {
         use std::sync::Arc;
 
-        // File tools
         tool_registry.register(Arc::new(crate::tools::file_tools::ReadFileTool));
+        tool_registry.register(Arc::new(crate::tools::file_tools::EditFileTool));
         tool_registry.register(Arc::new(crate::tools::file_tools::WriteFileTool));
         tool_registry.register(Arc::new(crate::tools::file_tools::ListFilesTool));
         tool_registry.register(Arc::new(crate::tools::file_tools::DeleteFileTool));
 
-        // Shell tool
         tool_registry.register(Arc::new(crate::tools::shell_tools::ShellTool));
-
-        // Grep tool
         tool_registry.register(Arc::new(crate::tools::grep_tools::GrepTool));
 
-        // Git tools
         tool_registry.register(Arc::new(crate::tools::git_tools::GitTool));
         tool_registry.register(Arc::new(crate::tools::git_tools::GitStatusTool));
         tool_registry.register(Arc::new(crate::tools::git_tools::GitDiffTool));
         tool_registry.register(Arc::new(crate::tools::git_tools::GitLogTool));
         tool_registry.register(Arc::new(crate::tools::git_tools::GitAddTool));
         tool_registry.register(Arc::new(crate::tools::git_tools::GitCommitTool));
+    }
 
-        // Build/test harness (T1)
-        tool_registry.register(Arc::new(
-            crate::tools::build_test_tool::BuildTestTool::new(codebase_path.to_path_buf()),
-        ));
-
-        // Project retrieval — explicit query path (T2)
-        tool_registry.register(Arc::new(crate::tools::retrieve_tool::RetrieveTool::new(
-            retrieval,
-        )));
+    /// Clear conversation history
+    pub fn clear_history(&mut self) {
+        self.conversation.clear();
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::llm::{LLMRequest, LLMResponse, ToolCall};
+    use super::Agent;
+    use crate::config::Config;
+    use crate::llm::providers::LLMProvider;
+    use crate::llm::{LLMRequest, LLMResponse, Message, ToolCall};
+    use anyhow::Result;
     use async_trait::async_trait;
     use serde_json::json;
     use std::collections::VecDeque;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::Mutex;
+    use std::sync::{Arc, Mutex};
 
-    /// A scripted LLM provider for testing the agentic loop offline. It returns
-    /// queued responses in order and records every request it receives.
+    /// A provider that replays a scripted queue of responses and records the
+    /// messages it was asked about on each call.
     struct MockProvider {
         responses: Mutex<VecDeque<LLMResponse>>,
-        requests: Mutex<Vec<LLMRequest>>,
-    }
-
-    impl MockProvider {
-        fn new(responses: Vec<LLMResponse>) -> Self {
-            MockProvider {
-                responses: Mutex::new(responses.into_iter().collect()),
-                requests: Mutex::new(Vec::new()),
-            }
-        }
+        seen: Mutex<Vec<Vec<Message>>>,
     }
 
     #[async_trait]
     impl LLMProvider for MockProvider {
         async fn chat(&self, request: LLMRequest) -> Result<LLMResponse> {
-            self.requests.lock().unwrap().push(request);
-            let resp = self
+            self.seen.lock().unwrap().push(request.messages.clone());
+            let next = self
                 .responses
                 .lock()
                 .unwrap()
                 .pop_front()
-                .unwrap_or_else(|| text_response("(no more scripted responses)"));
-            Ok(resp)
+                .expect("mock ran out of scripted responses");
+            Ok(next)
         }
-
         fn name(&self) -> &str {
             "mock"
         }
-
         async fn is_available(&self) -> bool {
             true
         }
     }
 
-    fn text_response(content: &str) -> LLMResponse {
+    fn response(content: &str, tool_calls: Vec<ToolCall>) -> LLMResponse {
         LLMResponse {
             content: content.to_string(),
             model: "mock".to_string(),
             finish_reason: Some("stop".to_string()),
             usage: None,
-            tool_calls: Vec::new(),
-        }
-    }
-
-    fn tool_call_response(id: &str, name: &str, arguments: Value) -> LLMResponse {
-        LLMResponse {
-            content: String::new(),
-            model: "mock".to_string(),
-            finish_reason: Some("tool_calls".to_string()),
-            usage: None,
-            tool_calls: vec![ToolCall {
-                id: id.to_string(),
-                name: name.to_string(),
-                arguments,
-            }],
-        }
-    }
-
-    fn test_agent(provider: Arc<dyn LLMProvider>) -> Agent {
-        Agent::new(Config::default(), provider).unwrap()
-    }
-
-    /// A confirmer that returns a fixed answer and counts how often it is asked.
-    struct RecordingConfirmer {
-        answer: bool,
-        calls: AtomicUsize,
-    }
-
-    impl RecordingConfirmer {
-        fn new(answer: bool) -> Self {
-            RecordingConfirmer {
-                answer,
-                calls: AtomicUsize::new(0),
-            }
-        }
-
-        fn calls(&self) -> usize {
-            self.calls.load(Ordering::SeqCst)
-        }
-    }
-
-    impl Confirmer for RecordingConfirmer {
-        fn confirm(&self, _prompt: &str) -> bool {
-            self.calls.fetch_add(1, Ordering::SeqCst);
-            self.answer
+            tool_calls,
         }
     }
 
     #[tokio::test]
-    async fn returns_text_when_no_tool_calls() {
-        let provider = Arc::new(MockProvider::new(vec![text_response("hello there")]));
-        let mut agent = test_agent(provider.clone());
-        let out = agent.run_agentic_loop("hi").await.unwrap();
-        assert_eq!(out, "hello there");
-        // The tool registry must not have been touched: a single request was made.
-        assert_eq!(provider.requests.lock().unwrap().len(), 1);
-    }
-
-    #[tokio::test]
-    async fn executes_tool_then_returns_final_text() {
-        let provider = Arc::new(MockProvider::new(vec![
-            tool_call_response("call_1", "read_file", json!({"path": "Cargo.toml"})),
-            text_response("done reading"),
-        ]));
-        let mut agent = test_agent(provider.clone());
-        let out = agent.run_agentic_loop("read the manifest").await.unwrap();
-        assert_eq!(out, "done reading");
-
-        // Two round-trips, and the second must carry a tool-role result that echoes
-        // the originating call id and contains the file's contents.
-        let requests = provider.requests.lock().unwrap();
-        assert_eq!(requests.len(), 2);
-        let tool_msg = requests[1]
-            .messages
-            .iter()
-            .find(|m| m.role == "tool")
-            .expect("a tool-role message should be present in the follow-up request");
-        assert_eq!(tool_msg.tool_call_id.as_deref(), Some("call_1"));
-        assert!(tool_msg.content.contains("[package]"));
-    }
-
-    #[tokio::test]
-    async fn unknown_tool_error_is_fed_back() {
-        let provider = Arc::new(MockProvider::new(vec![
-            tool_call_response("call_1", "does_not_exist", json!({})),
-            text_response("recovered"),
-        ]));
-        let mut agent = test_agent(provider.clone());
-        let out = agent.run_agentic_loop("do a thing").await.unwrap();
-        assert_eq!(out, "recovered");
-
-        let requests = provider.requests.lock().unwrap();
-        let tool_msg = requests[1]
-            .messages
-            .iter()
-            .find(|m| m.role == "tool")
-            .expect("the failed tool call should still produce a tool-role result");
-        assert!(tool_msg.content.contains("not found"));
-    }
-
-    #[tokio::test]
-    async fn stops_after_max_iterations() {
-        // Always request a tool call so the model never produces a final answer.
-        let responses: Vec<LLMResponse> = (0..MAX_TOOL_ITERATIONS + 5)
-            .map(|i| tool_call_response(&format!("call_{}", i), "does_not_exist", json!({})))
-            .collect();
-        let provider = Arc::new(MockProvider::new(responses));
-        let mut agent = test_agent(provider.clone());
-        let out = agent.run_agentic_loop("loop forever").await.unwrap();
-
-        assert!(out.contains("maximum"));
-        assert_eq!(
-            provider.requests.lock().unwrap().len(),
-            MAX_TOOL_ITERATIONS
-        );
-    }
-
-    #[tokio::test]
-    async fn destructive_tool_declined_is_not_run() {
-        let target = std::env::temp_dir().join("cricket_test_declined_write.txt");
-        let _ = std::fs::remove_file(&target);
-
-        let provider = Arc::new(MockProvider::new(vec![
-            tool_call_response(
-                "call_1",
-                "write_file",
-                json!({"path": target.to_string_lossy(), "content": "nope", "overwrite": true}),
+    async fn loop_executes_tool_then_returns_final_answer() {
+        let scripted = VecDeque::from(vec![
+            // Turn 1: ask to list the src directory.
+            response(
+                "",
+                vec![ToolCall {
+                    id: "call00001".to_string(),
+                    name: "list_files".to_string(),
+                    arguments: json!({ "path": "src" }),
+                }],
             ),
-            text_response("ok"),
-        ]));
-        let confirmer = Arc::new(RecordingConfirmer::new(false));
-        let mut agent = Agent::new(Config::default(), provider.clone())
-            .unwrap()
-            .with_confirmer(confirmer.clone());
+            // Turn 2: final answer, no further tools.
+            response("Listed the source files.", vec![]),
+        ]);
 
-        let out = agent.run_agentic_loop("write a file").await.unwrap();
-        assert_eq!(out, "ok");
-        assert_eq!(confirmer.calls(), 1, "the destructive tool should prompt once");
-        assert!(!target.exists(), "declined write must not create the file");
+        let mock = Arc::new(MockProvider {
+            responses: Mutex::new(scripted),
+            seen: Mutex::new(Vec::new()),
+        });
 
-        let requests = provider.requests.lock().unwrap();
-        let tool_msg = requests[1]
-            .messages
+        let mut agent = Agent::new(Config::default(), mock.clone()).unwrap();
+        agent.set_auto_approve(true);
+        agent.set_auto_save(false);
+
+        let result = agent.run_turn("list the source files").await.unwrap();
+        assert_eq!(result, "Listed the source files.");
+
+        // The provider should have been called twice, and the second call must
+        // include the tool result fed back into the conversation.
+        let seen = mock.seen.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        let second_turn = &seen[1];
+        let tool_msg = second_turn
             .iter()
             .find(|m| m.role == "tool")
-            .unwrap();
-        assert!(tool_msg.content.contains("declined"));
+            .expect("tool result should be in the conversation on the second call");
+        assert_eq!(tool_msg.name.as_deref(), Some("list_files"));
+        assert!(tool_msg.content.contains("main.rs"));
     }
 
     #[tokio::test]
-    async fn destructive_tool_approved_runs() {
-        let target = std::env::temp_dir().join("cricket_test_approved_write.txt");
-        let _ = std::fs::remove_file(&target);
+    async fn loop_stops_at_iteration_cap() {
+        // Always asks for another tool call; the loop must terminate.
+        let mut scripted = VecDeque::new();
+        for _ in 0..10 {
+            scripted.push_back(response(
+                "",
+                vec![ToolCall {
+                    id: "call00001".to_string(),
+                    name: "list_files".to_string(),
+                    arguments: json!({ "path": "src" }),
+                }],
+            ));
+        }
 
-        let provider = Arc::new(MockProvider::new(vec![
-            tool_call_response(
-                "call_1",
-                "write_file",
-                json!({"path": target.to_string_lossy(), "content": "yes", "overwrite": true}),
+        let mock = Arc::new(MockProvider {
+            responses: Mutex::new(scripted),
+            seen: Mutex::new(Vec::new()),
+        });
+
+        let mut agent = Agent::new(Config::default(), mock).unwrap();
+        agent.set_auto_approve(true);
+        agent.set_auto_save(false);
+        agent.set_max_iterations(3);
+
+        let result = agent.run_turn("loop forever").await.unwrap();
+        assert!(result.contains("Stopped after 3 tool iterations"));
+    }
+
+    #[tokio::test]
+    async fn unknown_tool_is_reported_back_to_model() {
+        let scripted = VecDeque::from(vec![
+            response(
+                "",
+                vec![ToolCall {
+                    id: "call00001".to_string(),
+                    name: "make_coffee".to_string(),
+                    arguments: json!({}),
+                }],
             ),
-            text_response("ok"),
-        ]));
-        let confirmer = Arc::new(RecordingConfirmer::new(true));
-        let mut agent = Agent::new(Config::default(), provider.clone())
-            .unwrap()
-            .with_confirmer(confirmer.clone());
+            response("Sorry, I can't do that.", vec![]),
+        ]);
 
-        let out = agent.run_agentic_loop("write a file").await.unwrap();
-        assert_eq!(out, "ok");
-        assert_eq!(confirmer.calls(), 1);
-        assert_eq!(std::fs::read_to_string(&target).unwrap(), "yes");
+        let mock = Arc::new(MockProvider {
+            responses: Mutex::new(scripted),
+            seen: Mutex::new(Vec::new()),
+        });
 
+        let mut agent = Agent::new(Config::default(), mock.clone()).unwrap();
+        agent.set_auto_approve(true);
+        agent.set_auto_save(false);
+
+        let result = agent.run_turn("make coffee").await.unwrap();
+        assert_eq!(result, "Sorry, I can't do that.");
+
+        let seen = mock.seen.lock().unwrap();
+        let tool_msg = seen[1]
+            .iter()
+            .find(|m| m.role == "tool")
+            .expect("error should be fed back as a tool result");
+        assert!(tool_msg.content.contains("Unknown tool"));
+    }
+
+    #[tokio::test]
+    async fn plan_mode_blocks_destructive_tools() {
+        let target =
+            std::env::temp_dir().join(format!("cricket-plan-{}.txt", crate::session::now_secs()));
         let _ = std::fs::remove_file(&target);
+
+        let scripted = VecDeque::from(vec![
+            // Model tries to write a file while in plan mode.
+            response(
+                "",
+                vec![ToolCall {
+                    id: "call00001".to_string(),
+                    name: "write_file".to_string(),
+                    arguments: json!({ "path": target.to_str().unwrap(), "content": "x", "overwrite": true }),
+                }],
+            ),
+            // Then it presents a plan.
+            response("Plan: 1) edit the file 2) test.", vec![]),
+        ]);
+
+        let mock = Arc::new(MockProvider {
+            responses: Mutex::new(scripted),
+            seen: Mutex::new(Vec::new()),
+        });
+
+        let mut agent = Agent::new(Config::default(), mock.clone()).unwrap();
+        agent.set_auto_approve(true); // would approve, but plan mode must override
+        agent.set_auto_save(false);
+        agent.set_plan_mode(true);
+
+        let result = agent.run_turn("change the file").await.unwrap();
+        assert_eq!(result, "Plan: 1) edit the file 2) test.");
+
+        // The write must have been blocked, not executed.
+        assert!(!target.exists(), "plan mode should not have written the file");
+
+        let seen = mock.seen.lock().unwrap();
+        let tool_msg = seen[1]
+            .iter()
+            .find(|m| m.role == "tool")
+            .expect("blocked result should be fed back");
+        assert!(tool_msg.content.to_lowercase().contains("plan mode"));
     }
 
     #[tokio::test]
-    async fn read_only_tool_never_prompts() {
-        let provider = Arc::new(MockProvider::new(vec![
-            tool_call_response("call_1", "read_file", json!({"path": "Cargo.toml"})),
-            text_response("done"),
-        ]));
-        let confirmer = Arc::new(RecordingConfirmer::new(true));
-        let mut agent = Agent::new(Config::default(), provider.clone())
-            .unwrap()
-            .with_confirmer(confirmer.clone());
+    async fn large_history_is_compacted_before_the_call() {
+        // First response is the compaction summary; second is the final answer.
+        let scripted = VecDeque::from(vec![
+            response("SUMMARY: earlier work on the parser.", vec![]),
+            response("All done.", vec![]),
+        ]);
+        let mock = Arc::new(MockProvider {
+            responses: Mutex::new(scripted),
+            seen: Mutex::new(Vec::new()),
+        });
 
-        let out = agent.run_agentic_loop("read the manifest").await.unwrap();
-        assert_eq!(out, "done");
-        assert_eq!(confirmer.calls(), 0, "read-only tools must not prompt");
+        let mut agent = Agent::new(Config::default(), mock.clone()).unwrap();
+        agent.set_auto_approve(true);
+        agent.set_auto_save(false);
+
+        // Seed a long history that exceeds the compaction threshold.
+        let big = "x".repeat(2000);
+        let mut seeded = Vec::new();
+        for i in 0..20 {
+            seeded.push(Message::new("user", &format!("msg {} {}", i, big)));
+            seeded.push(Message::new("assistant", &format!("reply {}", i)));
+        }
+        agent.conversation.set_messages(seeded);
+        assert!(agent.conversation.estimated_tokens() >= 6000);
+
+        let result = agent.run_turn("what's next?").await.unwrap();
+        assert_eq!(result, "All done.");
+
+        let seen = mock.seen.lock().unwrap();
+        // Two model calls: the summarization, then the actual turn.
+        assert_eq!(seen.len(), 2);
+
+        // The final turn must contain the injected summary and be far shorter
+        // than the original seeded history.
+        let final_turn = &seen[1];
+        assert!(final_turn
+            .iter()
+            .any(|m| m.content.contains("[Summary of earlier conversation]")
+                && m.content.contains("SUMMARY: earlier work")));
+        assert!(final_turn.len() < 20);
     }
+}
 
-    /// A2: the retrieve-then-reason pass must populate the context bundle before
-    /// the very first generation call, with the relevant project snippet in it.
-    #[tokio::test]
-    async fn retrieval_runs_before_generation() {
-        let dir = std::env::temp_dir().join(format!("cricket_rag_a2_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(dir.join("src")).unwrap();
-        std::fs::write(
-            dir.join("src").join("lib.rs"),
-            "/// Telemetry counter.\npub fn zzqq_unique_symbol(x: i32) -> i32 { x + 1 }\n",
-        )
-        .unwrap();
-
-        let provider = Arc::new(MockProvider::new(vec![text_response("done")]));
-        let config = Config {
-            codebase_path: dir.clone(),
-            ..Config::default()
-        };
-        let mut agent = Agent::new(config, provider.clone()).unwrap();
-        let _ = agent
-            .run_agentic_loop("where is zzqq_unique_symbol defined?")
-            .await
-            .unwrap();
-
-        let requests = provider.requests.lock().unwrap();
-        assert!(!requests.is_empty());
-        let first = &requests[0];
-        assert!(
-            first
-                .messages
-                .iter()
-                .any(|m| m.role == "system" && m.content.contains("Retrieved project context")),
-            "the retrieval bundle must be injected before generation"
-        );
-        assert!(
-            first
-                .messages
-                .iter()
-                .any(|m| m.content.contains("zzqq_unique_symbol")),
-            "the retrieved snippet for the queried symbol should be present"
-        );
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
+/// Render tool arguments compactly for display, truncating long values.
+fn compact_args(args: &HashMap<String, Value>) -> String {
+    let mut parts: Vec<String> = args
+        .iter()
+        .map(|(k, v)| {
+            let rendered = match v {
+                Value::String(s) => {
+                    let s = s.replace('\n', " ");
+                    if s.chars().count() > 60 {
+                        let truncated: String = s.chars().take(60).collect();
+                        format!("\"{}…\"", truncated)
+                    } else {
+                        format!("\"{}\"", s)
+                    }
+                }
+                other => other.to_string(),
+            };
+            format!("{}={}", k, rendered)
+        })
+        .collect();
+    parts.sort();
+    parts.join(", ")
 }

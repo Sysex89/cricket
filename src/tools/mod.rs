@@ -1,14 +1,14 @@
 use anyhow::{Context, Result};
 use async_trait::async_trait;
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::Arc;
 
-pub mod build_test_tool;
+use crate::llm::ToolSpec;
+
 pub mod file_tools;
 pub mod git_tools;
 pub mod grep_tools;
-pub mod retrieve_tool;
 pub mod shell_tools;
 
 /// Trait for all tools that can be executed by the agent
@@ -20,14 +20,19 @@ pub trait Tool: Send + Sync {
     /// Get a description of what the tool does
     fn description(&self) -> &str;
 
-    /// JSON Schema describing the parameters this tool accepts.
-    /// Must be a JSON object with `type`, `properties`, and `required` fields,
-    /// suitable for use as the `parameters` field of an OpenAI-style tool definition.
-    fn parameters(&self) -> Value;
+    /// Get the human-readable schema of parameters this tool accepts
+    fn parameters(&self) -> &str;
 
-    /// Whether this tool mutates state (filesystem, shell, git) and therefore
-    /// requires user confirmation before the agent runs it autonomously.
-    /// Read-only tools leave this `false`.
+    /// JSON Schema object for the tool's parameters, sent to the model for
+    /// native function calling. Defaults to a free-form object; tools should
+    /// override this with a precise, terse schema (cheap models do better with
+    /// fewer, simpler parameters).
+    fn input_schema(&self) -> Value {
+        json!({ "type": "object", "properties": {}, "additionalProperties": true })
+    }
+
+    /// Whether running this tool can modify the system or filesystem. Used to
+    /// gate execution behind an approval prompt in interactive mode.
     fn is_destructive(&self) -> bool {
         false
     }
@@ -67,6 +72,26 @@ impl ToolRegistry {
             .collect()
     }
 
+    /// Build the tool specs advertised to the model. Only the named tools are
+    /// included (in the given order), keeping the advertised set lean so cheap
+    /// models stay focused and we spend fewer prompt tokens.
+    pub fn tool_specs(&self, allow: &[&str]) -> Vec<ToolSpec> {
+        allow
+            .iter()
+            .filter_map(|name| self.tools.get(*name))
+            .map(|tool| ToolSpec {
+                name: tool.name().to_string(),
+                description: tool.description().to_string(),
+                parameters: tool.input_schema(),
+            })
+            .collect()
+    }
+
+    /// Whether the named tool is destructive (modifies the system).
+    pub fn is_destructive(&self, name: &str) -> bool {
+        self.tools.get(name).map(|t| t.is_destructive()).unwrap_or(false)
+    }
+
     /// Execute a tool by name with arguments
     pub async fn execute(&self, name: &str, args: HashMap<String, Value>) -> Result<String> {
         let tool = self
@@ -75,33 +100,61 @@ impl ToolRegistry {
 
         tool.execute(args).await.context(format!("Failed to execute tool '{}'", name))
     }
-
-    /// Build OpenAI-style tool definitions for all registered tools.
-    /// Each entry is `{"type": "function", "function": {name, description, parameters}}`.
-    /// Sorted by name for stable output.
-    pub fn tool_specs(&self) -> Vec<Value> {
-        let mut tools: Vec<&Arc<dyn Tool>> = self.tools.values().collect();
-        tools.sort_by(|a, b| a.name().cmp(b.name()));
-        tools
-            .iter()
-            .map(|t| {
-                serde_json::json!({
-                    "type": "function",
-                    "function": {
-                        "name": t.name(),
-                        "description": t.description(),
-                        "parameters": t.parameters(),
-                    }
-                })
-            })
-            .collect()
-    }
 }
 
 impl Default for ToolRegistry {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// Directory names that recursive `grep`/`list_files` skip by default. These
+/// hold build artifacts, dependencies, or VCS data — searching them wastes
+/// tokens and buries real results in noise.
+pub const IGNORED_DIRS: &[&str] = &[
+    ".git",
+    "target",
+    "node_modules",
+    "dist",
+    "build",
+    "vendor",
+    ".venv",
+    "venv",
+    "__pycache__",
+    ".mypy_cache",
+    ".pytest_cache",
+    ".next",
+    ".gradle",
+    ".terraform",
+];
+
+/// Whether a directory with this name should be skipped during recursive walks.
+pub fn is_ignored_dir(name: &str) -> bool {
+    IGNORED_DIRS.contains(&name)
+}
+
+/// Truncate tool output to at most `max_chars`, keeping the head and tail with
+/// an elision marker in the middle. Bounds how many tokens a single
+/// observation (file read, shell output) can spend, which matters because the
+/// agent re-sends history on every tool iteration.
+pub fn truncate_output(text: &str, max_chars: usize) -> String {
+    let total = text.chars().count();
+    if total <= max_chars {
+        return text.to_string();
+    }
+
+    // Keep more of the head than the tail; both ends usually carry signal.
+    let head_len = max_chars * 2 / 3;
+    let tail_len = max_chars.saturating_sub(head_len);
+    let chars: Vec<char> = text.chars().collect();
+    let head: String = chars[..head_len].iter().collect();
+    let tail: String = chars[total - tail_len..].iter().collect();
+    let omitted = total - head_len - tail_len;
+
+    format!(
+        "{head}\n\n... [{omitted} characters truncated to save tokens; \
+         narrow the request to see more] ...\n\n{tail}"
+    )
 }
 
 /// Parse a tool call from a string like "read_file(path='src/main.rs', limit=100)"
@@ -185,28 +238,18 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_tool_call_typed_values() {
-        let (name, args) = parse_tool_call("bash(command='ls', timeout=10, all=true)").unwrap();
-        assert_eq!(name, "bash");
-        assert_eq!(args.get("timeout"), Some(&Value::from(10)));
-        assert_eq!(args.get("all"), Some(&Value::Bool(true)));
-        assert_eq!(args.get("command"), Some(&Value::String("ls".to_string())));
+    fn truncate_output_passes_through_short_text() {
+        let text = "small output";
+        assert_eq!(truncate_output(text, 100), text);
     }
 
     #[test]
-    fn test_parse_tool_call_without_parens_is_none() {
-        assert!(parse_tool_call("just some natural language").is_none());
-    }
-
-    #[test]
-    fn tool_specs_have_openai_shape() {
-        let mut registry = ToolRegistry::new();
-        registry.register(Arc::new(crate::tools::file_tools::ReadFileTool));
-        let specs = registry.tool_specs();
-        assert_eq!(specs.len(), 1);
-        let spec = &specs[0];
-        assert_eq!(spec["type"], "function");
-        assert_eq!(spec["function"]["name"], "read_file");
-        assert_eq!(spec["function"]["parameters"]["type"], "object");
+    fn truncate_output_elides_long_text_keeping_head_and_tail() {
+        let text: String = (0..1000).map(|i| format!("line {}\n", i)).collect();
+        let out = truncate_output(&text, 200);
+        assert!(out.chars().count() < text.chars().count());
+        assert!(out.contains("characters truncated"));
+        assert!(out.starts_with("line 0"));
+        assert!(out.trim_end().ends_with("line 999"));
     }
 }

@@ -1,28 +1,73 @@
 pub mod providers;
 
+pub use providers::{create_provider, LLMProvider};
+
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-/// A single tool/function call requested by the model (OpenAI shape).
-#[derive(Debug, Clone)]
+/// Receives streamed assistant text as it arrives from a provider.
+pub trait TokenSink: Send {
+    fn on_text(&mut self, delta: &str);
+}
+
+/// A [`TokenSink`] that writes deltas straight to stdout, flushing each one so
+/// output appears live.
+pub struct StdoutSink;
+
+impl TokenSink for StdoutSink {
+    fn on_text(&mut self, delta: &str) {
+        use std::io::Write;
+        print!("{}", delta);
+        let _ = std::io::stdout().flush();
+    }
+}
+
+/// A [`TokenSink`] that just collects everything into a string. Handy in tests.
+#[derive(Default)]
+pub struct BufferSink {
+    pub text: String,
+}
+
+impl TokenSink for BufferSink {
+    fn on_text(&mut self, delta: &str) {
+        self.text.push_str(delta);
+    }
+}
+
+/// A tool call requested by the model
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ToolCall {
-    /// Provider-issued id; must be echoed back on the matching tool result message.
+    /// Provider-assigned id (used to correlate the result). May be synthesized
+    /// for providers/models that don't return one (e.g. the text fallback).
     pub id: String,
-    /// Name of the tool/function to invoke.
+    /// Name of the tool to invoke
     pub name: String,
-    /// Parsed JSON object of arguments (already de-stringified).
+    /// Arguments as a JSON object
     pub arguments: Value,
 }
 
-/// Message in a conversation
+/// A tool definition advertised to the model
 #[derive(Debug, Clone)]
+pub struct ToolSpec {
+    pub name: String,
+    pub description: String,
+    /// JSON Schema object describing the parameters
+    pub parameters: Value,
+}
+
+/// Message in a conversation
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Message {
     pub role: String, // "system", "user", "assistant", "tool"
     pub content: String,
-    /// Tool calls requested by an assistant message (empty otherwise).
+    /// Tool calls requested by an assistant message (empty otherwise)
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tool_calls: Vec<ToolCall>,
-    /// Set on role=="tool" result messages to link back to the originating call.
+    /// For "tool" role messages: the id of the call this result answers
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_call_id: Option<String>,
-    /// Tool name on role=="tool" messages (some APIs use it).
+    /// For "tool" role messages: the name of the tool that produced this result
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
 }
 
@@ -37,8 +82,8 @@ impl Message {
         }
     }
 
-    /// Build an assistant message that carries one or more tool calls.
-    pub fn assistant_with_tool_calls(content: &str, tool_calls: Vec<ToolCall>) -> Self {
+    /// An assistant message that requests one or more tool calls
+    pub fn assistant_tool_calls(content: &str, tool_calls: Vec<ToolCall>) -> Self {
         Message {
             role: "assistant".to_string(),
             content: content.to_string(),
@@ -48,7 +93,7 @@ impl Message {
         }
     }
 
-    /// Build a tool-result message answering a specific tool call.
+    /// The result of executing a tool call, fed back to the model
     pub fn tool_result(tool_call_id: &str, name: &str, content: &str) -> Self {
         Message {
             role: "tool".to_string(),
@@ -68,8 +113,8 @@ pub struct LLMRequest {
     pub max_tokens: usize,
     pub temperature: f32,
     pub stream: bool,
-    /// OpenAI-style tool definitions; empty when no tools are offered.
-    pub tools: Vec<Value>,
+    /// Tools advertised to the model (empty = no tool calling)
+    pub tools: Vec<ToolSpec>,
 }
 
 impl Default for LLMRequest {
@@ -89,24 +134,18 @@ impl Default for LLMRequest {
 #[derive(Debug, Clone)]
 pub struct LLMResponse {
     pub content: String,
-    #[allow(dead_code)]
     pub model: String,
-    #[allow(dead_code)]
     pub finish_reason: Option<String>,
-    #[allow(dead_code)]
     pub usage: Option<Usage>,
-    /// Tool calls requested by the model; empty when it returned only text.
+    /// Tool calls the model wants to make (empty = final answer)
     pub tool_calls: Vec<ToolCall>,
 }
 
 /// Token usage information
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct Usage {
-    #[allow(dead_code)]
     pub prompt_tokens: usize,
-    #[allow(dead_code)]
     pub completion_tokens: usize,
-    #[allow(dead_code)]
     pub total_tokens: usize,
 }
 
@@ -126,38 +165,87 @@ impl Conversation {
     }
 
     pub fn add_message(&mut self, role: &str, content: &str) {
-        let message = Message::new(role, content);
+        self.push(Message::new(role, content));
+    }
+
+    /// Push a fully-formed message (e.g. an assistant tool-call turn)
+    pub fn push(&mut self, message: Message) {
         self.messages.push(message);
+        self.trim();
+    }
 
-        // Trim history if it exceeds max
-        if self.messages.len() > self.max_history {
-            // Keep system message if present, otherwise remove oldest
-            let system_messages: Vec<_> = self
-                .messages
-                .iter()
-                .filter(|m| m.role == "system")
-                .cloned()
-                .collect();
-
-            let non_system: Vec<_> = self
-                .messages
-                .iter()
-                .filter(|m| m.role != "system")
-                .cloned()
-                .collect();
-
-            let to_keep = self.max_history.saturating_sub(system_messages.len());
-            let recent: Vec<_> = non_system.into_iter().rev().take(to_keep).rev().collect();
-
-            self.messages = system_messages;
-            self.messages.extend(recent);
+    /// Trim history if it exceeds max, keeping system messages.
+    ///
+    /// Care is taken not to orphan a "tool" result from the assistant
+    /// tool-call message that introduced it: if the oldest kept message is a
+    /// dangling tool result, drop it too so providers don't reject the payload.
+    fn trim(&mut self) {
+        if self.messages.len() <= self.max_history {
+            return;
         }
+
+        let system_messages: Vec<_> = self
+            .messages
+            .iter()
+            .filter(|m| m.role == "system")
+            .cloned()
+            .collect();
+
+        let non_system: Vec<_> = self
+            .messages
+            .iter()
+            .filter(|m| m.role != "system")
+            .cloned()
+            .collect();
+
+        let to_keep = self.max_history.saturating_sub(system_messages.len());
+        let mut recent: Vec<_> = non_system.into_iter().rev().take(to_keep).rev().collect();
+
+        // Avoid leading orphaned tool results.
+        while recent.first().map(|m| m.role == "tool").unwrap_or(false) {
+            recent.remove(0);
+        }
+
+        self.messages = system_messages;
+        self.messages.extend(recent);
     }
 
     pub fn get_messages(&self) -> Vec<Message> {
         self.messages.clone()
     }
 
+    /// Replace all messages (used when resuming a session or after compaction).
+    pub fn set_messages(&mut self, messages: Vec<Message>) {
+        self.messages = messages;
+    }
+
+    /// Rough token estimate for the whole conversation (~4 chars per token),
+    /// used to decide when to compact.
+    pub fn estimated_tokens(&self) -> usize {
+        let chars: usize = self
+            .messages
+            .iter()
+            .map(|m| {
+                m.content.len()
+                    + m.tool_calls
+                        .iter()
+                        .map(|t| t.name.len() + t.arguments.to_string().len())
+                        .sum::<usize>()
+            })
+            .sum();
+        chars / 4
+    }
+
+    pub fn clear(&mut self) {
+        // Keep system message if present
+        let system_messages: Vec<_> = self
+            .messages
+            .iter()
+            .filter(|m| m.role == "system")
+            .cloned()
+            .collect();
+        self.messages = system_messages;
+    }
 }
 
 /// Builder for creating LLM requests
@@ -192,13 +280,25 @@ impl RequestBuilder {
         self
     }
 
-    pub fn with_tools(mut self, tools: Vec<Value>) -> Self {
+    pub fn with_messages(mut self, messages: Vec<Message>) -> Self {
+        self.request.messages = messages;
+        self
+    }
+
+    pub fn with_tools(mut self, tools: Vec<ToolSpec>) -> Self {
         self.request.tools = tools;
         self
     }
 
-    pub fn with_messages(mut self, messages: Vec<Message>) -> Self {
-        self.request.messages = messages;
+    pub fn add_system_message(mut self, content: &str) -> Self {
+        self.request
+            .messages
+            .push(Message::new("system", content));
+        self
+    }
+
+    pub fn add_user_message(mut self, content: &str) -> Self {
+        self.request.messages.push(Message::new("user", content));
         self
     }
 

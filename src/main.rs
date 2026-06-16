@@ -5,16 +5,12 @@ use env_logger;
 use log::{debug, error, info};
 use rustyline::{DefaultEditor, Result as RLResult};
 use std::path::PathBuf;
-use std::sync::Arc;
-use std::fs;
 
 mod agent;
 mod config;
-mod harness;
 mod llm;
-mod models;
-mod rag;
-mod repl;
+mod router;
+mod session;
 mod tools;
 
 use agent::Agent;
@@ -36,11 +32,16 @@ struct Args {
     provider: Provider,
 
     /// Model to use
-    #[arg(long, default_value = "mistral-small")]
+    #[arg(long, default_value = "mistral-small-latest")]
     model: String,
 
-    /// API key for the LLM provider (overrides key files and LLM_API_KEY env var)
-    #[arg(short, long)]
+    /// Smaller model for light tasks like compaction summaries
+    /// (default: ministral-3b-2512 on Mistral)
+    #[arg(long, alias = "summary-model")]
+    light_model: Option<String>,
+
+    /// API key for the LLM provider
+    #[arg(short, long, env = "LLM_API_KEY")]
     api_key: Option<String>,
 
     /// API endpoint URL (overrides default for provider)
@@ -67,17 +68,45 @@ struct Args {
     #[arg(short, long, value_name = "COMMAND")]
     command: Option<String>,
 
-    /// Auto-approve destructive tool calls (write/delete/bash/git) without prompting
+    /// Maximum LLM<->tool round trips per user turn
+    #[arg(long, default_value_t = 10)]
+    max_iterations: usize,
+
+    /// Auto-approve destructive tool calls without prompting
     #[arg(short = 'y', long)]
     yes: bool,
+
+    /// Start in read-only plan mode (investigate and propose a plan only)
+    #[arg(long)]
+    plan: bool,
+
+    /// Disable streaming of assistant output
+    #[arg(long)]
+    no_stream: bool,
+
+    /// Resume a saved session by id
+    #[arg(long, value_name = "SESSION_ID")]
+    resume: Option<String>,
+
+    /// Resume the most recently updated session
+    #[arg(long = "continue")]
+    continue_last: bool,
+
+    /// List saved sessions and exit
+    #[arg(long)]
+    list_sessions: bool,
+
+    /// Do not auto-save the session to disk
+    #[arg(long)]
+    no_save: bool,
+
+    /// Disable automatic conversation compaction
+    #[arg(long)]
+    no_compact: bool,
 
     /// List available tools and exit
     #[arg(long)]
     list_tools: bool,
-
-    /// Start in REPL mode (direct LLM chat)
-    #[arg(long)]
-    repl: bool,
 }
 
 #[derive(
@@ -87,27 +116,18 @@ struct Args {
     Eq,
     PartialOrd,
     Ord,
-    Hash,
     ValueEnum,
     Debug,
     serde::Serialize,
     serde::Deserialize,
 )]
-pub enum Provider {
+enum Provider {
     /// Mistral AI API
     Mistral,
-    /// OpenAI API
+    /// OpenAI-compatible API
     Openai,
-    /// Anthropic API
-    Anthropic,
     /// Local Ollama instance
     Ollama,
-    /// Qwen API
-    Qwen,
-    /// Codestral API
-    Codestral,
-    /// OpenRouter API (multi-model gateway)
-    Openrouter,
 }
 
 impl std::fmt::Display for Provider {
@@ -115,70 +135,8 @@ impl std::fmt::Display for Provider {
         match self {
             Provider::Mistral => write!(f, "mistral"),
             Provider::Openai => write!(f, "openai"),
-            Provider::Anthropic => write!(f, "anthropic"),
             Provider::Ollama => write!(f, "ollama"),
-            Provider::Qwen => write!(f, "qwen"),
-            Provider::Codestral => write!(f, "codestral"),
-            Provider::Openrouter => write!(f, "openrouter"),
         }
-    }
-}
-
-/// Read a `key.<provider>` file, returning the trimmed contents if non-empty.
-fn read_provider_key_file(provider: Provider) -> Option<String> {
-    let path = format!("key.{}", provider);
-    fs::read_to_string(&path)
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-}
-
-/// Read the generic `key` file (legacy fallback).
-fn read_generic_key_file() -> Option<String> {
-    fs::read_to_string("key")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-}
-
-/// Keys loaded for every known provider. Built once at startup so future
-/// routing logic can dispatch to whichever provider it picks.
-#[derive(Debug, Clone, Default)]
-struct ProviderKeys {
-    keys: std::collections::HashMap<Provider, String>,
-}
-
-impl ProviderKeys {
-    /// Load keys for all providers from `key.<provider>` files.
-    fn load_all() -> Self {
-        let mut keys = std::collections::HashMap::new();
-        for p in [
-            Provider::Mistral,
-            Provider::Openai,
-            Provider::Anthropic,
-            Provider::Qwen,
-            Provider::Codestral,
-            Provider::Openrouter,
-        ] {
-            if let Some(k) = read_provider_key_file(p) {
-                keys.insert(p, k);
-            }
-        }
-        ProviderKeys { keys }
-    }
-
-    fn get(&self, provider: Provider) -> Option<&String> {
-        self.keys.get(&provider)
-    }
-
-    fn set(&mut self, provider: Provider, key: String) {
-        self.keys.insert(provider, key);
-    }
-
-    fn loaded_providers(&self) -> Vec<Provider> {
-        let mut v: Vec<_> = self.keys.keys().copied().collect();
-        v.sort();
-        v
     }
 }
 
@@ -200,42 +158,13 @@ async fn main() -> Result<()> {
     info!("Starting Cricket CLI Agent");
     debug!("Args: {:?}", args);
 
-    // Resolve the active model: registry lookup wins, otherwise fall back to
-    // the raw --provider/--model values supplied on the CLI.
-    let (active_provider, active_model_id) = match models::lookup(&args.model) {
-        Some(m) => (m.provider, m.model_id.to_string()),
-        None => (args.provider, args.model.clone()),
-    };
-
-    // Load keys for every provider that has a key.<provider> file. This is
-    // groundwork for cross-provider routing — even unused keys stay loaded.
-    let mut keys = ProviderKeys::load_all();
-
-    // Active-provider overrides: --api-key > LLM_API_KEY > generic `key` file.
-    if let Some(cli_key) = args.api_key.clone() {
-        keys.set(active_provider, cli_key);
-    } else if let Ok(env_key) = std::env::var("LLM_API_KEY") {
-        if !env_key.is_empty() {
-            keys.set(active_provider, env_key);
-        }
-    } else if keys.get(active_provider).is_none() {
-        if let Some(generic) = read_generic_key_file() {
-            keys.set(active_provider, generic);
-        }
-    }
-
-    info!(
-        "Loaded keys for: {:?}; active: {} ({})",
-        keys.loaded_providers(),
-        active_provider,
-        active_model_id
-    );
-
+    // Build configuration
     let config = Config {
         codebase_path: args.path.clone().unwrap_or_else(|| PathBuf::from(".")),
-        provider: active_provider,
-        model: active_model_id,
-        api_key: keys.get(active_provider).cloned(),
+        provider: args.provider,
+        model: args.model.clone(),
+        light_model: args.light_model.clone(),
+        api_key: args.api_key.clone(),
         api_url: args.api_url.clone(),
         max_tokens: args.max_tokens,
         temperature: args.temperature,
@@ -252,18 +181,28 @@ async fn main() -> Result<()> {
         .await
         .context("Failed to create LLM provider")?;
 
-    // Choose a confirmation policy for destructive tool calls: --yes approves
-    // everything; interactive sessions prompt; non-interactive (-c) declines.
-    let confirmer: Arc<dyn agent::Confirmer> = if args.yes {
-        Arc::new(agent::AllowAll)
-    } else if args.command.is_some() {
-        Arc::new(agent::DenyAll)
-    } else {
-        Arc::new(agent::StdinConfirmer)
-    };
-
     // Create agent
-    let mut agent = Agent::new(config.clone(), llm_provider)?.with_confirmer(confirmer);
+    let mut agent = Agent::new(config.clone(), llm_provider)?;
+    agent.set_max_iterations(args.max_iterations);
+    agent.set_auto_approve(args.yes);
+    agent.set_stream(!args.no_stream);
+    agent.set_auto_save(!args.no_save);
+    agent.set_compaction(!args.no_compact);
+    agent.set_plan_mode(args.plan);
+
+    // List sessions and exit if requested
+    if args.list_sessions {
+        let sessions = session::list_sessions().context("Failed to list sessions")?;
+        if sessions.is_empty() {
+            println!("No saved sessions.");
+        } else {
+            println!("Saved sessions (most recent first):");
+            for meta in sessions {
+                println!("  {}  ({} msgs)  {}", meta.id, meta.message_count, meta.preview);
+            }
+        }
+        return Ok(());
+    }
 
     // List tools and exit if requested
     if args.list_tools {
@@ -274,15 +213,20 @@ async fn main() -> Result<()> {
         return Ok(());
     }
 
-    // REPL mode (direct LLM chat)
-    if args.repl {
-        return repl::run_standalone_repl(
-            Some(args.provider.to_string()),
-            Some(args.model.clone()),
-            args.api_key.clone(),
-            args.api_url.clone(),
-        )
-        .await;
+    // Resume a session if requested (explicit id wins over --continue).
+    let resume_id = args
+        .resume
+        .clone()
+        .or_else(|| if args.continue_last { session::latest_session_id() } else { None });
+    if let Some(id) = resume_id {
+        match session::Session::load(&id) {
+            Ok(loaded) => {
+                let count = loaded.messages.len();
+                agent.resume(loaded);
+                info!("Resumed session {} ({} messages)", id, count);
+            }
+            Err(e) => error!("Could not resume session {}: {}", id, e),
+        }
     }
 
     // Handle single command mode
@@ -290,7 +234,12 @@ async fn main() -> Result<()> {
         info!("Executing command: {}", command);
         let result = agent.execute_command(&command).await;
         match result {
-            Ok(response) => println!("{}", response),
+            // Streamed answers are already on stdout and come back empty.
+            Ok(response) => {
+                if !response.is_empty() {
+                    println!("{}", response);
+                }
+            }
             Err(e) => error!("Command failed: {}", e),
         }
         return Ok(());
@@ -318,7 +267,8 @@ async fn run_interactive_mode(agent: &mut Agent) -> Result<()> {
     }
 
     loop {
-        let prompt = format!("{} > ", agent.config().codebase_path.display());
+        let mode = if agent.plan_mode() { " (plan)" } else { "" };
+        let prompt = format!("{}{} > ", agent.config().codebase_path.display(), mode);
         let readline = rl.readline(&prompt);
 
         match readline {
@@ -351,17 +301,75 @@ async fn run_interactive_mode(agent: &mut Agent) -> Result<()> {
                         }
                         continue;
                     }
+                    "sessions" => {
+                        match session::list_sessions() {
+                            Ok(sessions) if sessions.is_empty() => println!("No saved sessions."),
+                            Ok(sessions) => {
+                                for meta in sessions {
+                                    println!(
+                                        "  {}  ({} msgs)  {}",
+                                        meta.id, meta.message_count, meta.preview
+                                    );
+                                }
+                            }
+                            Err(e) => error!("Could not list sessions: {}", e),
+                        }
+                        continue;
+                    }
+                    "save" => {
+                        match agent.save_session() {
+                            Ok(path) => println!("Saved session to {}", path.display()),
+                            Err(e) => error!("Could not save session: {}", e),
+                        }
+                        continue;
+                    }
+                    "new" => {
+                        agent.new_session();
+                        println!("Started new session {}", agent.session_id());
+                        continue;
+                    }
+                    "plan" => {
+                        agent.set_plan_mode(true);
+                        println!("Plan mode ON - read-only. Describe the task; I'll propose a plan.");
+                        continue;
+                    }
+                    "plan off" | "execute" => {
+                        agent.set_plan_mode(false);
+                        println!("Plan mode OFF - changes are now allowed.");
+                        continue;
+                    }
                     _ => {}
                 }
 
                 // Process the command
+                let was_plan = agent.plan_mode();
                 let response = agent.execute_command(&line).await;
                 match response {
                     Ok(output) => {
-                        println!("{}", output);
+                        // Streamed answers are already printed and return empty.
+                        if !output.is_empty() {
+                            println!("{}", output);
+                        }
                     }
                     Err(e) => {
                         error!("Error: {}", e);
+                    }
+                }
+
+                // After producing a plan, offer to carry it out.
+                if was_plan && agent.plan_mode() && prompt_yes_no("\nExecute this plan now?") {
+                    agent.set_plan_mode(false);
+                    println!("Switching to execution mode...");
+                    match agent
+                        .execute_command("Proceed with the implementation as planned.")
+                        .await
+                    {
+                        Ok(output) => {
+                            if !output.is_empty() {
+                                println!("{}", output);
+                            }
+                        }
+                        Err(e) => error!("Error: {}", e),
                     }
                 }
             }
@@ -375,6 +383,18 @@ async fn run_interactive_mode(agent: &mut Agent) -> Result<()> {
     Ok(())
 }
 
+/// Prompt the user for a yes/no answer, defaulting to no.
+fn prompt_yes_no(question: &str) -> bool {
+    use std::io::{self, Write};
+    print!("{} [y/N] ", question);
+    let _ = io::stdout().flush();
+    let mut line = String::new();
+    if io::stdin().read_line(&mut line).is_err() {
+        return false;
+    }
+    matches!(line.trim().to_lowercase().as_str(), "y" | "yes")
+}
+
 fn print_help() {
     println!("Cricket CLI Agent - Interactive Mode");
     println!();
@@ -383,6 +403,11 @@ fn print_help() {
     println!("  exit, quit, q    - Exit the agent");
     println!("  clear, cls       - Clear the screen");
     println!("  tools            - List available tools");
+    println!("  sessions         - List saved sessions");
+    println!("  save             - Save the current session to disk");
+    println!("  new              - Start a fresh session");
+    println!("  plan             - Enter read-only plan mode");
+    println!("  plan off         - Leave plan mode (allow changes)");
     println!("  <command>        - Execute a command or natural language request");
     println!();
     println!("Tool Usage:");
