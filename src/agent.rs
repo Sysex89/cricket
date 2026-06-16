@@ -24,6 +24,13 @@ const ADVERTISED_TOOLS: &[&str] = &[
     "git",
 ];
 
+/// Appended to the system prompt while in plan mode.
+const PLAN_MODE_SUFFIX: &str = "\n\nPLAN MODE (read-only): Investigate the \
+codebase using only read-only tools (read_file, list_files, grep, git status/\
+diff/log). Do NOT modify files or run shell commands. When you understand the \
+task, respond with a concise, numbered implementation plan and stop. The user \
+will review the plan before anything is executed.";
+
 /// The main agent that orchestrates tool usage and LLM interaction
 pub struct Agent {
     config: Config,
@@ -48,6 +55,8 @@ pub struct Agent {
     compact_threshold: usize,
     /// Number of most-recent messages kept verbatim during compaction
     keep_recent: usize,
+    /// Read-only planning mode: destructive tools are blocked
+    plan_mode: bool,
 }
 
 impl Agent {
@@ -72,6 +81,7 @@ impl Agent {
             compact_enabled: true,
             compact_threshold: 6000,
             keep_recent: 8,
+            plan_mode: false,
         })
     }
 
@@ -103,6 +113,16 @@ impl Agent {
     /// Enable/disable automatic history compaction
     pub fn set_compaction(&mut self, enabled: bool) {
         self.compact_enabled = enabled;
+    }
+
+    /// Enter/leave read-only plan mode
+    pub fn set_plan_mode(&mut self, enabled: bool) {
+        self.plan_mode = enabled;
+    }
+
+    /// Whether the agent is currently in plan mode
+    pub fn plan_mode(&self) -> bool {
+        self.plan_mode
     }
 
     /// The id of the current session
@@ -158,6 +178,12 @@ impl Agent {
         if let Some((tool_name, args)) = parse_tool_call(input) {
             if self.tool_registry.get(&tool_name).is_some() {
                 debug!("Direct tool call: {} with args {:?}", tool_name, args);
+                if self.plan_mode && self.tool_registry.is_destructive(&tool_name) {
+                    return Ok(format!(
+                        "Blocked: '{}' is not allowed in plan mode (read-only).",
+                        tool_name
+                    ));
+                }
                 if self.tool_registry.is_destructive(&tool_name) && !self.approve(&tool_name, &args) {
                     return Ok(format!("Skipped: user declined to run {}.", tool_name));
                 }
@@ -181,7 +207,10 @@ impl Agent {
     async fn run_turn_inner(&mut self, input: &str) -> Result<String> {
         self.conversation.add_message("user", input);
 
-        let system_prompt = self.config.get_system_prompt();
+        let mut system_prompt = self.config.get_system_prompt();
+        if self.plan_mode {
+            system_prompt.push_str(PLAN_MODE_SUFFIX);
+        }
         let tools = self.tool_registry.tool_specs(ADVERTISED_TOOLS);
 
         for _ in 0..self.max_iterations {
@@ -271,6 +300,14 @@ impl Agent {
             .as_object()
             .map(|o| o.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
             .unwrap_or_default();
+
+        if self.plan_mode && self.tool_registry.is_destructive(&call.name) {
+            return Ok(format!(
+                "Blocked: '{}' modifies the system and is not allowed in plan mode. \
+                 Investigate with read-only tools and present a plan instead.",
+                call.name
+            ));
+        }
 
         if self.tool_registry.is_destructive(&call.name) && !self.approve(&call.name, &args) {
             return Ok(format!("User declined to run {}.", call.name));
@@ -598,6 +635,50 @@ mod tests {
             .find(|m| m.role == "tool")
             .expect("error should be fed back as a tool result");
         assert!(tool_msg.content.contains("Unknown tool"));
+    }
+
+    #[tokio::test]
+    async fn plan_mode_blocks_destructive_tools() {
+        let target =
+            std::env::temp_dir().join(format!("cricket-plan-{}.txt", crate::session::now_secs()));
+        let _ = std::fs::remove_file(&target);
+
+        let scripted = VecDeque::from(vec![
+            // Model tries to write a file while in plan mode.
+            response(
+                "",
+                vec![ToolCall {
+                    id: "call00001".to_string(),
+                    name: "write_file".to_string(),
+                    arguments: json!({ "path": target.to_str().unwrap(), "content": "x", "overwrite": true }),
+                }],
+            ),
+            // Then it presents a plan.
+            response("Plan: 1) edit the file 2) test.", vec![]),
+        ]);
+
+        let mock = Arc::new(MockProvider {
+            responses: Mutex::new(scripted),
+            seen: Mutex::new(Vec::new()),
+        });
+
+        let mut agent = Agent::new(Config::default(), mock.clone()).unwrap();
+        agent.set_auto_approve(true); // would approve, but plan mode must override
+        agent.set_auto_save(false);
+        agent.set_plan_mode(true);
+
+        let result = agent.run_turn("change the file").await.unwrap();
+        assert_eq!(result, "Plan: 1) edit the file 2) test.");
+
+        // The write must have been blocked, not executed.
+        assert!(!target.exists(), "plan mode should not have written the file");
+
+        let seen = mock.seen.lock().unwrap();
+        let tool_msg = seen[1]
+            .iter()
+            .find(|m| m.role == "tool")
+            .expect("blocked result should be fed back");
+        assert!(tool_msg.content.to_lowercase().contains("plan mode"));
     }
 
     #[tokio::test]
