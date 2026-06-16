@@ -34,6 +34,10 @@ struct Args {
     #[arg(long, default_value = "mistral-small-latest")]
     model: String,
 
+    /// Cheaper model used for internal summarization/compaction
+    #[arg(long)]
+    summary_model: Option<String>,
+
     /// API key for the LLM provider
     #[arg(short, long, env = "LLM_API_KEY")]
     api_key: Option<String>,
@@ -160,6 +164,7 @@ async fn main() -> Result<()> {
         codebase_path: args.path.clone().unwrap_or_else(|| PathBuf::from(".")),
         provider: args.provider,
         model: args.model.clone(),
+        summary_model: args.summary_model.clone(),
         api_key: args.api_key.clone(),
         api_url: args.api_url.clone(),
         max_tokens: args.max_tokens,

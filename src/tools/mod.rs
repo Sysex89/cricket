@@ -108,6 +108,30 @@ impl Default for ToolRegistry {
     }
 }
 
+/// Truncate tool output to at most `max_chars`, keeping the head and tail with
+/// an elision marker in the middle. Bounds how many tokens a single
+/// observation (file read, shell output) can spend, which matters because the
+/// agent re-sends history on every tool iteration.
+pub fn truncate_output(text: &str, max_chars: usize) -> String {
+    let total = text.chars().count();
+    if total <= max_chars {
+        return text.to_string();
+    }
+
+    // Keep more of the head than the tail; both ends usually carry signal.
+    let head_len = max_chars * 2 / 3;
+    let tail_len = max_chars.saturating_sub(head_len);
+    let chars: Vec<char> = text.chars().collect();
+    let head: String = chars[..head_len].iter().collect();
+    let tail: String = chars[total - tail_len..].iter().collect();
+    let omitted = total - head_len - tail_len;
+
+    format!(
+        "{head}\n\n... [{omitted} characters truncated to save tokens; \
+         narrow the request to see more] ...\n\n{tail}"
+    )
+}
+
 /// Parse a tool call from a string like "read_file(path='src/main.rs', limit=100)"
 pub fn parse_tool_call(input: &str) -> Option<(String, HashMap<String, Value>)> {
     // Try to parse as function call
@@ -186,5 +210,21 @@ mod tests {
     fn test_parse_tool_call_with_quotes() {
         let result = parse_tool_call(r#"grep(pattern="TODO", path="src/")"#);
         assert!(result.is_some());
+    }
+
+    #[test]
+    fn truncate_output_passes_through_short_text() {
+        let text = "small output";
+        assert_eq!(truncate_output(text, 100), text);
+    }
+
+    #[test]
+    fn truncate_output_elides_long_text_keeping_head_and_tail() {
+        let text: String = (0..1000).map(|i| format!("line {}\n", i)).collect();
+        let out = truncate_output(&text, 200);
+        assert!(out.chars().count() < text.chars().count());
+        assert!(out.contains("characters truncated"));
+        assert!(out.starts_with("line 0"));
+        assert!(out.trim_end().ends_with("line 999"));
     }
 }

@@ -7,7 +7,15 @@ use std::io::Read;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use super::Tool;
+use super::{truncate_output, Tool};
+
+/// Default number of lines returned when no explicit limit is given, so a huge
+/// file doesn't blow the token budget. The model can request more via offset.
+const DEFAULT_READ_LINES: usize = 2_000;
+
+/// Hard cap on characters returned from a read, regardless of line count
+/// (guards against files with very long lines).
+const MAX_FILE_OUTPUT_CHARS: usize = 16_000;
 
 /// Tool for reading files
 #[derive(Debug, Clone)]
@@ -236,7 +244,7 @@ pub async fn read_file(path: &str, offset: usize, limit: Option<usize>) -> Resul
     let start = offset.min(lines.len());
     let end = match limit {
         Some(l) => (start + l).min(lines.len()),
-        None => lines.len(),
+        None => (start + DEFAULT_READ_LINES).min(lines.len()),
     };
 
     let selected_lines: Vec<&str> = lines[start..end].to_vec();
@@ -256,12 +264,16 @@ pub async fn read_file(path: &str, offset: usize, limit: Option<usize>) -> Resul
     ));
     output.push_str(&result);
 
-    // Add indicator if content was truncated
-    if limit.is_some() && end < line_count {
-        output.push_str(&format!("\n... ({} more lines)", line_count - end));
+    // Add indicator if not all lines were shown.
+    if end < line_count {
+        output.push_str(&format!(
+            "\n... ({} more lines; use offset={} to continue)",
+            line_count - end,
+            end
+        ));
     }
 
-    Ok(output)
+    Ok(truncate_output(&output, MAX_FILE_OUTPUT_CHARS))
 }
 
 /// Write content to a file
