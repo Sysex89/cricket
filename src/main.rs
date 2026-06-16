@@ -30,7 +30,7 @@ struct Args {
     provider: Provider,
 
     /// Model to use
-    #[arg(long, default_value = "mistral-tiny")]
+    #[arg(long, default_value = "mistral-small-latest")]
     model: String,
 
     /// API key for the LLM provider
@@ -60,6 +60,14 @@ struct Args {
     /// Execute a single command and exit
     #[arg(short, long, value_name = "COMMAND")]
     command: Option<String>,
+
+    /// Maximum LLM<->tool round trips per user turn
+    #[arg(long, default_value_t = 10)]
+    max_iterations: usize,
+
+    /// Auto-approve destructive tool calls without prompting
+    #[arg(short = 'y', long)]
+    yes: bool,
 
     /// List available tools and exit
     #[arg(long)]
@@ -142,6 +150,8 @@ async fn main() -> Result<()> {
 
     // Create agent
     let mut agent = Agent::new(config.clone(), llm_provider)?;
+    agent.set_max_iterations(args.max_iterations);
+    agent.set_auto_approve(args.yes);
 
     // List tools and exit if requested
     if args.list_tools {

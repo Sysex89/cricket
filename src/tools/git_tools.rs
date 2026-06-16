@@ -1,6 +1,6 @@
 use anyhow::Result;
 use async_trait::async_trait;
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::collections::HashMap;
 
 use super::shell_tools::execute_command;
@@ -22,6 +22,18 @@ impl Tool for GitTool {
 
     fn parameters(&self) -> &str {
         r#"{"command": "string (required) - Git command to execute (e.g., 'status', 'log --oneline -10', 'diff')", "timeout": "number (optional, default: 30) - Timeout in seconds", "cwd": "string (optional) - Working directory (defaults to codebase path)"}"#
+    }
+
+    fn input_schema(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "command": {"type": "string", "description": "Git args without the leading 'git', e.g. 'status', 'diff', 'log --oneline -10'"},
+                "timeout": {"type": "integer", "description": "Timeout in seconds"},
+                "cwd": {"type": "string", "description": "Working directory"}
+            },
+            "required": ["command"]
+        })
     }
 
     async fn execute(&self, args: HashMap<String, Value>) -> Result<String> {

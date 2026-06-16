@@ -6,43 +6,67 @@ use std::sync::Arc;
 
 use crate::config::Config;
 use crate::llm::providers::LLMProvider;
-use crate::llm::{Conversation, RequestBuilder};
+use crate::llm::{Conversation, Message, RequestBuilder, ToolCall, Usage};
 use crate::tools::parse_tool_call;
 use crate::tools::ToolRegistry;
+
+/// Tools advertised to the model. Kept deliberately small so cheaper
+/// open-weights models stay focused and we spend fewer prompt tokens. Other
+/// registered tools remain callable if the model names them explicitly.
+const ADVERTISED_TOOLS: &[&str] = &[
+    "read_file",
+    "write_file",
+    "list_files",
+    "delete_file",
+    "grep",
+    "bash",
+    "git",
+];
 
 /// The main agent that orchestrates tool usage and LLM interaction
 pub struct Agent {
     config: Config,
     tool_registry: ToolRegistry,
-    #[allow(dead_code)]
     llm_provider: Arc<dyn LLMProvider + Send + Sync>,
     conversation: Conversation,
-    history_enabled: bool,
+    /// Max LLM<->tool round trips per user turn before giving up
+    max_iterations: usize,
+    /// Skip the approval prompt for destructive tools (non-interactive use)
+    auto_approve: bool,
+    /// Cumulative token usage across the session
+    total_usage: Usage,
 }
 
 impl Agent {
     /// Create a new agent
-    pub fn new(
-        config: Config,
-        llm_provider: Arc<dyn LLMProvider>,
-    ) -> Result<Self> {
+    pub fn new(config: Config, llm_provider: Arc<dyn LLMProvider>) -> Result<Self> {
         let mut tool_registry = ToolRegistry::new();
-
-        // Register all tools
         Self::register_default_tools(&mut tool_registry);
 
         Ok(Agent {
             config: config.clone(),
             tool_registry,
             llm_provider,
-            conversation: Conversation::new(50), // Keep 50 messages in history
-            history_enabled: true,
+            conversation: Conversation::new(50),
+            max_iterations: 10,
+            auto_approve: false,
+            total_usage: Usage::default(),
         })
     }
 
     /// Get the agent's configuration
     pub fn config(&self) -> &Config {
         &self.config
+    }
+
+    /// Set the maximum number of tool iterations per user turn
+    pub fn set_max_iterations(&mut self, max: usize) {
+        self.max_iterations = max.max(1);
+    }
+
+    /// Auto-approve destructive tool calls without prompting
+    pub fn set_auto_approve(&mut self, auto: bool) {
+        self.auto_approve = auto;
     }
 
     /// List all available tools
@@ -52,177 +76,115 @@ impl Agent {
         tools
     }
 
-    /// Execute a command (can be natural language or explicit tool call)
+    /// Execute a command. An explicit `tool(args)` call is run directly as a
+    /// convenience; anything else is handed to the agent loop.
     pub async fn execute_command(&mut self, input: &str) -> Result<String> {
-        // Try to parse as explicit tool call first
         if let Some((tool_name, args)) = parse_tool_call(input) {
-            debug!("Parsed as tool call: {} with args {:?}", tool_name, args);
-            return self.execute_tool(&tool_name, args).await;
-        }
-
-        // Otherwise, treat as natural language and use LLM to understand intent
-        // For now, we'll try to map natural language to tool calls
-        self.execute_natural_language(input).await
-    }
-
-    /// Execute a natural language command
-    pub async fn execute_natural_language(&mut self, input: &str) -> Result<String> {
-        info!("Processing natural language request: {}", input);
-
-        // Try to map to tool calls based on patterns
-        let result = self.map_natural_language_to_tool(input).await;
-
-        if let Some(tool_result) = result {
-            return tool_result;
-        }
-
-        // If we can't map to a tool, and we have LLM, ask the LLM
-        // For now, just return a message about available tools
-        let response = self.handle_with_llm(input).await?;
-        Ok(response)
-    }
-
-    /// Try to map natural language to tool calls
-    async fn map_natural_language_to_tool(&mut self, input: &str) -> Option<Result<String>> {
-        let input_lower = input.to_lowercase();
-        let input_lower = input_lower.trim();
-
-        // Check for file read patterns
-        if input_lower.starts_with("read ") || input_lower.contains("read file") {
-            let path = extract_path_from_input(input);
-            if let Some(p) = path {
-                let mut args = HashMap::new();
-                args.insert("path".to_string(), Value::String(p));
-                return Some(self.execute_tool("read_file", args).await);
-            }
-        }
-
-        // Check for grep/search patterns
-        if input_lower.contains("search for")
-            || input_lower.contains("grep")
-            || input_lower.contains("find")
-        {
-            return self.handle_search_request(input).await;
-        }
-
-        // Check for list files patterns
-        if input_lower.starts_with("list ")
-            || input_lower.contains("list files")
-            || input_lower.contains("ls")
-        {
-            let path = extract_path_from_input(input)
-                .unwrap_or_else(|| self.config.codebase_path.to_string_lossy().into_owned());
-            let mut args = HashMap::new();
-            args.insert("path".to_string(), Value::String(path));
-            args.insert("recursive".to_string(), Value::Bool(false));
-            return Some(self.execute_tool("list_files", args).await);
-        }
-
-        // Check for bash/shell patterns
-        if input_lower.starts_with("run ")
-            || input_lower.starts_with("exec ")
-            || input_lower.starts_with("sh ")
-            || input_lower.starts_with("bash ")
-        {
-            let command = input.trim().split_whitespace().skip(1).collect::<Vec<_>>().join(" ");
-            if !command.is_empty() {
-                let mut args = HashMap::new();
-                args.insert("command".to_string(), Value::String(command));
-                return Some(self.execute_tool("bash", args).await);
-            }
-        }
-
-        // Check for git patterns
-        if input_lower.starts_with("git ") || input_lower == "git" {
-            let command = if input_lower.len() > 4 {
-                &input[4..]
-            } else {
-                "status"
-            };
-            let mut args = HashMap::new();
-            args.insert("command".to_string(), Value::String(command.trim().to_string()));
-            return Some(self.execute_tool("git", args).await);
-        }
-
-        // Check for write file patterns
-        if input_lower.starts_with("write ")
-            || input_lower.contains("create file")
-            || input_lower.contains("write to")
-        {
-            return Some(Err(anyhow::anyhow!(
-                "File write operations require explicit tool call. Use: write_file(path='...', content='...')"
-            )));
-        }
-
-        None
-    }
-
-    /// Handle search requests
-    async fn handle_search_request(&mut self, input: &str) -> Option<Result<String>> {
-        let input_lower = input.to_lowercase();
-
-        // Extract pattern and path
-        let (pattern, path) = if input_lower.contains("search for") {
-            let parts: Vec<&str> = input.splitn(3, "search for ").collect();
-            if parts.len() >= 2 {
-                let pattern_part = parts[1];
-                // Split by " in " or " at " to get path
-                if let Some(in_idx) = pattern_part.to_lowercase().find(" in ") {
-                    let (pattern, path) = pattern_part.split_at(in_idx);
-                    (pattern.trim().to_string(), path[4..].trim().to_string())
-                } else {
-                    (pattern_part.trim().to_string(), self.config.codebase_path.to_string_lossy().into_owned())
+            if self.tool_registry.get(&tool_name).is_some() {
+                debug!("Direct tool call: {} with args {:?}", tool_name, args);
+                if self.tool_registry.is_destructive(&tool_name) && !self.approve(&tool_name, &args) {
+                    return Ok(format!("Skipped: user declined to run {}.", tool_name));
                 }
-            } else {
-                return None;
+                return self.invoke_tool(&tool_name, args).await;
             }
-        } else if input_lower.contains("grep") {
-            let parts: Vec<&str> = input.splitn(2, "grep").collect();
-            if parts.len() >= 2 {
-                let args = parts[1].trim();
-                let args_parts: Vec<&str> = args.split_whitespace().collect();
-                if args_parts.len() >= 2 {
-                    (args_parts[0].to_string(), args_parts[1..].join(" "))
-                } else if args_parts.len() == 1 {
-                    (args_parts[0].to_string(), self.config.codebase_path.to_string_lossy().into_owned())
-                } else {
-                    return None;
-                }
-            } else {
-                return None;
-            }
-        } else {
-            return None;
-        };
+        }
 
-        // Sanitize path - if it's not a valid path, use codebase path
-        let search_path = std::path::PathBuf::from(&path);
-        let final_path = if search_path.exists() {
-            path
-        } else {
-            self.config.codebase_path.to_string_lossy().into_owned()
-        };
-
-        let mut args = HashMap::new();
-        args.insert("pattern".to_string(), Value::String(pattern));
-        args.insert("path".to_string(), Value::String(final_path));
-        args.insert("case_sensitive".to_string(), Value::Bool(false));
-        args.insert("recursive".to_string(), Value::Bool(true));
-
-        Some(self.execute_tool("grep", args).await)
+        self.run_turn(input).await
     }
 
-    /// Execute a tool by name with arguments
-    pub async fn execute_tool(
+    /// Run one user turn through the agent loop: call the model, execute any
+    /// tools it requests, feed the results back, and repeat until it produces a
+    /// final answer or we hit the iteration cap.
+    pub async fn run_turn(&mut self, input: &str) -> Result<String> {
+        self.conversation.add_message("user", input);
+
+        let system_prompt = self.config.get_system_prompt();
+        let tools = self.tool_registry.tool_specs(ADVERTISED_TOOLS);
+
+        for _ in 0..self.max_iterations {
+            let request = RequestBuilder::new()
+                .with_model(&self.config.model)
+                .with_max_tokens(self.config.max_tokens)
+                .with_temperature(self.config.temperature)
+                .with_stream(false)
+                .add_system_message(&system_prompt)
+                .with_messages(self.conversation.get_messages())
+                .with_tools(tools.clone())
+                .build();
+
+            let response = self
+                .llm_provider
+                .chat(request)
+                .await
+                .context("Failed to get response from LLM")?;
+
+            self.record_usage(&response.usage);
+
+            // No tool calls => this is the final answer.
+            if response.tool_calls.is_empty() {
+                self.conversation.add_message("assistant", &response.content);
+                return Ok(response.content);
+            }
+
+            // Record the assistant's tool-call turn, surfacing any interim text.
+            if !response.content.trim().is_empty() {
+                println!("{}", response.content);
+            }
+            self.conversation.push(Message::assistant_tool_calls(
+                &response.content,
+                response.tool_calls.clone(),
+            ));
+
+            // Execute each requested call and feed results back. Tool errors are
+            // returned to the model so it can recover rather than aborting.
+            for call in response.tool_calls.clone() {
+                let result_text = match self.run_tool_call(&call).await {
+                    Ok(text) => text,
+                    Err(e) => format!("Error: {}", e),
+                };
+                self.conversation
+                    .push(Message::tool_result(&call.id, &call.name, &result_text));
+            }
+        }
+
+        Ok(format!(
+            "Stopped after {} tool iterations without a final answer.",
+            self.max_iterations
+        ))
+    }
+
+    /// Validate, gate, and execute a single tool call from the model.
+    async fn run_tool_call(&mut self, call: &ToolCall) -> Result<String> {
+        if self.tool_registry.get(&call.name).is_none() {
+            return Err(anyhow::anyhow!(
+                "Unknown tool '{}'. Available tools: {}",
+                call.name,
+                ADVERTISED_TOOLS.join(", ")
+            ));
+        }
+
+        let args: HashMap<String, Value> = call
+            .arguments
+            .as_object()
+            .map(|o| o.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+            .unwrap_or_default();
+
+        if self.tool_registry.is_destructive(&call.name) && !self.approve(&call.name, &args) {
+            return Ok(format!("User declined to run {}.", call.name));
+        }
+
+        info!("→ {}({})", call.name, compact_args(&args));
+        self.invoke_tool(&call.name, args).await
+    }
+
+    /// Normalize paths and execute a tool against the registry.
+    async fn invoke_tool(
         &mut self,
         tool_name: &str,
         args: HashMap<String, Value>,
     ) -> Result<String> {
-        debug!("Executing tool: {} with args {:?}", tool_name, args);
-
-        // Convert relative paths to absolute if needed
-        let mut args_clone = args.clone();
-        if let Some(path_val) = args_clone.get_mut("path") {
+        let mut args = args;
+        if let Some(path_val) = args.get_mut("path") {
             if let Some(path_str) = path_val.as_str() {
                 let path = std::path::PathBuf::from(path_str);
                 if !path.is_absolute() {
@@ -234,77 +196,55 @@ impl Agent {
             }
         }
 
-        // Add to conversation history first (with original args)
-        if self.history_enabled {
-            let user_content = format!("Tool call: {}({:?})", tool_name, args);
-            self.conversation.add_message("user", &user_content);
-        }
-
-        // Execute the tool
-        let result = self
-            .tool_registry
-            .execute(&tool_name, args_clone)
+        self.tool_registry
+            .execute(tool_name, args)
             .await
-            .context(format!("Failed to execute tool: {}", tool_name))?;
-
-        // Add to conversation history
-        if self.history_enabled {
-            self.conversation.add_message("assistant", &result);
-        }
-
-        Ok(result)
+            .context(format!("Failed to execute tool: {}", tool_name))
     }
 
-    /// Handle input with LLM
-    pub async fn handle_with_llm(&mut self, input: &str) -> Result<String> {
-        // Add user message to conversation
-        self.conversation.add_message("user", input);
+    /// Prompt the user to approve a destructive tool call.
+    fn approve(&self, name: &str, args: &HashMap<String, Value>) -> bool {
+        if self.auto_approve {
+            return true;
+        }
 
-        // Build system message
-        let system_prompt = self.config.get_system_prompt();
+        use std::io::{self, Write};
+        println!("\n⚠  Cricket wants to run a potentially destructive operation:");
+        println!("   {}({})", name, compact_args(args));
+        print!("   Proceed? [y/N] ");
+        let _ = io::stdout().flush();
 
-        // Build request
-        let request = RequestBuilder::new()
-            .with_model(&self.config.model)
-            .with_max_tokens(self.config.max_tokens)
-            .with_temperature(self.config.temperature)
-            .with_stream(false)
-            .add_system_message(&system_prompt)
-            .with_messages(self.conversation.get_messages())
-            .build();
+        let mut line = String::new();
+        if io::stdin().read_line(&mut line).is_err() {
+            return false;
+        }
+        matches!(line.trim().to_lowercase().as_str(), "y" | "yes")
+    }
 
-        // Send to LLM
-        let response = self
-            .llm_provider
-            .chat(request)
-            .await
-            .context("Failed to get response from LLM")?;
-
-        // Add assistant response to conversation
-        self.conversation
-            .add_message("assistant", &response.content);
-
-        // Return the response
-        Ok(response.content)
+    fn record_usage(&mut self, usage: &Option<Usage>) {
+        if let Some(u) = usage {
+            self.total_usage.prompt_tokens += u.prompt_tokens;
+            self.total_usage.completion_tokens += u.completion_tokens;
+            self.total_usage.total_tokens += u.total_tokens;
+            info!(
+                "tokens: {} in + {} out = {} (session total {})",
+                u.prompt_tokens, u.completion_tokens, u.total_tokens, self.total_usage.total_tokens
+            );
+        }
     }
 
     /// Register all default tools
     fn register_default_tools(tool_registry: &mut ToolRegistry) {
         use std::sync::Arc;
 
-        // File tools
         tool_registry.register(Arc::new(crate::tools::file_tools::ReadFileTool));
         tool_registry.register(Arc::new(crate::tools::file_tools::WriteFileTool));
         tool_registry.register(Arc::new(crate::tools::file_tools::ListFilesTool));
         tool_registry.register(Arc::new(crate::tools::file_tools::DeleteFileTool));
 
-        // Shell tool
         tool_registry.register(Arc::new(crate::tools::shell_tools::ShellTool));
-
-        // Grep tool
         tool_registry.register(Arc::new(crate::tools::grep_tools::GrepTool));
 
-        // Git tools
         tool_registry.register(Arc::new(crate::tools::git_tools::GitTool));
         tool_registry.register(Arc::new(crate::tools::git_tools::GitStatusTool));
         tool_registry.register(Arc::new(crate::tools::git_tools::GitDiffTool));
@@ -317,41 +257,179 @@ impl Agent {
     pub fn clear_history(&mut self) {
         self.conversation.clear();
     }
+}
 
-    /// Enable or disable history
-    pub fn set_history_enabled(&mut self, enabled: bool) {
-        self.history_enabled = enabled;
+#[cfg(test)]
+mod tests {
+    use super::Agent;
+    use crate::config::Config;
+    use crate::llm::providers::LLMProvider;
+    use crate::llm::{LLMRequest, LLMResponse, Message, ToolCall};
+    use anyhow::Result;
+    use async_trait::async_trait;
+    use serde_json::json;
+    use std::collections::VecDeque;
+    use std::sync::{Arc, Mutex};
+
+    /// A provider that replays a scripted queue of responses and records the
+    /// messages it was asked about on each call.
+    struct MockProvider {
+        responses: Mutex<VecDeque<LLMResponse>>,
+        seen: Mutex<Vec<Vec<Message>>>,
+    }
+
+    #[async_trait]
+    impl LLMProvider for MockProvider {
+        async fn chat(&self, request: LLMRequest) -> Result<LLMResponse> {
+            self.seen.lock().unwrap().push(request.messages.clone());
+            let next = self
+                .responses
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("mock ran out of scripted responses");
+            Ok(next)
+        }
+        fn name(&self) -> &str {
+            "mock"
+        }
+        async fn is_available(&self) -> bool {
+            true
+        }
+    }
+
+    fn response(content: &str, tool_calls: Vec<ToolCall>) -> LLMResponse {
+        LLMResponse {
+            content: content.to_string(),
+            model: "mock".to_string(),
+            finish_reason: Some("stop".to_string()),
+            usage: None,
+            tool_calls,
+        }
+    }
+
+    #[tokio::test]
+    async fn loop_executes_tool_then_returns_final_answer() {
+        let scripted = VecDeque::from(vec![
+            // Turn 1: ask to list the src directory.
+            response(
+                "",
+                vec![ToolCall {
+                    id: "call00001".to_string(),
+                    name: "list_files".to_string(),
+                    arguments: json!({ "path": "src" }),
+                }],
+            ),
+            // Turn 2: final answer, no further tools.
+            response("Listed the source files.", vec![]),
+        ]);
+
+        let mock = Arc::new(MockProvider {
+            responses: Mutex::new(scripted),
+            seen: Mutex::new(Vec::new()),
+        });
+
+        let mut agent = Agent::new(Config::default(), mock.clone()).unwrap();
+        agent.set_auto_approve(true);
+
+        let result = agent.run_turn("list the source files").await.unwrap();
+        assert_eq!(result, "Listed the source files.");
+
+        // The provider should have been called twice, and the second call must
+        // include the tool result fed back into the conversation.
+        let seen = mock.seen.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        let second_turn = &seen[1];
+        let tool_msg = second_turn
+            .iter()
+            .find(|m| m.role == "tool")
+            .expect("tool result should be in the conversation on the second call");
+        assert_eq!(tool_msg.name.as_deref(), Some("list_files"));
+        assert!(tool_msg.content.contains("main.rs"));
+    }
+
+    #[tokio::test]
+    async fn loop_stops_at_iteration_cap() {
+        // Always asks for another tool call; the loop must terminate.
+        let mut scripted = VecDeque::new();
+        for _ in 0..10 {
+            scripted.push_back(response(
+                "",
+                vec![ToolCall {
+                    id: "call00001".to_string(),
+                    name: "list_files".to_string(),
+                    arguments: json!({ "path": "src" }),
+                }],
+            ));
+        }
+
+        let mock = Arc::new(MockProvider {
+            responses: Mutex::new(scripted),
+            seen: Mutex::new(Vec::new()),
+        });
+
+        let mut agent = Agent::new(Config::default(), mock).unwrap();
+        agent.set_auto_approve(true);
+        agent.set_max_iterations(3);
+
+        let result = agent.run_turn("loop forever").await.unwrap();
+        assert!(result.contains("Stopped after 3 tool iterations"));
+    }
+
+    #[tokio::test]
+    async fn unknown_tool_is_reported_back_to_model() {
+        let scripted = VecDeque::from(vec![
+            response(
+                "",
+                vec![ToolCall {
+                    id: "call00001".to_string(),
+                    name: "make_coffee".to_string(),
+                    arguments: json!({}),
+                }],
+            ),
+            response("Sorry, I can't do that.", vec![]),
+        ]);
+
+        let mock = Arc::new(MockProvider {
+            responses: Mutex::new(scripted),
+            seen: Mutex::new(Vec::new()),
+        });
+
+        let mut agent = Agent::new(Config::default(), mock.clone()).unwrap();
+        agent.set_auto_approve(true);
+
+        let result = agent.run_turn("make coffee").await.unwrap();
+        assert_eq!(result, "Sorry, I can't do that.");
+
+        let seen = mock.seen.lock().unwrap();
+        let tool_msg = seen[1]
+            .iter()
+            .find(|m| m.role == "tool")
+            .expect("error should be fed back as a tool result");
+        assert!(tool_msg.content.contains("Unknown tool"));
     }
 }
 
-/// Extract path from input string
-fn extract_path_from_input(input: &str) -> Option<String> {
-    // Look for quotes or typical path patterns
-    if input.contains('"') {
-        let parts: Vec<&str> = input.split('"').collect();
-        for (i, part) in parts.iter().enumerate() {
-            if i % 2 == 1 {
-                // This is inside quotes
-                return Some(part.to_string());
-            }
-        }
-    }
-
-    if input.contains('\'') {
-        let parts: Vec<&str> = input.split('\'').collect();
-        for (i, part) in parts.iter().enumerate() {
-            if i % 2 == 1 {
-                return Some(part.to_string());
-            }
-        }
-    }
-
-    // Try to extract last word that looks like a path (contains / or \)
-    for word in input.split_whitespace().rev() {
-        if word.contains('/') || word.contains('\\') || word.ends_with(".rs") || word.ends_with(".py") || word.ends_with(".js") {
-            return Some(word.to_string());
-        }
-    }
-
-    None
+/// Render tool arguments compactly for display, truncating long values.
+fn compact_args(args: &HashMap<String, Value>) -> String {
+    let mut parts: Vec<String> = args
+        .iter()
+        .map(|(k, v)| {
+            let rendered = match v {
+                Value::String(s) => {
+                    let s = s.replace('\n', " ");
+                    if s.chars().count() > 60 {
+                        let truncated: String = s.chars().take(60).collect();
+                        format!("\"{}…\"", truncated)
+                    } else {
+                        format!("\"{}\"", s)
+                    }
+                }
+                other => other.to_string(),
+            };
+            format!("{}={}", k, rendered)
+        })
+        .collect();
+    parts.sort();
+    parts.join(", ")
 }

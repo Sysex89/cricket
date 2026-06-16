@@ -2,11 +2,40 @@ pub mod providers;
 
 pub use providers::{create_provider, LLMProvider};
 
+use serde_json::Value;
+
+/// A tool call requested by the model
+#[derive(Debug, Clone, PartialEq)]
+pub struct ToolCall {
+    /// Provider-assigned id (used to correlate the result). May be synthesized
+    /// for providers/models that don't return one (e.g. the text fallback).
+    pub id: String,
+    /// Name of the tool to invoke
+    pub name: String,
+    /// Arguments as a JSON object
+    pub arguments: Value,
+}
+
+/// A tool definition advertised to the model
+#[derive(Debug, Clone)]
+pub struct ToolSpec {
+    pub name: String,
+    pub description: String,
+    /// JSON Schema object describing the parameters
+    pub parameters: Value,
+}
+
 /// Message in a conversation
 #[derive(Debug, Clone)]
 pub struct Message {
-    pub role: String, // "system", "user", "assistant"
+    pub role: String, // "system", "user", "assistant", "tool"
     pub content: String,
+    /// Tool calls requested by an assistant message (empty otherwise)
+    pub tool_calls: Vec<ToolCall>,
+    /// For "tool" role messages: the id of the call this result answers
+    pub tool_call_id: Option<String>,
+    /// For "tool" role messages: the name of the tool that produced this result
+    pub name: Option<String>,
 }
 
 impl Message {
@@ -14,6 +43,31 @@ impl Message {
         Message {
             role: role.to_string(),
             content: content.to_string(),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+            name: None,
+        }
+    }
+
+    /// An assistant message that requests one or more tool calls
+    pub fn assistant_tool_calls(content: &str, tool_calls: Vec<ToolCall>) -> Self {
+        Message {
+            role: "assistant".to_string(),
+            content: content.to_string(),
+            tool_calls,
+            tool_call_id: None,
+            name: None,
+        }
+    }
+
+    /// The result of executing a tool call, fed back to the model
+    pub fn tool_result(tool_call_id: &str, name: &str, content: &str) -> Self {
+        Message {
+            role: "tool".to_string(),
+            content: content.to_string(),
+            tool_calls: Vec::new(),
+            tool_call_id: Some(tool_call_id.to_string()),
+            name: Some(name.to_string()),
         }
     }
 }
@@ -26,16 +80,19 @@ pub struct LLMRequest {
     pub max_tokens: usize,
     pub temperature: f32,
     pub stream: bool,
+    /// Tools advertised to the model (empty = no tool calling)
+    pub tools: Vec<ToolSpec>,
 }
 
 impl Default for LLMRequest {
     fn default() -> Self {
         LLMRequest {
             messages: Vec::new(),
-            model: "mistral-tiny".to_string(),
+            model: "mistral-small-latest".to_string(),
             max_tokens: 4096,
             temperature: 0.7,
             stream: false,
+            tools: Vec::new(),
         }
     }
 }
@@ -47,10 +104,12 @@ pub struct LLMResponse {
     pub model: String,
     pub finish_reason: Option<String>,
     pub usage: Option<Usage>,
+    /// Tool calls the model wants to make (empty = final answer)
+    pub tool_calls: Vec<ToolCall>,
 }
 
 /// Token usage information
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct Usage {
     pub prompt_tokens: usize,
     pub completion_tokens: usize,
@@ -73,32 +132,49 @@ impl Conversation {
     }
 
     pub fn add_message(&mut self, role: &str, content: &str) {
-        let message = Message::new(role, content);
+        self.push(Message::new(role, content));
+    }
+
+    /// Push a fully-formed message (e.g. an assistant tool-call turn)
+    pub fn push(&mut self, message: Message) {
         self.messages.push(message);
+        self.trim();
+    }
 
-        // Trim history if it exceeds max
-        if self.messages.len() > self.max_history {
-            // Keep system message if present, otherwise remove oldest
-            let system_messages: Vec<_> = self
-                .messages
-                .iter()
-                .filter(|m| m.role == "system")
-                .cloned()
-                .collect();
-
-            let non_system: Vec<_> = self
-                .messages
-                .iter()
-                .filter(|m| m.role != "system")
-                .cloned()
-                .collect();
-
-            let to_keep = self.max_history.saturating_sub(system_messages.len());
-            let recent: Vec<_> = non_system.into_iter().rev().take(to_keep).rev().collect();
-
-            self.messages = system_messages;
-            self.messages.extend(recent);
+    /// Trim history if it exceeds max, keeping system messages.
+    ///
+    /// Care is taken not to orphan a "tool" result from the assistant
+    /// tool-call message that introduced it: if the oldest kept message is a
+    /// dangling tool result, drop it too so providers don't reject the payload.
+    fn trim(&mut self) {
+        if self.messages.len() <= self.max_history {
+            return;
         }
+
+        let system_messages: Vec<_> = self
+            .messages
+            .iter()
+            .filter(|m| m.role == "system")
+            .cloned()
+            .collect();
+
+        let non_system: Vec<_> = self
+            .messages
+            .iter()
+            .filter(|m| m.role != "system")
+            .cloned()
+            .collect();
+
+        let to_keep = self.max_history.saturating_sub(system_messages.len());
+        let mut recent: Vec<_> = non_system.into_iter().rev().take(to_keep).rev().collect();
+
+        // Avoid leading orphaned tool results.
+        while recent.first().map(|m| m.role == "tool").unwrap_or(false) {
+            recent.remove(0);
+        }
+
+        self.messages = system_messages;
+        self.messages.extend(recent);
     }
 
     pub fn get_messages(&self) -> Vec<Message> {
@@ -151,6 +227,11 @@ impl RequestBuilder {
 
     pub fn with_messages(mut self, messages: Vec<Message>) -> Self {
         self.request.messages = messages;
+        self
+    }
+
+    pub fn with_tools(mut self, tools: Vec<ToolSpec>) -> Self {
+        self.request.tools = tools;
         self
     }
 

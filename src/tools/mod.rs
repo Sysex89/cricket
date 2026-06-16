@@ -1,8 +1,10 @@
 use anyhow::{Context, Result};
 use async_trait::async_trait;
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::Arc;
+
+use crate::llm::ToolSpec;
 
 pub mod file_tools;
 pub mod git_tools;
@@ -18,8 +20,22 @@ pub trait Tool: Send + Sync {
     /// Get a description of what the tool does
     fn description(&self) -> &str;
 
-    /// Get the schema of parameters this tool accepts
+    /// Get the human-readable schema of parameters this tool accepts
     fn parameters(&self) -> &str;
+
+    /// JSON Schema object for the tool's parameters, sent to the model for
+    /// native function calling. Defaults to a free-form object; tools should
+    /// override this with a precise, terse schema (cheap models do better with
+    /// fewer, simpler parameters).
+    fn input_schema(&self) -> Value {
+        json!({ "type": "object", "properties": {}, "additionalProperties": true })
+    }
+
+    /// Whether running this tool can modify the system or filesystem. Used to
+    /// gate execution behind an approval prompt in interactive mode.
+    fn is_destructive(&self) -> bool {
+        false
+    }
 
     /// Execute the tool with the given arguments
     async fn execute(&self, args: HashMap<String, Value>) -> Result<String>;
@@ -54,6 +70,26 @@ impl ToolRegistry {
             .iter()
             .map(|(name, tool)| (name.clone(), tool.description().to_string()))
             .collect()
+    }
+
+    /// Build the tool specs advertised to the model. Only the named tools are
+    /// included (in the given order), keeping the advertised set lean so cheap
+    /// models stay focused and we spend fewer prompt tokens.
+    pub fn tool_specs(&self, allow: &[&str]) -> Vec<ToolSpec> {
+        allow
+            .iter()
+            .filter_map(|name| self.tools.get(*name))
+            .map(|tool| ToolSpec {
+                name: tool.name().to_string(),
+                description: tool.description().to_string(),
+                parameters: tool.input_schema(),
+            })
+            .collect()
+    }
+
+    /// Whether the named tool is destructive (modifies the system).
+    pub fn is_destructive(&self, name: &str) -> bool {
+        self.tools.get(name).map(|t| t.is_destructive()).unwrap_or(false)
     }
 
     /// Execute a tool by name with arguments

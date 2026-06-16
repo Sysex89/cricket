@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
 use async_trait::async_trait;
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -23,6 +23,22 @@ impl Tool for GrepTool {
 
     fn parameters(&self) -> &str {
         r#"{"pattern": "string (required) - Regex pattern to search for", "path": "string (required) - Path to search (file or directory)", "max_matches": "number (optional, default: 50) - Maximum number of matches to return", "recursive": "boolean (optional, default: true) - Search recursively in directories", "case_sensitive": "boolean (optional, default: false) - Case-sensitive search", "include": "string (optional) - File pattern to include (e.g., '*.rs')", "exclude": "string (optional) - File pattern to exclude"}"#
+    }
+
+    fn input_schema(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "pattern": {"type": "string", "description": "Regex pattern to search for"},
+                "path": {"type": "string", "description": "File or directory to search"},
+                "max_matches": {"type": "integer", "description": "Maximum matches to return"},
+                "recursive": {"type": "boolean", "description": "Recurse into directories"},
+                "case_sensitive": {"type": "boolean", "description": "Case-sensitive search"},
+                "include": {"type": "string", "description": "Only search paths containing this substring (e.g. '.rs')"},
+                "exclude": {"type": "string", "description": "Skip names containing this substring"}
+            },
+            "required": ["pattern", "path"]
+        })
     }
 
     async fn execute(&self, args: HashMap<String, Value>) -> Result<String> {
