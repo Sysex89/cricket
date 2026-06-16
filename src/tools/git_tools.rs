@@ -281,3 +281,59 @@ impl Tool for GitAddTool {
         execute_git_command(&command, 30, cwd.as_deref()).await
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::Command;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    fn temp_repo() -> std::path::PathBuf {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("cricket-git-{}-{}", std::process::id(), n));
+        std::fs::create_dir_all(&dir).unwrap();
+        Command::new("git").arg("init").current_dir(&dir).output().unwrap();
+        dir
+    }
+
+    #[tokio::test]
+    async fn git_command_is_prefixed_and_runs_in_cwd() {
+        let dir = temp_repo();
+        std::fs::write(dir.join("tracked.txt"), "hi").unwrap();
+
+        // execute_git_command("status") should run `git status` in the repo and
+        // report the untracked file.
+        let out = execute_git_command("status", 30, dir.to_str()).await.unwrap();
+        assert!(out.contains("tracked.txt"));
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn git_status_tool_reports_untracked() {
+        let dir = temp_repo();
+        std::fs::write(dir.join("new.rs"), "fn x() {}").unwrap();
+
+        let mut args = HashMap::new();
+        args.insert("cwd".to_string(), Value::String(dir.to_string_lossy().into_owned()));
+        let out = GitStatusTool.execute(args).await.unwrap();
+        assert!(out.contains("new.rs"));
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn git_add_then_status_shows_staged() {
+        let dir = temp_repo();
+        std::fs::write(dir.join("staged.txt"), "data").unwrap();
+
+        execute_git_command("add staged.txt", 30, dir.to_str()).await.unwrap();
+        let out = execute_git_command("status", 30, dir.to_str()).await.unwrap();
+        // Staged file appears under "Changes to be committed".
+        assert!(out.contains("staged.txt"));
+        assert!(out.to_lowercase().contains("changes to be committed"));
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}

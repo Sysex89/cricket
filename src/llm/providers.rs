@@ -1337,4 +1337,74 @@ mod tests {
         assert_eq!(arr[0]["type"], "function");
         assert_eq!(arr[0]["function"]["name"], "read_file");
     }
+
+    #[test]
+    fn parses_mistral_response() {
+        let json = json!({
+            "model": "mistral-small-latest",
+            "choices": [{
+                "message": { "role": "assistant", "content": "Hello there." },
+                "finish_reason": "stop"
+            }],
+            "usage": { "prompt_tokens": 12, "completion_tokens": 4, "total_tokens": 16 }
+        });
+        let resp = parse_mistral_response(&json, &LLMRequest::default()).unwrap();
+        assert_eq!(resp.content, "Hello there.");
+        assert_eq!(resp.model, "mistral-small-latest");
+        assert_eq!(resp.finish_reason.as_deref(), Some("stop"));
+        assert_eq!(resp.usage.unwrap().total_tokens, 16);
+        assert!(resp.tool_calls.is_empty());
+    }
+
+    #[test]
+    fn parses_openai_response() {
+        let json = json!({
+            "model": "gpt-4o-mini",
+            "choices": [{
+                "message": { "role": "assistant", "content": "Answer." },
+                "finish_reason": "stop"
+            }],
+            "usage": { "prompt_tokens": 5, "completion_tokens": 2, "total_tokens": 7 }
+        });
+        let resp = parse_openai_response(&json, &LLMRequest::default()).unwrap();
+        assert_eq!(resp.content, "Answer.");
+        assert_eq!(resp.usage.unwrap().completion_tokens, 2);
+    }
+
+    #[test]
+    fn parses_anthropic_response_with_text_blocks_and_usage() {
+        let json = json!({
+            "model": "claude-x",
+            "stop_reason": "end_turn",
+            "content": [
+                { "type": "text", "text": "Part 1. " },
+                { "type": "text", "text": "Part 2." }
+            ],
+            "usage": { "input_tokens": 30, "output_tokens": 10 }
+        });
+        let resp = parse_anthropic_response(&json, &LLMRequest::default()).unwrap();
+        assert_eq!(resp.content, "Part 1. Part 2.");
+        assert_eq!(resp.finish_reason.as_deref(), Some("end_turn"));
+        let usage = resp.usage.unwrap();
+        assert_eq!(usage.prompt_tokens, 30);
+        assert_eq!(usage.completion_tokens, 10);
+        assert_eq!(usage.total_tokens, 40);
+    }
+
+    #[test]
+    fn parses_ollama_response_with_usage() {
+        let json = json!({
+            "model": "llama3",
+            "message": { "role": "assistant", "content": "Local answer." },
+            "done": true,
+            "prompt_eval_count": 18,
+            "eval_count": 6
+        });
+        let resp = parse_ollama_response(&json, &LLMRequest::default()).unwrap();
+        assert_eq!(resp.content, "Local answer.");
+        assert_eq!(resp.finish_reason.as_deref(), Some("stop"));
+        let usage = resp.usage.unwrap();
+        assert_eq!(usage.prompt_tokens, 18);
+        assert_eq!(usage.total_tokens, 24);
+    }
 }

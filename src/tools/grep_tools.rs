@@ -281,3 +281,86 @@ fn collect_files(
 
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    fn fixture() -> PathBuf {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("cricket-grep-{}-{}", std::process::id(), n));
+        fs::create_dir_all(dir.join("sub")).unwrap();
+        fs::write(dir.join("a.rs"), "fn main() {\n    // TODO: refactor\n}\n").unwrap();
+        fs::write(dir.join("b.txt"), "nothing to see\nTODO lowercase test todo\n").unwrap();
+        fs::write(dir.join("sub/c.rs"), "// TODO deeper\nlet x = 1;\n").unwrap();
+        dir
+    }
+
+    #[tokio::test]
+    async fn finds_matches_with_file_and_line() {
+        let dir = fixture();
+        let out = grep_search("TODO", dir.to_str().unwrap(), 50, true, true, None, None)
+            .await
+            .unwrap();
+        assert!(out.contains("a.rs:2"));
+        assert!(out.contains("c.rs:1"));
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn case_sensitivity_is_respected() {
+        let dir = fixture();
+        // Case-sensitive "todo" should match only the lowercase occurrence.
+        let sensitive = grep_search("todo", dir.to_str().unwrap(), 50, true, true, None, None)
+            .await
+            .unwrap();
+        assert!(sensitive.contains("b.txt"));
+        assert!(!sensitive.contains("a.rs"));
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn include_filter_limits_files() {
+        let dir = fixture();
+        let out = grep_search("TODO", dir.to_str().unwrap(), 50, true, false, Some(".rs"), None)
+            .await
+            .unwrap();
+        assert!(out.contains("a.rs"));
+        assert!(!out.contains("b.txt"));
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn no_matches_reports_cleanly() {
+        let dir = fixture();
+        let out = grep_search("zzz_not_here", dir.to_str().unwrap(), 50, true, false, None, None)
+            .await
+            .unwrap();
+        assert!(out.contains("No matches found"));
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn regex_pattern_works() {
+        let dir = fixture();
+        let out = grep_search(r"fn \w+\(", dir.to_str().unwrap(), 50, true, true, None, None)
+            .await
+            .unwrap();
+        assert!(out.contains("a.rs:1"));
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn searching_a_single_file_works() {
+        let dir = fixture();
+        let file = dir.join("a.rs");
+        let out = grep_search("main", file.to_str().unwrap(), 50, false, true, None, None)
+            .await
+            .unwrap();
+        assert!(out.contains("a.rs:1"));
+        fs::remove_dir_all(&dir).ok();
+    }
+}
