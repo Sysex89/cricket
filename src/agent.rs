@@ -17,6 +17,7 @@ use crate::tools::ToolRegistry;
 /// registered tools remain callable if the model names them explicitly.
 const ADVERTISED_TOOLS: &[&str] = &[
     "read_file",
+    "edit_file",
     "write_file",
     "list_files",
     "delete_file",
@@ -476,6 +477,7 @@ impl Agent {
         use std::sync::Arc;
 
         tool_registry.register(Arc::new(crate::tools::file_tools::ReadFileTool));
+        tool_registry.register(Arc::new(crate::tools::file_tools::EditFileTool));
         tool_registry.register(Arc::new(crate::tools::file_tools::WriteFileTool));
         tool_registry.register(Arc::new(crate::tools::file_tools::ListFilesTool));
         tool_registry.register(Arc::new(crate::tools::file_tools::DeleteFileTool));
