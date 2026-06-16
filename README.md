@@ -1,154 +1,216 @@
 # Cricket - A CLI Coding Agent
 
-A Rust-based CLI coding agent that helps you navigate and modify codebases. Inspired by Mistral Vibe and other AI-assisted development tools.
+A Rust-based CLI coding agent that navigates and modifies codebases by letting
+an LLM drive a set of tools. It is tuned to run well on cheap, open-weights
+models (Mistral, local Ollama) without giving up core agent features.
 
 ## Features
 
-- **File Operations**: Read, write, list, and delete files
-- **Code Search**: Grep-like pattern searching across files
-- **Shell Commands**: Execute bash/shell commands
-- **Git Integration**: Run git commands (status, diff, log, commit, add)
-- **Natural Language**: Understand and execute natural language requests
-- **LLM Integration**: Connect to various LLM providers (Mistral, OpenAI, Anthropic, Ollama)
-- **Interactive Mode**: REPL-style interface with command history
+- **Agentic tool-calling loop**: the model decides which tools to call, sees the
+  results, and iterates until the task is done — not a fixed script.
+- **Native function calling** for Mistral, OpenAI, and Ollama, with a **text
+  fallback parser** that recovers tool calls emitted inline by smaller
+  open-weights models (so cheap models keep working).
+- **Streaming output** by default, so responses appear as they are generated.
+- **Tools**: read/write/list/delete files, grep search, shell commands, and git.
+- **Approval prompts** before destructive actions (write, delete, shell).
+- **Sessions**: conversations auto-save to disk and can be resumed.
+- **Automatic compaction**: long histories are summarized instead of silently
+  truncated, to stay within small context windows.
+- **Token accounting**: per-call and per-session token usage is reported.
+- **Interactive REPL** with command history, plus a single-command mode.
 
 ## Installation
 
 ```bash
-# Clone the repository
-git clone https://github.com/your-repo/cricket
+git clone https://github.com/Sysex89/cricket
 cd cricket
-
-# Build and install
 cargo build --release
 cp target/release/cricket /usr/local/bin/cricket
 ```
 
-Or using cargo:
+Or with cargo:
+
 ```bash
 cargo install --path .
 ```
 
 ## Quick Start
 
-### List available tools
+Set your API key and run:
+
+```bash
+export LLM_API_KEY="your-mistral-key"
+cricket            # interactive mode (default), uses mistral-small-latest
+```
+
+Single command, then exit:
+
+```bash
+cricket -c "what does src/agent.rs do?"
+cricket -c "add a doc comment to the run_turn function"
+```
+
+Just inspect tools without any API key:
+
 ```bash
 cricket --list-tools
+cricket -c "list_files(path='src')"     # explicit tool call, no LLM needed
 ```
 
-### Execute a single command
-```bash
-cricket -c "read_file(path='src/main.rs')"
-```
+## How it works
 
-### Natural language commands
-```bash
-cricket -c "read src/main.rs"
-cricket -c "search for TODO in src"
-cricket -c "list files in src/"
-cricket -c "run git status"
-```
+When you type a request, Cricket sends it to the model along with a lean set of
+tool definitions. The model either answers directly or asks to call tools;
+Cricket executes them, feeds the results back, and loops (up to
+`--max-iterations`, default 10) until the model produces a final answer.
 
-### Interactive mode
-```bash
-cricket
-# or
-cricket -i
-# Type commands or natural language requests
-# Type 'help' for available commands
-# Type 'exit' to quit
-```
+You can also call a tool directly with `tool(arg='value')` syntax, which bypasses
+the model — handy for quick, deterministic operations.
 
-## Usage Examples
+### Cheap / open-weights models
 
-### File Operations
-```bash
-# Read a file
-cricket -c "read_file(path='src/main.rs', limit=50)"
-
-# List files in a directory
-cricket -c "list_files(path='src', recursive=true)"
-
-# Write to a file
-cricket -c "write_file(path='test.txt', content='Hello World', overwrite=true)"
-
-# Delete a file
-cricket -c "delete_file(path='test.txt')"
-```
-
-### Code Search
-```bash
-# Search for a pattern
-cricket -c "grep(pattern='fn main', path='src', case_sensitive=false)"
-
-# Natural language search
-cricket -c "search for TODO comments"
-cricket -c "find all error handling in src"
-```
-
-### Shell Commands
-```bash
-cricket -c "bash(command='ls -la')"
-cricket -c "run cargo build"
-```
-
-### Git Operations
-```bash
-cricket -c "git status"
-cricket -c "git_diff()"
-cricket -c "git_log(max_count=5, oneline=true)"
-```
+Smaller models don't always emit well-formed `tool_calls`. Cricket advertises a
+small, terse tool set to save tokens and keep them focused, and falls back to
+parsing tool calls out of free text (it understands Mistral's `[TOOL_CALLS]`
+marker, fenced ```json blocks, and bare JSON) when the structured field is
+missing.
 
 ## Configuration
 
-### Environment Variables
-
-- `LLM_API_KEY`: API key for the LLM provider
-- `LLM_API_URL`: Custom API endpoint URL
-
 ### Command Line Options
 
+```
+Usage: cricket [OPTIONS]
+
+Options:
+  -p, --path <DIRECTORY>      Codebase directory (default: current directory)
+      --provider <PROVIDER>   LLM provider [default: mistral]
+                              [possible values: mistral, openai, anthropic, ollama]
+      --model <MODEL>         Model to use [default: mistral-small-latest]
+      --light-model <MODEL>   Smaller model for light tasks like compaction
+                              (default on Mistral: ministral-3b-2512)
+  -a, --api-key <API_KEY>     API key for the provider [env: LLM_API_KEY]
+      --api-url <API_URL>     Override the provider endpoint [env: LLM_API_URL]
+      --max-tokens <N>        Max tokens in a response [default: 4096]
+      --temperature <T>       Sampling temperature [default: 0.7]
+      --max-iterations <N>    Max model<->tool round trips per turn [default: 10]
+  -y, --yes                   Auto-approve destructive tool calls
+      --no-stream             Disable streaming output
+      --resume <SESSION_ID>   Resume a saved session by id
+      --continue              Resume the most recently updated session
+      --list-sessions         List saved sessions and exit
+      --no-save               Do not auto-save the session
+      --no-compact            Disable automatic conversation compaction
+      --list-tools            List available tools and exit
+  -v, --verbose               Enable verbose logging
+  -i, --interactive           Start in interactive mode (default)
+  -c, --command <COMMAND>     Execute a single command and exit
+  -h, --help                  Print help
+  -V, --version               Print version
+```
+
+### Environment Variables
+
+- `LLM_API_KEY` — API key for the LLM provider.
+- `LLM_API_URL` — custom API endpoint URL.
+- `CRICKET_HOME` — base directory for Cricket data (default: `~/.cricket`).
+
+## Interactive mode
+
 ```bash
-cricket --help
+cricket
 ```
 
-```
-USAGE:
-    cricket [OPTIONS]
+Commands available at the prompt:
 
-OPTIONS:
-    -p, --path <DIRECTORY>          Path to the codebase directory (default: current directory)
-    -v, --verbose                   Enable verbose logging
-    -i, --interactive               Start in interactive mode (default)
-    -c, --command <COMMAND>        Execute a single command and exit
-        --list-tools               List available tools and exit
-    -a, --api-key <API_KEY>        API key for the LLM provider [env: LLM_API_KEY]
-        --api-url <API_URL>        API endpoint URL (overrides default for provider) [env: LLM_API_URL]
-        --provider <PROVIDER>      LLM provider to use [default: mistral] [possible values: mistral, 
-                                    openai, anthropic, ollama]
-        --model <MODEL>            Model to use [default: mistral-tiny]
-        --max-tokens <MAX_TOKENS>  Maximum tokens in response [default: 4096]
-        --temperature <TEMPERATURE> Temperature for sampling [default: 0.7]
-    -h, --help                       Print help information
-    -V, --version                    Print version information
+| Command | Description |
+|---------|-------------|
+| `help`, `?` | Show help |
+| `exit`, `quit`, `q` | Exit |
+| `clear`, `cls` | Clear the screen |
+| `tools` | List available tools |
+| `sessions` | List saved sessions |
+| `save` | Save the current session to disk |
+| `new` | Start a fresh session |
+| *anything else* | A natural-language request or an explicit `tool(...)` call |
+
+## Sessions
+
+Conversations are saved as JSON under `~/.cricket/sessions/` (or
+`$CRICKET_HOME/sessions/`) and auto-saved after each turn.
+
+```bash
+cricket --list-sessions          # see saved sessions
+cricket --continue               # resume the most recent one
+cricket --resume 1718531200      # resume a specific session id
+cricket --no-save -c "..."       # run without persisting
 ```
+
+## Compaction
+
+To stay within small context windows, when a conversation grows past an internal
+token threshold Cricket asks the model to summarize the older messages and
+replaces them with that summary, keeping the recent turns intact. Disable with
+`--no-compact`.
+
+## Token usage
+
+Because the agent re-sends the conversation on every tool round trip, large tool
+outputs are the main token cost. Cricket bounds them: `read_file` returns at most
+2000 lines by default (request more with `offset`), `bash` output is capped, and
+`grep` is limited by `max_matches`. Oversized output is truncated head-and-tail
+with a marker. Per-call and per-session token usage is logged (use `-v` for
+detail). For compaction, point `--summary-model` at a cheaper model so
+summarizing old history costs almost nothing.
+
+### Model routing
+
+Cricket routes work to two model tiers: the main `--model` handles reasoning and
+tool use, while a smaller `--light-model` handles auxiliary tasks such as
+compaction summaries. On Mistral the light tier defaults to `ministral-3b-2512`
+(a small, cheap model that still supports function calling); on other providers
+it falls back to the main model unless you set `--light-model` explicitly. As
+more lightweight functionality is added, it will route through the same tier.
+
+## Safety / approvals
+
+Tools that can modify your system — `write_file`, `delete_file`, and `bash` —
+prompt for confirmation before running:
+
+```
+⚠  Cricket wants to run a potentially destructive operation:
+   write_file(content="…", overwrite=true, path="notes.txt")
+   Proceed? [y/N]
+```
+
+Pass `-y`/`--yes` to auto-approve (useful for non-interactive runs). Read-only
+tools (`read_file`, `list_files`, `grep`, and `git` queries) never prompt.
 
 ## Tools Reference
 
-| Tool | Description | Parameters |
-|------|-------------|------------|
+The model is advertised a lean core set; additional specialized git tools are
+also available for explicit calls.
+
+| Tool | Description | Key parameters |
+|------|-------------|----------------|
 | `read_file` | Read file content | path, offset, limit |
-| `write_file` | Write to a file | path, content, overwrite |
+| `write_file` | Write to a file (destructive) | path, content, overwrite |
 | `list_files` | List directory contents | path, recursive, pattern |
-| `delete_file` | Delete a file | path |
-| `grep` | Search for patterns | pattern, path, max_matches, recursive, case_sensitive, include, exclude |
-| `bash` | Execute shell command | command, timeout, cwd |
-| `git` | Execute git command | command, timeout, cwd |
-| `git_status` | Show git status | cwd |
-| `git_diff` | Show git diff | range, cwd |
-| `git_log` | Show git log | max_count, oneline, cwd |
-| `git_add` | Stage files | files, all, cwd |
-| `git_commit` | Create commit | message, all, amend, cwd |
+| `delete_file` | Delete a file (destructive) | path |
+| `grep` | Search for a regex pattern | pattern, path, max_matches, recursive, case_sensitive, include, exclude |
+| `bash` | Run a shell command (destructive) | command, timeout, cwd |
+| `git` | Run a git command | command, timeout, cwd |
+| `git_status`, `git_diff`, `git_log`, `git_add`, `git_commit` | Specialized git helpers | see `--list-tools` |
+
+## Supported LLM Providers
+
+| Provider | Endpoint | Tool calling | Streaming |
+|----------|----------|--------------|-----------|
+| **Mistral** (default) | `https://api.mistral.ai/v1/chat/completions` | native + text fallback | yes |
+| **OpenAI** | `https://api.openai.com/v1/chat/completions` | native + text fallback | yes |
+| **Ollama** (local) | `http://localhost:11434/api/chat` | native + text fallback | yes |
+| **Anthropic** | `https://api.anthropic.com/v1/messages` | text fallback only | falls back to non-streaming |
 
 ## Architecture
 
@@ -156,34 +218,35 @@ OPTIONS:
 cricket/
 ├── Cargo.toml
 └── src/
-    ├── main.rs          # CLI entry point
-    ├── config.rs        # Configuration management
-    ├── agent.rs         # Agent loop and state
+    ├── main.rs          # CLI entry point and interactive REPL
+    ├── config.rs        # Configuration, system prompt, provider headers
+    ├── agent.rs         # Agent loop, tool dispatch, approvals, compaction
+    ├── session.rs       # Session save/load/list
     ├── llm/
-    │   ├── mod.rs       # LLM types
-    │   └── providers.rs # Provider implementations
+    │   ├── mod.rs       # Message/request/response types, conversation, sinks
+    │   └── providers.rs # Provider implementations + tool-call parsing
     └── tools/
-        ├── mod.rs       # Tool trait and registry
+        ├── mod.rs       # Tool trait, registry, tool-call parsing
         ├── file_tools.rs
         ├── shell_tools.rs
         ├── grep_tools.rs
         └── git_tools.rs
 ```
 
-## Supported LLM Providers
+## Development
 
-- **Mistral AI**: Default provider, uses `https://api.mistral.ai/v1/chat/completions`
-- **OpenAI**: Uses `https://api.openai.com/v1/chat/completions`
-- **Anthropic**: Uses `https://api.anthropic.com/v1/messages`
-- **Ollama**: Local provider, uses `http://localhost:11434/api/chat`
+```bash
+cargo build      # build
+cargo test       # run the test suite
+cargo run -- -c "list_files(path='src')"
+```
 
 ## Contributing
 
 1. Fork the repository
 2. Create a feature branch (`git checkout -b feature/your-feature`)
-3. Commit your changes (`git commit -am 'Add some feature'`)
-4. Push to the branch (`git push origin feature/your-feature`)
-5. Open a Pull Request
+3. Commit your changes
+4. Push the branch and open a Pull Request
 
 ## License
 
