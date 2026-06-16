@@ -105,6 +105,24 @@ impl Message {
     }
 }
 
+/// How the model should decide whether to call a tool.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolChoice {
+    /// Model decides freely (the usual case).
+    Auto,
+    /// Model must call at least one tool this turn. Used to stop cheap models
+    /// from hedging instead of inspecting the codebase.
+    Required,
+    /// Model must not call any tool.
+    None,
+}
+
+impl Default for ToolChoice {
+    fn default() -> Self {
+        ToolChoice::Auto
+    }
+}
+
 /// Request to send to the LLM
 #[derive(Debug, Clone)]
 pub struct LLMRequest {
@@ -115,6 +133,8 @@ pub struct LLMRequest {
     pub stream: bool,
     /// Tools advertised to the model (empty = no tool calling)
     pub tools: Vec<ToolSpec>,
+    /// Whether the model may, must, or must not call a tool this turn.
+    pub tool_choice: ToolChoice,
 }
 
 impl Default for LLMRequest {
@@ -126,6 +146,7 @@ impl Default for LLMRequest {
             temperature: 0.7,
             stream: false,
             tools: Vec::new(),
+            tool_choice: ToolChoice::Auto,
         }
     }
 }
@@ -287,6 +308,11 @@ impl RequestBuilder {
 
     pub fn with_tools(mut self, tools: Vec<ToolSpec>) -> Self {
         self.request.tools = tools;
+        self
+    }
+
+    pub fn with_tool_choice(mut self, tool_choice: ToolChoice) -> Self {
+        self.request.tool_choice = tool_choice;
         self
     }
 

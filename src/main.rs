@@ -52,8 +52,9 @@ struct Args {
     #[arg(long, default_value_t = 4096)]
     max_tokens: usize,
 
-    /// Temperature for sampling
-    #[arg(long, default_value_t = 0.7)]
+    /// Temperature for sampling. Low by default for consistent tool-use
+    /// decisions; raise it for more varied prose.
+    #[arg(long, default_value_t = 0.2)]
     temperature: f32,
 
     /// Enable verbose logging
@@ -103,6 +104,11 @@ struct Args {
     /// Disable automatic conversation compaction
     #[arg(long)]
     no_compact: bool,
+
+    /// Don't force a tool call on the first turn (lets the model answer or ask
+    /// for clarification without inspecting the codebase first)
+    #[arg(long)]
+    no_force_first_tool: bool,
 
     /// List available tools and exit
     #[arg(long)]
@@ -158,13 +164,18 @@ async fn main() -> Result<()> {
     info!("Starting Cricket CLI Agent");
     debug!("Args: {:?}", args);
 
-    // Build configuration
+    // Build configuration. Resolve the API key first: an explicit
+    // --api-key/LLM_API_KEY wins, otherwise fall back to a `key.<provider>`
+    // (or generic `key`) file in the project root or `~/.cricket`.
+    let codebase_path = args.path.clone().unwrap_or_else(|| PathBuf::from("."));
+    let api_key = config::resolve_api_key(args.provider, args.api_key.clone(), &codebase_path);
+
     let config = Config {
-        codebase_path: args.path.clone().unwrap_or_else(|| PathBuf::from(".")),
+        codebase_path,
         provider: args.provider,
         model: args.model.clone(),
         light_model: args.light_model.clone(),
-        api_key: args.api_key.clone(),
+        api_key,
         api_url: args.api_url.clone(),
         max_tokens: args.max_tokens,
         temperature: args.temperature,
@@ -189,6 +200,7 @@ async fn main() -> Result<()> {
     agent.set_auto_save(!args.no_save);
     agent.set_compaction(!args.no_compact);
     agent.set_plan_mode(args.plan);
+    agent.set_force_first_tool(!args.no_force_first_tool);
 
     // List sessions and exit if requested
     if args.list_sessions {

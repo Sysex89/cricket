@@ -83,6 +83,14 @@ parsing tool calls out of free text (it understands Mistral's `[TOOL_CALLS]`
 marker, fenced ```json blocks, and bare JSON) when the structured field is
 missing.
 
+Cheap models also tend to *hedge* — asked "what is this project about?" they
+reply "which project do you mean?" instead of just looking. To counter this,
+Cricket folds a snapshot of the working directory into the system prompt and
+**forces a tool call on the first turn** of each request, so the model inspects
+the codebase it already has access to before answering. The default sampling
+temperature is low (0.2) for the same reason: consistent tool-use decisions.
+Disable the forced first call with `--no-force-first-tool`.
+
 ## Configuration
 
 ### Command Line Options
@@ -100,7 +108,7 @@ Options:
   -a, --api-key <API_KEY>     API key for the provider [env: LLM_API_KEY]
       --api-url <API_URL>     Override the provider endpoint [env: LLM_API_URL]
       --max-tokens <N>        Max tokens in a response [default: 4096]
-      --temperature <T>       Sampling temperature [default: 0.7]
+      --temperature <T>       Sampling temperature [default: 0.2]
       --max-iterations <N>    Max model<->tool round trips per turn [default: 10]
   -y, --yes                   Auto-approve destructive tool calls
       --no-stream             Disable streaming output
@@ -109,6 +117,7 @@ Options:
       --list-sessions         List saved sessions and exit
       --no-save               Do not auto-save the session
       --no-compact            Disable automatic conversation compaction
+      --no-force-first-tool   Don't force a tool call on the first turn
       --list-tools            List available tools and exit
   -v, --verbose               Enable verbose logging
   -i, --interactive           Start in interactive mode (default)
@@ -122,6 +131,20 @@ Options:
 - `LLM_API_KEY` — API key for the LLM provider.
 - `LLM_API_URL` — custom API endpoint URL.
 - `CRICKET_HOME` — base directory for Cricket data (default: `~/.cricket`).
+
+### API key resolution
+
+Cricket resolves the API key in this order, using the first match:
+
+1. The `--api-key`/`-a` flag or the `LLM_API_KEY` environment variable.
+2. A `key.<provider>` file (e.g. `key.mistral`) in the project root, then in
+   `~/.cricket` (or `$CRICKET_HOME`).
+3. A generic `key` file in the same two locations.
+
+Drop your key in `key.mistral` at the project root and Cricket will pick it up —
+no flag needed. Key files are read verbatim and **trimmed**, so a trailing
+newline won't break authentication. Add `key`, `key.*` to your `.gitignore` so
+secrets aren't committed.
 
 ### Project instructions
 

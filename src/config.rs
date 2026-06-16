@@ -1,9 +1,60 @@
 use anyhow::Result;
+use log::debug;
 use serde::{Deserialize, Serialize};
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::Provider;
+
+/// Resolve the API key for a provider.
+///
+/// Precedence: an explicit key (from `--api-key` / `LLM_API_KEY`) wins. Otherwise
+/// Cricket looks for a key file, checking the project root before the global
+/// Cricket home (`~/.cricket`); within each, the provider-specific name
+/// (`key.<provider>`, e.g. `key.mistral`) is tried before a generic `key` file.
+///
+/// The value is always trimmed, so a trailing newline in a key file or env var —
+/// a common cause of spurious `401 Unauthorized` responses — never reaches the
+/// Authorization header.
+pub fn resolve_api_key(
+    provider: Provider,
+    explicit: Option<String>,
+    codebase_path: &Path,
+) -> Option<String> {
+    let roots = [codebase_path.to_path_buf(), crate::session::cricket_home()];
+    resolve_api_key_in(provider, explicit, &roots)
+}
+
+/// Core of [`resolve_api_key`], parameterized on the directories to search so it
+/// can be tested without touching the real environment.
+fn resolve_api_key_in(
+    provider: Provider,
+    explicit: Option<String>,
+    roots: &[PathBuf],
+) -> Option<String> {
+    if let Some(key) = explicit {
+        let key = key.trim();
+        if !key.is_empty() {
+            return Some(key.to_string());
+        }
+    }
+
+    let provider_file = format!("key.{}", provider);
+    for root in roots {
+        for name in [provider_file.as_str(), "key"] {
+            let path = root.join(name);
+            if let Ok(content) = std::fs::read_to_string(&path) {
+                let key = content.trim();
+                if !key.is_empty() {
+                    debug!("Loaded API key from {}", path.display());
+                    return Some(key.to_string());
+                }
+            }
+        }
+    }
+
+    None
+}
 
 /// Configuration for the Cricket agent
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -44,7 +95,7 @@ impl Default for Config {
             api_key: None,
             api_url: None,
             max_tokens: 4096,
-            temperature: 0.7,
+            temperature: 0.2,
             timeout: 30,
             stream: false,
             extra_headers: Vec::new(),
@@ -122,7 +173,9 @@ impl Config {
         if let Some(ref api_key) = self.api_key {
             let auth_header = match self.provider {
                 Provider::Mistral | Provider::Openai => {
-                    format!("Bearer {}", api_key)
+                    // Trim defensively: a stray newline here would produce an
+                    // invalid `Bearer <key>\n` header and a spurious 401.
+                    format!("Bearer {}", api_key.trim())
                 }
                 Provider::Ollama => {
                     // Ollama doesn't typically need an API key.
@@ -144,11 +197,19 @@ impl Config {
     /// Tool schemas are sent separately via the API's native tools field, so
     /// they are not duplicated here.
     pub fn get_system_prompt(&self) -> String {
+        let workdir = self.display_path();
         let mut prompt = format!(
-            r#"You are Cricket, a CLI coding agent working in: {}
+            r#"You are Cricket, a CLI coding agent working in: {workdir}
+
+This directory IS the project the user is asking about. When they say "this
+project", "this codebase", "this repo", or "the code", they mean the files in
+the working directory above. You already have access to it through your tools —
+never ask the user which project or directory they mean; inspect it instead.
 
 Use the provided tools to inspect and modify the codebase. Work in small steps:
 - Call one or more tools to gather facts before answering; don't guess file contents.
+- To understand an unfamiliar project, list_files at the root, then read the
+  README and the manifest (Cargo.toml, package.json, etc.) before answering.
 - Read a file before editing it.
 - To change an existing file, prefer edit_file (a targeted find-and-replace) over
   write_file; reserve write_file for creating new files or full rewrites.
@@ -157,9 +218,15 @@ Use the provided tools to inspect and modify the codebase. Work in small steps:
 If a tool is unavailable for the response format, emit a single JSON object
 {{"name": "<tool>", "arguments": {{...}}}} and nothing else.
 
-Be concise. Stop calling tools once the task is done."#,
-            self.codebase_path.display()
+Be concise, and stop calling tools once the task is done. When a request refers
+to "this project" or the codebase in general terms, do NOT ask the user to
+clarify — call list_files on the root and read the README to answer."#
         );
+
+        if let Some(listing) = self.list_project_root() {
+            prompt.push_str("\n\nThe working directory contains (top level):\n");
+            prompt.push_str(&listing);
+        }
 
         if let Some(instructions) = self.load_project_instructions() {
             prompt.push_str(
@@ -170,6 +237,49 @@ Be concise. Stop calling tools once the task is done."#,
         }
 
         prompt
+    }
+
+    /// Absolute path of the codebase root, for grounding the prompt. Falls back
+    /// to the configured path if it can't be canonicalized (e.g. it doesn't
+    /// exist yet) so the prompt never shows a bare ".".
+    fn display_path(&self) -> String {
+        std::fs::canonicalize(&self.codebase_path)
+            .unwrap_or_else(|_| self.codebase_path.clone())
+            .display()
+            .to_string()
+    }
+
+    /// A short, non-recursive snapshot of the working directory's top-level
+    /// entries, folded into the system prompt so the model immediately knows
+    /// what the project looks like instead of assuming the folder is empty or
+    /// asking which project is meant. Hidden entries and build/dependency dirs
+    /// are skipped; directories get a trailing `/`. Bounded so it can't dominate
+    /// the prompt.
+    fn list_project_root(&self) -> Option<String> {
+        /// Cap on entries listed in the snapshot.
+        const MAX_ENTRIES: usize = 40;
+
+        let mut entries: Vec<String> = Vec::new();
+        for entry in std::fs::read_dir(&self.codebase_path).ok()?.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with('.') || crate::tools::is_ignored_dir(&name) {
+                continue;
+            }
+            let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
+            entries.push(if is_dir { format!("{}/", name) } else { name });
+        }
+        if entries.is_empty() {
+            return None;
+        }
+        entries.sort();
+
+        let total = entries.len();
+        let shown = total.min(MAX_ENTRIES);
+        let mut listing = entries[..shown].join("\n");
+        if total > shown {
+            listing.push_str(&format!("\n… and {} more entries", total - shown));
+        }
+        Some(listing)
     }
 
     /// Read project-specific instructions from the codebase root, if present.
@@ -258,6 +368,125 @@ mod tests {
         assert!(prompt.contains("Project-specific instructions"));
         assert!(prompt.contains("Always run `cargo test`"));
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn system_prompt_tells_model_not_to_ask_which_project() {
+        let dir = temp_dir("anti-clarify");
+        let config = Config {
+            codebase_path: dir.clone(),
+            ..Default::default()
+        };
+        let prompt = config.get_system_prompt().to_lowercase();
+        assert!(prompt.contains("never ask"));
+        assert!(prompt.contains("this directory is the project"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn system_prompt_lists_top_level_entries() {
+        let dir = temp_dir("listing");
+        std::fs::write(dir.join("Cargo.toml"), "[package]").unwrap();
+        std::fs::write(dir.join("README.md"), "# hi").unwrap();
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::create_dir_all(dir.join("target")).unwrap(); // build dir: skipped
+        let config = Config {
+            codebase_path: dir.clone(),
+            ..Default::default()
+        };
+        let prompt = config.get_system_prompt();
+        assert!(prompt.contains("The working directory contains"));
+        assert!(prompt.contains("Cargo.toml"));
+        assert!(prompt.contains("src/"));
+        // Build-artifact and hidden dirs must not leak into the snapshot.
+        assert!(!prompt.contains("target/"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn explicit_key_is_trimmed() {
+        let key = resolve_api_key_in(Provider::Mistral, Some("  abc123\n".to_string()), &[]);
+        assert_eq!(key.as_deref(), Some("abc123"));
+    }
+
+    #[test]
+    fn blank_explicit_key_falls_through_to_files() {
+        let dir = temp_dir("blank");
+        std::fs::write(dir.join("key.mistral"), "filekey\n").unwrap();
+        let key = resolve_api_key_in(
+            Provider::Mistral,
+            Some("   \n".to_string()),
+            &[dir.clone()],
+        );
+        assert_eq!(key.as_deref(), Some("filekey"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn reads_provider_key_file_and_trims_newline() {
+        let dir = temp_dir("provider-key");
+        // A trailing newline here is exactly what caused the 401.
+        std::fs::write(dir.join("key.mistral"), "sk-mistral-key\n").unwrap();
+        let key = resolve_api_key_in(Provider::Mistral, None, &[dir.clone()]);
+        assert_eq!(key.as_deref(), Some("sk-mistral-key"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn provider_key_file_wins_over_generic_key() {
+        let dir = temp_dir("provider-wins");
+        std::fs::write(dir.join("key.mistral"), "provider\n").unwrap();
+        std::fs::write(dir.join("key"), "generic\n").unwrap();
+        let key = resolve_api_key_in(Provider::Mistral, None, &[dir.clone()]);
+        assert_eq!(key.as_deref(), Some("provider"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn falls_back_to_generic_key_file() {
+        let dir = temp_dir("generic-key");
+        std::fs::write(dir.join("key"), "generic\n").unwrap();
+        let key = resolve_api_key_in(Provider::Openai, None, &[dir.clone()]);
+        assert_eq!(key.as_deref(), Some("generic"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn earlier_root_wins() {
+        let first = temp_dir("root-first");
+        let second = temp_dir("root-second");
+        std::fs::write(first.join("key.mistral"), "from-project\n").unwrap();
+        std::fs::write(second.join("key.mistral"), "from-home\n").unwrap();
+        let key = resolve_api_key_in(
+            Provider::Mistral,
+            None,
+            &[first.clone(), second.clone()],
+        );
+        assert_eq!(key.as_deref(), Some("from-project"));
+        std::fs::remove_dir_all(&first).ok();
+        std::fs::remove_dir_all(&second).ok();
+    }
+
+    #[test]
+    fn returns_none_when_no_key_anywhere() {
+        let dir = temp_dir("no-key");
+        let key = resolve_api_key_in(Provider::Mistral, None, &[dir.clone()]);
+        assert!(key.is_none());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn auth_header_trims_key() {
+        let config = Config {
+            api_key: Some("abc\n".to_string()),
+            ..Default::default()
+        };
+        let headers = config.get_headers();
+        let auth = headers
+            .iter()
+            .find(|(k, _)| k == "Authorization")
+            .map(|(_, v)| v.as_str());
+        assert_eq!(auth, Some("Bearer abc"));
     }
 
     #[test]

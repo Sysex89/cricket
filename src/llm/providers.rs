@@ -10,7 +10,7 @@ use std::time::Duration;
 use crate::config::Config;
 use crate::Provider;
 
-use super::{LLMRequest, LLMResponse, Message, TokenSink, ToolCall, ToolSpec, Usage};
+use super::{LLMRequest, LLMResponse, Message, TokenSink, ToolCall, ToolChoice, ToolSpec, Usage};
 
 /// Trait for LLM providers
 #[async_trait]
@@ -55,7 +55,7 @@ impl LLMProvider for MistralProvider {
         let url = self.config.get_api_url();
 
         // Mistral speaks the OpenAI-style chat/tools format.
-        let payload = build_openai_payload(&request, false);
+        let payload = build_openai_payload(&request, false, "any");
 
         debug!("Sending request to Mistral API: {}", url);
 
@@ -98,7 +98,7 @@ impl LLMProvider for MistralProvider {
         sink: &mut (dyn TokenSink + Send),
     ) -> Result<LLMResponse> {
         let url = self.config.get_api_url();
-        let payload = build_openai_payload(&request, true);
+        let payload = build_openai_payload(&request, true, "any");
         let mut req_builder = self.client.post(&url);
         for (key, value) in self.config.get_headers() {
             req_builder = req_builder.header(key, value);
@@ -136,7 +136,7 @@ impl LLMProvider for OpenAIProvider {
     async fn chat(&self, request: LLMRequest) -> Result<LLMResponse> {
         let url = self.config.get_api_url();
 
-        let payload = build_openai_payload(&request, false);
+        let payload = build_openai_payload(&request, false, "required");
 
         debug!("Sending request to OpenAI API: {}", url);
 
@@ -179,7 +179,7 @@ impl LLMProvider for OpenAIProvider {
         sink: &mut (dyn TokenSink + Send),
     ) -> Result<LLMResponse> {
         let url = self.config.get_api_url();
-        let payload = build_openai_payload(&request, true);
+        let payload = build_openai_payload(&request, true, "required");
         let mut req_builder = self.client.post(&url);
         for (key, value) in self.config.get_headers() {
             req_builder = req_builder.header(key, value);
@@ -556,7 +556,11 @@ fn tools_to_openai_json(tools: &[ToolSpec]) -> Value {
 
 /// Build the OpenAI/Mistral chat payload (messages + optional tools), setting
 /// the streaming flag. When streaming we also opt into usage reporting.
-fn build_openai_payload(request: &LLMRequest, stream: bool) -> Value {
+///
+/// `force_token` is the provider's value for "you must call a tool" — Mistral
+/// spells it `"any"`, OpenAI spells it `"required"` — used when the request asks
+/// to force a tool call.
+fn build_openai_payload(request: &LLMRequest, stream: bool, force_token: &str) -> Value {
     let mut payload = json!({
         "model": request.model,
         "messages": messages_to_openai_json(&request.messages),
@@ -566,7 +570,11 @@ fn build_openai_payload(request: &LLMRequest, stream: bool) -> Value {
     });
     if !request.tools.is_empty() {
         payload["tools"] = tools_to_openai_json(&request.tools);
-        payload["tool_choice"] = json!("auto");
+        payload["tool_choice"] = match request.tool_choice {
+            ToolChoice::Auto => json!("auto"),
+            ToolChoice::Required => json!(force_token),
+            ToolChoice::None => json!("none"),
+        };
     }
     if stream {
         // Ask compatible servers to include a final usage chunk.
@@ -1161,6 +1169,49 @@ mod tests {
             .unwrap();
         assert_eq!(sink.text, "hello world");
         assert_eq!(resp.content, "hello world");
+    }
+
+    #[test]
+    fn tool_choice_maps_per_provider() {
+        let specs = vec![ToolSpec {
+            name: "read_file".to_string(),
+            description: "Read a file".to_string(),
+            parameters: json!({"type": "object", "properties": {}}),
+        }];
+        let req = |tc| LLMRequest {
+            tools: specs.clone(),
+            tool_choice: tc,
+            ..Default::default()
+        };
+
+        // Auto and None are spelled the same across providers.
+        assert_eq!(
+            build_openai_payload(&req(ToolChoice::Auto), false, "any")["tool_choice"],
+            json!("auto")
+        );
+        assert_eq!(
+            build_openai_payload(&req(ToolChoice::None), false, "any")["tool_choice"],
+            json!("none")
+        );
+        // Forcing uses the provider-specific token: Mistral "any", OpenAI "required".
+        assert_eq!(
+            build_openai_payload(&req(ToolChoice::Required), false, "any")["tool_choice"],
+            json!("any")
+        );
+        assert_eq!(
+            build_openai_payload(&req(ToolChoice::Required), false, "required")["tool_choice"],
+            json!("required")
+        );
+    }
+
+    #[test]
+    fn tool_choice_omitted_without_tools() {
+        let req = LLMRequest {
+            tool_choice: ToolChoice::Required,
+            ..Default::default()
+        };
+        // No tools advertised => no tool_choice key at all.
+        assert!(build_openai_payload(&req, false, "any").get("tool_choice").is_none());
     }
 
     #[test]

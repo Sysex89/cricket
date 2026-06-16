@@ -16,7 +16,7 @@ pub fn now_secs() -> u64 {
 
 /// Base directory for Cricket data. Honors `CRICKET_HOME` if set, otherwise
 /// `~/.cricket`.
-fn cricket_home() -> PathBuf {
+pub(crate) fn cricket_home() -> PathBuf {
     if let Some(dir) = std::env::var_os("CRICKET_HOME") {
         return PathBuf::from(dir);
     }

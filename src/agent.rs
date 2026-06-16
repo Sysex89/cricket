@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use crate::config::Config;
 use crate::llm::providers::LLMProvider;
-use crate::llm::{Conversation, Message, RequestBuilder, StdoutSink, ToolCall, Usage};
+use crate::llm::{Conversation, Message, RequestBuilder, StdoutSink, ToolCall, ToolChoice, Usage};
 use crate::router::{ModelRouter, TaskKind};
 use crate::session::{self, Session};
 use crate::tools::parse_tool_call;
@@ -59,6 +59,10 @@ pub struct Agent {
     keep_recent: usize,
     /// Read-only planning mode: destructive tools are blocked
     plan_mode: bool,
+    /// Force a tool call on the first model turn of each request. Stops cheap
+    /// models from hedging ("which project do you mean?") instead of inspecting
+    /// the codebase they already have access to.
+    force_first_tool: bool,
     /// Routes tasks to models (main vs. light)
     router: ModelRouter,
 }
@@ -91,6 +95,7 @@ impl Agent {
             compact_threshold: 6000,
             keep_recent: 8,
             plan_mode: false,
+            force_first_tool: true,
             router,
         })
     }
@@ -128,6 +133,11 @@ impl Agent {
     /// Enter/leave read-only plan mode
     pub fn set_plan_mode(&mut self, enabled: bool) {
         self.plan_mode = enabled;
+    }
+
+    /// Force a tool call on the first model turn of each request.
+    pub fn set_force_first_tool(&mut self, enabled: bool) {
+        self.force_first_tool = enabled;
     }
 
     /// Whether the agent is currently in plan mode
@@ -223,21 +233,40 @@ impl Agent {
         }
         let tools = self.tool_registry.tool_specs(ADVERTISED_TOOLS);
 
-        for _ in 0..self.max_iterations {
+        for iteration in 0..self.max_iterations {
             // Summarize older history if the conversation has grown too large.
             self.maybe_compact().await;
+
+            // On the first turn, require a tool call so cheap models inspect the
+            // codebase instead of asking the user which project they mean. Needs
+            // a later turn to turn the tool results into an answer, so only do it
+            // when there's iteration headroom and tools are actually advertised.
+            let force_tool = self.force_first_tool
+                && iteration == 0
+                && self.max_iterations > 1
+                && !tools.is_empty();
+            let tool_choice = if force_tool {
+                ToolChoice::Required
+            } else {
+                ToolChoice::Auto
+            };
+            // A forced turn's text is pre-tool chatter (often the very hedge we
+            // are suppressing), not the answer — don't stream it. The real answer
+            // streams on a later, unforced turn.
+            let stream_now = self.stream && !force_tool;
 
             let request = RequestBuilder::new()
                 .with_model(self.router.model_for(TaskKind::Reasoning))
                 .with_max_tokens(self.config.max_tokens)
                 .with_temperature(self.config.temperature)
                 .with_stream(false)
+                .with_tool_choice(tool_choice)
                 .add_system_message(&system_prompt)
                 .with_messages(self.conversation.get_messages())
                 .with_tools(tools.clone())
                 .build();
 
-            let response = if self.stream {
+            let response = if stream_now {
                 let mut sink = StdoutSink;
                 self.llm_provider
                     .chat_stream(request, &mut sink)
@@ -255,7 +284,7 @@ impl Agent {
             // No tool calls => this is the final answer.
             if response.tool_calls.is_empty() {
                 self.conversation.add_message("assistant", &response.content);
-                if self.stream {
+                if stream_now {
                     // Text was already streamed to stdout; just end the line.
                     println!();
                     return Ok(String::new());
@@ -263,17 +292,20 @@ impl Agent {
                 return Ok(response.content);
             }
 
-            // Record the assistant's tool-call turn, surfacing any interim text.
-            if self.stream {
+            // Record the assistant's tool-call turn, surfacing any interim text —
+            // but drop a forced turn's hedge text so it neither prints nor biases
+            // later turns back toward hedging.
+            let interim = if force_tool { "" } else { response.content.as_str() };
+            if stream_now {
                 // Streamed live; terminate the line if anything was printed.
                 if !response.content.trim().is_empty() {
                     println!();
                 }
-            } else if !response.content.trim().is_empty() {
-                println!("{}", response.content);
+            } else if !interim.trim().is_empty() {
+                println!("{}", interim);
             }
             self.conversation.push(Message::assistant_tool_calls(
-                &response.content,
+                interim,
                 response.tool_calls.clone(),
             ));
 
