@@ -9,7 +9,7 @@ use std::time::Duration;
 use crate::config::Config;
 use crate::Provider;
 
-use super::{LLMRequest, LLMResponse, Usage};
+use super::{LLMRequest, LLMResponse, Message, ToolCall, ToolSpec, Usage};
 
 /// Trait for LLM providers
 #[async_trait]
@@ -36,25 +36,21 @@ impl LLMProvider for MistralProvider {
     async fn chat(&self, request: LLMRequest) -> Result<LLMResponse> {
         let url = self.config.get_api_url();
 
-        // Convert messages to Mistral format
-        let messages: Vec<Value> = request
-            .messages
-            .iter()
-            .map(|m| {
-                json!({
-                    "role": m.role,
-                    "content": m.content
-                })
-            })
-            .collect();
+        // Mistral speaks the OpenAI-style chat/tools format.
+        let messages = messages_to_openai_json(&request.messages);
 
-        let payload = json!({
+        let mut payload = json!({
             "model": request.model,
             "messages": messages,
             "max_tokens": request.max_tokens,
             "temperature": request.temperature,
             "stream": request.stream
         });
+
+        if !request.tools.is_empty() {
+            payload["tools"] = tools_to_openai_json(&request.tools);
+            payload["tool_choice"] = json!("auto");
+        }
 
         debug!("Sending request to Mistral API: {}", url);
 
@@ -118,25 +114,20 @@ impl LLMProvider for OpenAIProvider {
     async fn chat(&self, request: LLMRequest) -> Result<LLMResponse> {
         let url = self.config.get_api_url();
 
-        // Convert messages to OpenAI format
-        let messages: Vec<Value> = request
-            .messages
-            .iter()
-            .map(|m| {
-                json!({
-                    "role": m.role,
-                    "content": m.content
-                })
-            })
-            .collect();
+        let messages = messages_to_openai_json(&request.messages);
 
-        let payload = json!({
+        let mut payload = json!({
             "model": request.model,
             "messages": messages,
             "max_tokens": request.max_tokens,
             "temperature": request.temperature,
             "stream": request.stream
         });
+
+        if !request.tools.is_empty() {
+            payload["tools"] = tools_to_openai_json(&request.tools);
+            payload["tool_choice"] = json!("auto");
+        }
 
         debug!("Sending request to OpenAI API: {}", url);
 
@@ -278,19 +269,10 @@ impl LLMProvider for OllamaProvider {
     async fn chat(&self, request: LLMRequest) -> Result<LLMResponse> {
         let url = self.config.get_api_url();
 
-        // Ollama format is similar to OpenAI
-        let messages: Vec<Value> = request
-            .messages
-            .iter()
-            .map(|m| {
-                json!({
-                    "role": m.role,
-                    "content": m.content
-                })
-            })
-            .collect();
+        // Ollama's /api/chat accepts the OpenAI-style message + tools shape.
+        let messages = messages_to_openai_json(&request.messages);
 
-        let payload = json!({
+        let mut payload = json!({
             "model": request.model,
             "messages": messages,
             "options": {
@@ -299,6 +281,10 @@ impl LLMProvider for OllamaProvider {
             },
             "stream": request.stream
         });
+
+        if !request.tools.is_empty() {
+            payload["tools"] = tools_to_openai_json(&request.tools);
+        }
 
         debug!("Sending request to Ollama API: {}", url);
 
@@ -412,13 +398,7 @@ fn parse_mistral_response(json: &Value, _request: &LLMRequest) -> Result<LLMResp
         .and_then(|v| v.as_str())
         .map(|s| s.to_string());
 
-    let usage = json.get("usage").and_then(|u| {
-        Some(Usage {
-            prompt_tokens: u.get("prompt_tokens")?.as_u64()? as usize,
-            completion_tokens: u.get("completion_tokens")?.as_u64()? as usize,
-            total_tokens: u.get("total_tokens")?.as_u64()? as usize,
-        })
-    });
+    let usage = parse_openai_usage(json);
 
     let model = json
         .get("model")
@@ -426,11 +406,19 @@ fn parse_mistral_response(json: &Value, _request: &LLMRequest) -> Result<LLMResp
         .unwrap_or("unknown")
         .to_string();
 
+    // Prefer native tool_calls; fall back to recovering them from text for
+    // cheaper open-weights models that emit calls inline.
+    let mut tool_calls = parse_openai_tool_calls(message);
+    if tool_calls.is_empty() {
+        tool_calls = extract_tool_calls_from_text(&content);
+    }
+
     Ok(LLMResponse {
         content,
         model,
         finish_reason,
         usage,
+        tool_calls,
     })
 }
 
@@ -461,13 +449,7 @@ fn parse_openai_response(json: &Value, _request: &LLMRequest) -> Result<LLMRespo
         .and_then(|v| v.as_str())
         .map(|s| s.to_string());
 
-    let usage = json.get("usage").and_then(|u| {
-        Some(Usage {
-            prompt_tokens: u.get("prompt_tokens")?.as_u64()? as usize,
-            completion_tokens: u.get("completion_tokens")?.as_u64()? as usize,
-            total_tokens: u.get("total_tokens")?.as_u64()? as usize,
-        })
-    });
+    let usage = parse_openai_usage(json);
 
     let model = json
         .get("model")
@@ -475,11 +457,17 @@ fn parse_openai_response(json: &Value, _request: &LLMRequest) -> Result<LLMRespo
         .unwrap_or("unknown")
         .to_string();
 
+    let mut tool_calls = parse_openai_tool_calls(message);
+    if tool_calls.is_empty() {
+        tool_calls = extract_tool_calls_from_text(&content);
+    }
+
     Ok(LLMResponse {
         content,
         model,
         finish_reason,
         usage,
+        tool_calls,
     })
 }
 
@@ -526,8 +514,16 @@ fn parse_anthropic_response(json: &Value, _request: &LLMRequest) -> Result<LLMRe
         .and_then(|v| v.as_str())
         .map(|s| s.to_string());
 
-    // Anthropic doesn't return usage in the same format
-    let usage = None;
+    // Anthropic reports usage as input_tokens/output_tokens.
+    let usage = json.get("usage").map(|u| {
+        let prompt = u.get("input_tokens").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+        let completion = u.get("output_tokens").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+        Usage {
+            prompt_tokens: prompt,
+            completion_tokens: completion,
+            total_tokens: prompt + completion,
+        }
+    });
 
     let model = json
         .get("model")
@@ -535,11 +531,15 @@ fn parse_anthropic_response(json: &Value, _request: &LLMRequest) -> Result<LLMRe
         .unwrap_or("unknown")
         .to_string();
 
+    // Native Anthropic tool-use isn't wired up yet; recover any inline calls.
+    let tool_calls = extract_tool_calls_from_text(&content);
+
     Ok(LLMResponse {
         content,
         model,
         finish_reason,
         usage,
+        tool_calls,
     })
 }
 
@@ -562,8 +562,23 @@ fn parse_ollama_response(json: &Value, _request: &LLMRequest) -> Result<LLMRespo
         None
     };
 
-    // Ollama doesn't always return usage info
-    let usage = None;
+    // Ollama reports token counts as prompt_eval_count / eval_count.
+    let usage = {
+        let prompt = json.get("prompt_eval_count").and_then(|v| v.as_u64());
+        let completion = json.get("eval_count").and_then(|v| v.as_u64());
+        match (prompt, completion) {
+            (None, None) => None,
+            _ => {
+                let prompt = prompt.unwrap_or(0) as usize;
+                let completion = completion.unwrap_or(0) as usize;
+                Some(Usage {
+                    prompt_tokens: prompt,
+                    completion_tokens: completion,
+                    total_tokens: prompt + completion,
+                })
+            }
+        }
+    };
 
     let model = json
         .get("model")
@@ -571,12 +586,266 @@ fn parse_ollama_response(json: &Value, _request: &LLMRequest) -> Result<LLMRespo
         .unwrap_or("unknown")
         .to_string();
 
+    let mut tool_calls = parse_openai_tool_calls(message);
+    if tool_calls.is_empty() {
+        tool_calls = extract_tool_calls_from_text(&content);
+    }
+
     Ok(LLMResponse {
         content,
         model,
         finish_reason,
         usage,
+        tool_calls,
     })
+}
+
+/// Serialize conversation messages into the OpenAI/Mistral/Ollama chat shape,
+/// including assistant tool-call turns and tool-result messages.
+fn messages_to_openai_json(messages: &[Message]) -> Vec<Value> {
+    messages
+        .iter()
+        .map(|m| {
+            if m.role == "tool" {
+                // Tool result message
+                json!({
+                    "role": "tool",
+                    "name": m.name.clone().unwrap_or_default(),
+                    "tool_call_id": m.tool_call_id.clone().unwrap_or_default(),
+                    "content": m.content,
+                })
+            } else if m.role == "assistant" && !m.tool_calls.is_empty() {
+                // Assistant turn that requests tools. Arguments must be a string.
+                let calls: Vec<Value> = m
+                    .tool_calls
+                    .iter()
+                    .map(|tc| {
+                        json!({
+                            "id": tc.id,
+                            "type": "function",
+                            "function": {
+                                "name": tc.name,
+                                "arguments": tc.arguments.to_string(),
+                            }
+                        })
+                    })
+                    .collect();
+                json!({
+                    "role": "assistant",
+                    "content": m.content,
+                    "tool_calls": calls,
+                })
+            } else {
+                json!({ "role": m.role, "content": m.content })
+            }
+        })
+        .collect()
+}
+
+/// Serialize tool specs into the OpenAI/Mistral `tools` array.
+fn tools_to_openai_json(tools: &[ToolSpec]) -> Value {
+    Value::Array(
+        tools
+            .iter()
+            .map(|t| {
+                json!({
+                    "type": "function",
+                    "function": {
+                        "name": t.name,
+                        "description": t.description,
+                        "parameters": t.parameters,
+                    }
+                })
+            })
+            .collect(),
+    )
+}
+
+/// Parse the OpenAI-style `usage` object.
+fn parse_openai_usage(json: &Value) -> Option<Usage> {
+    json.get("usage").and_then(|u| {
+        Some(Usage {
+            prompt_tokens: u.get("prompt_tokens")?.as_u64()? as usize,
+            completion_tokens: u.get("completion_tokens")?.as_u64()? as usize,
+            total_tokens: u.get("total_tokens")?.as_u64()? as usize,
+        })
+    })
+}
+
+/// Parse native `tool_calls` from an OpenAI/Mistral/Ollama assistant message.
+/// Arguments may be a JSON string (OpenAI/Mistral) or an object (Ollama).
+fn parse_openai_tool_calls(message: &serde_json::Map<String, Value>) -> Vec<ToolCall> {
+    let Some(calls) = message.get("tool_calls").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+
+    let mut out = Vec::new();
+    for (i, call) in calls.iter().enumerate() {
+        let function = match call.get("function") {
+            Some(f) => f,
+            None => continue,
+        };
+        let name = match function.get("name").and_then(|v| v.as_str()) {
+            Some(n) if !n.is_empty() => n.to_string(),
+            _ => continue,
+        };
+        let arguments = match function.get("arguments") {
+            Some(Value::String(s)) => {
+                serde_json::from_str(s).unwrap_or_else(|_| json!({}))
+            }
+            Some(obj @ Value::Object(_)) => obj.clone(),
+            _ => json!({}),
+        };
+        let id = call
+            .get("id")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| gen_call_id(i));
+        out.push(ToolCall { id, name, arguments });
+    }
+    out
+}
+
+/// Recover tool calls emitted as text by cheaper open-weights models. Handles
+/// Mistral's `[TOOL_CALLS]` marker, fenced ```json blocks, and bare JSON.
+///
+/// Recognizes objects shaped like `{"name": ..., "arguments": {...}}` (and the
+/// `tool`/`args`/`parameters`/`input` aliases), either singly or in an array.
+pub fn extract_tool_calls_from_text(content: &str) -> Vec<ToolCall> {
+    let candidate = isolate_tool_call_json(content);
+    let Some(candidate) = candidate else {
+        return Vec::new();
+    };
+
+    let parsed: Value = match serde_json::from_str(&candidate) {
+        Ok(v) => v,
+        Err(_) => return Vec::new(),
+    };
+
+    let mut out = Vec::new();
+    match parsed {
+        Value::Array(items) => {
+            for (i, item) in items.iter().enumerate() {
+                if let Some(tc) = normalize_text_tool_call(item, i) {
+                    out.push(tc);
+                }
+            }
+        }
+        Value::Object(ref map) => {
+            // Could be {"tool_calls": [...]} or a single call.
+            if let Some(arr) = map.get("tool_calls").and_then(|v| v.as_array()) {
+                for (i, item) in arr.iter().enumerate() {
+                    if let Some(tc) = normalize_text_tool_call(item, i) {
+                        out.push(tc);
+                    }
+                }
+            } else if let Some(tc) = normalize_text_tool_call(&parsed, 0) {
+                out.push(tc);
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+/// Find the JSON substring most likely to contain tool calls.
+fn isolate_tool_call_json(content: &str) -> Option<String> {
+    let mut text = content.trim();
+
+    // Strip Mistral's tool-call marker if present.
+    if let Some(idx) = text.find("[TOOL_CALLS]") {
+        text = text[idx + "[TOOL_CALLS]".len()..].trim();
+    }
+
+    // Prefer a fenced code block (```json ... ``` or ``` ... ```).
+    if let Some(start) = text.find("```") {
+        let after = &text[start + 3..];
+        let after = after.strip_prefix("json").unwrap_or(after);
+        let after = after.trim_start_matches(|c| c == '\n' || c == '\r' || c == ' ');
+        if let Some(end) = after.find("```") {
+            return Some(after[..end].trim().to_string());
+        }
+    }
+
+    // Otherwise, take the outermost JSON array or object span.
+    let arr = span(text, '[', ']');
+    let obj = span(text, '{', '}');
+    match (arr, obj) {
+        (Some(a), Some(o)) => {
+            // Whichever appears first.
+            if a.0 <= o.0 {
+                Some(text[a.0..=a.1].to_string())
+            } else {
+                Some(text[o.0..=o.1].to_string())
+            }
+        }
+        (Some(a), None) => Some(text[a.0..=a.1].to_string()),
+        (None, Some(o)) => Some(text[o.0..=o.1].to_string()),
+        (None, None) => None,
+    }
+}
+
+/// Byte span from the first `open` to the last `close` (inclusive).
+fn span(text: &str, open: char, close: char) -> Option<(usize, usize)> {
+    let start = text.find(open)?;
+    let end = text.rfind(close)?;
+    if end > start {
+        Some((start, end))
+    } else {
+        None
+    }
+}
+
+/// Normalize a loosely-shaped JSON object into a ToolCall.
+fn normalize_text_tool_call(value: &Value, index: usize) -> Option<ToolCall> {
+    let obj = value.as_object()?;
+
+    // Some models nest under "function".
+    let (name_src, args_src) = if let Some(f) = obj.get("function").and_then(|v| v.as_object()) {
+        (f, f)
+    } else {
+        (obj, obj)
+    };
+
+    let name = name_src
+        .get("name")
+        .or_else(|| name_src.get("tool"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())?
+        .to_string();
+
+    let arguments = ["arguments", "args", "parameters", "input"]
+        .iter()
+        .find_map(|k| args_src.get(*k))
+        .map(|v| match v {
+            // Arguments may themselves be a JSON string.
+            Value::String(s) => serde_json::from_str(s).unwrap_or(Value::String(s.clone())),
+            other => other.clone(),
+        })
+        .unwrap_or_else(|| json!({}));
+
+    Some(ToolCall {
+        id: gen_call_id(index),
+        name,
+        arguments,
+    })
+}
+
+/// Generate a 9-character alphanumeric call id (Mistral requires this length).
+fn gen_call_id(seed: usize) -> String {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    const CHARS: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789";
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let mut n = nanos.wrapping_add(seed as u128 * 0x9E3779B97F4A7C15);
+    let mut id = String::with_capacity(9);
+    for _ in 0..9 {
+        id.push(CHARS[(n % CHARS.len() as u128) as usize] as char);
+        n /= CHARS.len() as u128;
+    }
+    id
 }
 
 /// Truncate a string to a maximum length
@@ -591,5 +860,105 @@ fn truncate_string(s: &str, max_len: usize) -> String {
         }
         result.push_str("...");
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn native_tool_calls_with_string_arguments() {
+        let message = json!({
+            "role": "assistant",
+            "content": null,
+            "tool_calls": [{
+                "id": "abc123def",
+                "type": "function",
+                "function": {
+                    "name": "read_file",
+                    "arguments": "{\"path\": \"src/main.rs\"}"
+                }
+            }]
+        });
+        let calls = parse_openai_tool_calls(message.as_object().unwrap());
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "read_file");
+        assert_eq!(calls[0].id, "abc123def");
+        assert_eq!(calls[0].arguments["path"], "src/main.rs");
+    }
+
+    #[test]
+    fn native_tool_calls_with_object_arguments() {
+        // Ollama returns arguments as an object, not a string.
+        let message = json!({
+            "tool_calls": [{
+                "function": { "name": "grep", "arguments": { "pattern": "TODO", "path": "src" } }
+            }]
+        });
+        let calls = parse_openai_tool_calls(message.as_object().unwrap());
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "grep");
+        assert_eq!(calls[0].arguments["pattern"], "TODO");
+        assert_eq!(calls[0].id.len(), 9); // synthesized
+    }
+
+    #[test]
+    fn fallback_parses_mistral_marker() {
+        let text = r#"[TOOL_CALLS][{"name": "read_file", "arguments": {"path": "Cargo.toml"}}]"#;
+        let calls = extract_tool_calls_from_text(text);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "read_file");
+        assert_eq!(calls[0].arguments["path"], "Cargo.toml");
+    }
+
+    #[test]
+    fn fallback_parses_fenced_json_block() {
+        let text = "Sure, let me do that.\n```json\n{\"name\": \"bash\", \"arguments\": {\"command\": \"ls\"}}\n```";
+        let calls = extract_tool_calls_from_text(text);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "bash");
+        assert_eq!(calls[0].arguments["command"], "ls");
+    }
+
+    #[test]
+    fn fallback_handles_tool_and_parameters_aliases() {
+        let text = r#"{"tool": "list_files", "parameters": {"path": "."}}"#;
+        let calls = extract_tool_calls_from_text(text);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "list_files");
+        assert_eq!(calls[0].arguments["path"], ".");
+    }
+
+    #[test]
+    fn fallback_handles_stringified_arguments() {
+        let text = r#"{"name": "grep", "arguments": "{\"pattern\": \"fn\", \"path\": \"src\"}"}"#;
+        let calls = extract_tool_calls_from_text(text);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].arguments["pattern"], "fn");
+    }
+
+    #[test]
+    fn fallback_ignores_plain_prose() {
+        let text = "The function `main` lives in src/main.rs and sets up the agent.";
+        assert!(extract_tool_calls_from_text(text).is_empty());
+    }
+
+    #[test]
+    fn fallback_ignores_json_without_tool_name() {
+        let text = r#"Here is the config: {"temperature": 0.7, "model": "mistral-small"}"#;
+        assert!(extract_tool_calls_from_text(text).is_empty());
+    }
+
+    #[test]
+    fn tools_serialize_to_openai_shape() {
+        let specs = vec![ToolSpec {
+            name: "read_file".to_string(),
+            description: "Read a file".to_string(),
+            parameters: json!({"type": "object", "properties": {}}),
+        }];
+        let arr = tools_to_openai_json(&specs);
+        assert_eq!(arr[0]["type"], "function");
+        assert_eq!(arr[0]["function"]["name"], "read_file");
     }
 }
