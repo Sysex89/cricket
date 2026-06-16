@@ -46,6 +46,35 @@ smoke_run it (e.g. smoke_run with command \"python3 <file>\") to catch runtime a
 startup errors. Compiling or importing is not enough — a program can compile and \
 still crash the moment it runs.";
 
+/// Builds the personal-docs hint appended to the system prompt, pointing the
+/// agent at the user's `~/.cricket/docs` notes so it greps them for conventions
+/// and snippets. Returns `None` (so nothing is appended) when the directory is
+/// missing or empty — mentioning a path the agent then fails to grep is worse
+/// than staying silent. Callers also suppress it under `--confine`, where the
+/// docs live outside the confined root and can't be reached anyway.
+fn docs_hint() -> Option<String> {
+    docs_hint_for(&crate::session::docs_dir())
+}
+
+/// Pure core of [`docs_hint`], parameterized on the directory so it can be
+/// tested without touching `CRICKET_HOME`.
+fn docs_hint_for(dir: &std::path::Path) -> Option<String> {
+    let has_entries = std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .any(|e| !e.file_name().to_string_lossy().starts_with('.'));
+    if !has_entries {
+        return None;
+    }
+    Some(format!(
+        "\n\nThe user keeps personal notes and frequently-used documentation in \
+         {}. When a request touches conventions, commands, snippets, or preferences \
+         that the project itself does not answer, grep that directory for relevant \
+         notes before asking the user.",
+        dir.display()
+    ))
+}
+
 /// Appended to the system prompt while in plan mode.
 const PLAN_MODE_SUFFIX: &str = "\n\nPLAN MODE (read-only): Investigate the \
 codebase using only read-only tools (read_file, list_files, grep, git status/\
@@ -312,6 +341,14 @@ impl Agent {
         } else if self.allow_shell {
             // smoke_run executes code, so only suggest it outside read-only mode.
             system_prompt.push_str(SMOKE_RUN_HINT);
+        }
+        // Point the agent at the user's personal docs (grep is read-only, so this
+        // applies in plan mode too). Skipped under --confine: the docs live
+        // outside the confined root and the grep tool would reject the path.
+        if !self.confine {
+            if let Some(hint) = docs_hint() {
+                system_prompt.push_str(&hint);
+            }
         }
         let tools = self.tool_registry.tool_specs(&self.advertised_tools());
 
@@ -908,6 +945,33 @@ mod tests {
             .any(|m| m.content.contains("[Summary of earlier conversation]")
                 && m.content.contains("SUMMARY: earlier work")));
         assert!(final_turn.len() < 20);
+    }
+
+    #[test]
+    fn docs_hint_is_none_when_dir_missing_or_empty() {
+        // Missing directory: no hint.
+        let missing = std::env::temp_dir().join("cricket-docs-missing-xyz");
+        std::fs::remove_dir_all(&missing).ok();
+        assert!(super::docs_hint_for(&missing).is_none());
+
+        // Existing but empty (and a dir holding only hidden files): still no hint.
+        let empty = std::env::temp_dir().join(format!("cricket-docs-empty-{}", std::process::id()));
+        std::fs::create_dir_all(&empty).unwrap();
+        std::fs::write(empty.join(".hidden"), "x").unwrap();
+        assert!(super::docs_hint_for(&empty).is_none());
+        std::fs::remove_dir_all(&empty).ok();
+    }
+
+    #[test]
+    fn docs_hint_points_at_dir_when_populated() {
+        let dir = std::env::temp_dir().join(format!("cricket-docs-full-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("deploy.md"), "how I deploy").unwrap();
+
+        let hint = super::docs_hint_for(&dir).expect("populated docs dir should yield a hint");
+        assert!(hint.contains(&dir.display().to_string()));
+        assert!(hint.to_lowercase().contains("grep"));
+        std::fs::remove_dir_all(&dir).ok();
     }
 }
 

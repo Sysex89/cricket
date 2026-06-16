@@ -32,13 +32,28 @@ models (Mistral, local Ollama) without giving up core agent features.
 ```bash
 git clone https://github.com/Sysex89/cricket
 cd cricket
-cargo build --release
-cp target/release/cricket /usr/local/bin/cricket
+make dist          # build release + install onto your PATH
 ```
 
-Or with cargo:
+`make dist` (alias `make install`) builds the release binary, installs it to
+`~/.local/bin/cricket`, symlinks the `cricket-run` wrapper next to it, and
+creates a personal docs directory at `~/.cricket/docs` (see
+[Personal docs](#personal-docs)). Override the location with `PREFIX` or
+`BINDIR`:
 
 ```bash
+make dist PREFIX=/usr/local        # -> /usr/local/bin/cricket  (may need sudo)
+make uninstall                     # remove the binary + wrapper (keeps your data)
+```
+
+The wrapper is **symlinked**, not copied, so it can still find this repo (and
+its API key file) from its real path — keep the clone around after installing.
+
+Plain cargo also works if you only want the binary:
+
+```bash
+cargo build --release && cp target/release/cricket /usr/local/bin/cricket
+# or
 cargo install --path .
 ```
 
@@ -174,6 +189,20 @@ the file is capped so it can't dominate the prompt budget.
 - Run `cargo test` before declaring a task done.
 - Keep functions small; match the surrounding style.
 ```
+
+### Personal docs
+
+`make dist` creates `~/.cricket/docs` (honors `CRICKET_HOME`) — a place for
+notes that follow *you* across every project, rather than living in one repo:
+shell snippets, the way you like to deploy, API quirks, command incantations.
+
+When that directory exists and is non-empty, Cricket tells the model about it,
+so a request like *"deploy the way I usually do"* makes the agent `grep` your
+notes instead of asking you. Keep one topic per file so grep results stay sharp.
+
+This is suppressed under `--confine` (and therefore in `cricket-run`): a session
+locked to someone else's folder can't reach — and shouldn't be told about —
+your personal docs.
 
 ## Interactive mode
 
@@ -312,6 +341,7 @@ local vLLM/llama.cpp server or a hosted open-weights gateway) to use it.
 ```
 cricket/
 ├── Cargo.toml
+├── Makefile            # build / test / dist (install onto PATH)
 ├── scripts/
 │   └── cricket-run     # Wrapper: run against another folder, confined, repo key
 └── src/
@@ -334,8 +364,9 @@ cricket/
 ## Development
 
 ```bash
-cargo build      # build
-cargo test       # run the test suite
+make build       # cargo build --release
+make test        # run the test suite
+make dist        # install onto your PATH
 cargo run -- -c "list_files(path='src')"
 ```
 

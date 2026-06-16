@@ -29,6 +29,13 @@ pub fn sessions_dir() -> PathBuf {
     cricket_home().join("sessions")
 }
 
+/// Directory for the user's personal, cross-project notes and documentation
+/// (`~/.cricket/docs`). Created by `make dist`; the agent greps it for the
+/// user's conventions and frequently-used snippets when not confined.
+pub(crate) fn docs_dir() -> PathBuf {
+    cricket_home().join("docs")
+}
+
 /// A saved conversation that can be resumed later. The base system prompt is
 /// not stored (it is rebuilt per request), only the actual exchange.
 #[derive(Debug, Clone, Serialize, Deserialize)]
