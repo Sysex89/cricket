@@ -14,6 +14,9 @@ pub struct Config {
     pub provider: Provider,
     /// Model to use
     pub model: String,
+    /// Optional cheaper model used for internal summarization (compaction)
+    #[serde(default)]
+    pub summary_model: Option<String>,
     /// API key for the LLM provider
     pub api_key: Option<String>,
     /// API endpoint URL
@@ -36,6 +39,7 @@ impl Default for Config {
             codebase_path: PathBuf::from("."),
             provider: Provider::Mistral,
             model: "mistral-small-latest".to_string(),
+            summary_model: None,
             api_key: None,
             api_url: None,
             max_tokens: 4096,
@@ -81,6 +85,11 @@ impl Config {
         }
 
         Ok(())
+    }
+
+    /// Model to use for internal summarization, falling back to the main model.
+    pub fn summary_model(&self) -> &str {
+        self.summary_model.as_deref().unwrap_or(&self.model)
     }
 
     /// Get the API endpoint URL for the current provider

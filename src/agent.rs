@@ -437,7 +437,7 @@ impl Agent {
         }
 
         let request = RequestBuilder::new()
-            .with_model(&self.config.model)
+            .with_model(self.config.summary_model())
             .with_max_tokens(512)
             .with_temperature(0.3)
             .with_stream(false)
