@@ -117,8 +117,8 @@ struct Args {
     #[arg(long)]
     confine: bool,
 
-    /// Disable the shell (`bash`) and freeform `git` tools entirely. Combine
-    /// with --confine for exclusive access to a single directory.
+    /// Disable the code-running tools (`bash`, `smoke_run`) and freeform `git`
+    /// entirely. Combine with --confine for exclusive access to a single dir.
     #[arg(long)]
     no_shell: bool,
 

@@ -23,8 +23,16 @@ const ADVERTISED_TOOLS: &[&str] = &[
     "delete_file",
     "grep",
     "bash",
+    "smoke_run",
     "git",
 ];
+
+/// Appended to the system prompt when the shell is available, nudging the model
+/// to verify that code actually runs rather than merely compiles.
+const SMOKE_RUN_HINT: &str = "\n\nAfter writing or editing code that can run, \
+smoke_run it (e.g. smoke_run with command \"python3 <file>\") to catch runtime and \
+startup errors. Compiling or importing is not enough — a program can compile and \
+still crash the moment it runs.";
 
 /// Appended to the system prompt while in plan mode.
 const PLAN_MODE_SUFFIX: &str = "\n\nPLAN MODE (read-only): Investigate the \
@@ -163,7 +171,7 @@ impl Agent {
         ADVERTISED_TOOLS
             .iter()
             .copied()
-            .filter(|t| self.allow_shell || (*t != "bash" && *t != "git"))
+            .filter(|t| self.allow_shell || (*t != "bash" && *t != "git" && *t != "smoke_run"))
             .collect()
     }
 
@@ -257,6 +265,9 @@ impl Agent {
         let mut system_prompt = self.config.get_system_prompt();
         if self.plan_mode {
             system_prompt.push_str(PLAN_MODE_SUFFIX);
+        } else if self.allow_shell {
+            // smoke_run executes code, so only suggest it outside read-only mode.
+            system_prompt.push_str(SMOKE_RUN_HINT);
         }
         let tools = self.tool_registry.tool_specs(&self.advertised_tools());
 
@@ -396,7 +407,8 @@ impl Agent {
 
         // Block the shell / freeform git when they are disabled. Returned as an
         // error so the model sees it and can pick another approach.
-        if !self.allow_shell && (tool_name == "bash" || tool_name == "git") {
+        if !self.allow_shell && (tool_name == "bash" || tool_name == "git" || tool_name == "smoke_run")
+        {
             return Err(anyhow::anyhow!(
                 "'{}' is disabled in this session (--no-shell)",
                 tool_name
@@ -427,7 +439,7 @@ impl Agent {
         // Under confinement, keep shell/git inside the root too: confine an
         // explicit `cwd`, and default it to the root when none was given so
         // commands never run in cricket's own launch directory.
-        if self.confine && (tool_name == "bash" || tool_name.starts_with("git")) {
+        if self.confine && (tool_name == "bash" || tool_name == "smoke_run" || tool_name.starts_with("git")) {
             let cwd = match args.get("cwd").and_then(|v| v.as_str()) {
                 Some(cwd) => crate::sandbox::confine(&root, Path::new(cwd))
                     .with_context(|| format!("{} blocked", tool_name))?,
@@ -576,6 +588,7 @@ impl Agent {
         tool_registry.register(Arc::new(crate::tools::file_tools::DeleteFileTool));
 
         tool_registry.register(Arc::new(crate::tools::shell_tools::ShellTool));
+        tool_registry.register(Arc::new(crate::tools::shell_tools::SmokeRunTool));
         tool_registry.register(Arc::new(crate::tools::grep_tools::GrepTool));
 
         tool_registry.register(Arc::new(crate::tools::git_tools::GitTool));

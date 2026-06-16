@@ -119,7 +119,7 @@ Options:
       --no-compact            Disable automatic conversation compaction
       --no-force-first-tool   Don't force a tool call on the first turn
       --confine               Restrict all tool file access to the -p directory
-      --no-shell              Disable the bash and freeform git tools
+      --no-shell              Disable the bash, smoke_run, and freeform git tools
       --list-tools            List available tools and exit
   -v, --verbose               Enable verbose logging
   -i, --interactive           Start in interactive mode (default)
@@ -276,6 +276,7 @@ also available for explicit calls.
 | `delete_file` | Delete a file (destructive) | path |
 | `grep` | Search for a regex pattern | pattern, path, max_matches, recursive, case_sensitive, include, exclude |
 | `bash` | Run a shell command (destructive) | command, timeout, cwd |
+| `smoke_run` | Run a program to catch runtime/startup errors (non-zero exit = fail; still running after the timeout = pass) | command, timeout, cwd |
 | `git` | Run a git command | command, timeout, cwd |
 | `git_status`, `git_diff`, `git_log`, `git_add`, `git_commit` | Specialized git helpers | see `--list-tools` |
 
