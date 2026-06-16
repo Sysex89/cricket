@@ -1,13 +1,21 @@
 use anyhow::{Context, Result};
 use async_trait::async_trait;
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::fs;
 use std::io::Read;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use super::Tool;
+use super::{truncate_output, Tool};
+
+/// Default number of lines returned when no explicit limit is given, so a huge
+/// file doesn't blow the token budget. The model can request more via offset.
+const DEFAULT_READ_LINES: usize = 2_000;
+
+/// Hard cap on characters returned from a read, regardless of line count
+/// (guards against files with very long lines).
+const MAX_FILE_OUTPUT_CHARS: usize = 16_000;
 
 /// Tool for reading files
 #[derive(Debug, Clone)]
@@ -25,6 +33,18 @@ impl Tool for ReadFileTool {
 
     fn parameters(&self) -> &str {
         r#"{"path": "string (required) - Path to the file", "offset": "number (optional, default: 0) - Line number to start from", "limit": "number (optional, default: null) - Maximum number of lines to read"}"#
+    }
+
+    fn input_schema(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "Path to the file"},
+                "offset": {"type": "integer", "description": "Line number to start from (0-based)"},
+                "limit": {"type": "integer", "description": "Maximum number of lines to read"}
+            },
+            "required": ["path"]
+        })
     }
 
     async fn execute(&self, args: HashMap<String, Value>) -> Result<String> {
@@ -64,6 +84,22 @@ impl Tool for WriteFileTool {
 
     fn parameters(&self) -> &str {
         r#"{"path": "string (required) - Path to the file", "content": "string (required) - Content to write", "overwrite": "boolean (optional, default: false) - Whether to overwrite existing file"}"#
+    }
+
+    fn input_schema(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "Path to the file"},
+                "content": {"type": "string", "description": "Full content to write"},
+                "overwrite": {"type": "boolean", "description": "Overwrite if the file already exists"}
+            },
+            "required": ["path", "content"]
+        })
+    }
+
+    fn is_destructive(&self) -> bool {
+        true
     }
 
     async fn execute(&self, args: HashMap<String, Value>) -> Result<String> {
@@ -106,6 +142,18 @@ impl Tool for ListFilesTool {
         r#"{"path": "string (required) - Path to the directory", "recursive": "boolean (optional, default: false) - List recursively", "pattern": "string (optional) - Filter by pattern"}"#
     }
 
+    fn input_schema(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "Path to the directory"},
+                "recursive": {"type": "boolean", "description": "List recursively"},
+                "pattern": {"type": "string", "description": "Only show names containing this substring"}
+            },
+            "required": ["path"]
+        })
+    }
+
     async fn execute(&self, args: HashMap<String, Value>) -> Result<String> {
         let path = args
             .get("path")
@@ -145,6 +193,20 @@ impl Tool for DeleteFileTool {
         r#"{"path": "string (required) - Path to the file to delete"}"#
     }
 
+    fn input_schema(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "Path to the file to delete"}
+            },
+            "required": ["path"]
+        })
+    }
+
+    fn is_destructive(&self) -> bool {
+        true
+    }
+
     async fn execute(&self, args: HashMap<String, Value>) -> Result<String> {
         let path = args
             .get("path")
@@ -182,7 +244,7 @@ pub async fn read_file(path: &str, offset: usize, limit: Option<usize>) -> Resul
     let start = offset.min(lines.len());
     let end = match limit {
         Some(l) => (start + l).min(lines.len()),
-        None => lines.len(),
+        None => (start + DEFAULT_READ_LINES).min(lines.len()),
     };
 
     let selected_lines: Vec<&str> = lines[start..end].to_vec();
@@ -202,12 +264,16 @@ pub async fn read_file(path: &str, offset: usize, limit: Option<usize>) -> Resul
     ));
     output.push_str(&result);
 
-    // Add indicator if content was truncated
-    if limit.is_some() && end < line_count {
-        output.push_str(&format!("\n... ({} more lines)", line_count - end));
+    // Add indicator if not all lines were shown.
+    if end < line_count {
+        output.push_str(&format!(
+            "\n... ({} more lines; use offset={} to continue)",
+            line_count - end,
+            end
+        ));
     }
 
-    Ok(output)
+    Ok(truncate_output(&output, MAX_FILE_OUTPUT_CHARS))
 }
 
 /// Write content to a file
@@ -356,5 +422,145 @@ impl FileTools {
             Arc::new(ListFilesTool),
             Arc::new(DeleteFileTool),
         ]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "cricket-file-{}-{}-{}",
+            tag,
+            std::process::id(),
+            n
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[tokio::test]
+    async fn write_then_read_round_trips() {
+        let dir = temp_dir("rw");
+        let file = dir.join("note.txt");
+        let p = file.to_str().unwrap();
+
+        let msg = write_file(p, "hello\nworld", false).await.unwrap();
+        assert!(msg.contains("wrote"));
+
+        let out = read_file(p, 0, None).await.unwrap();
+        assert!(out.contains("hello"));
+        assert!(out.contains("world"));
+        assert!(out.contains("2 lines total"));
+
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn write_refuses_existing_without_overwrite() {
+        let dir = temp_dir("nooverwrite");
+        let file = dir.join("a.txt");
+        let p = file.to_str().unwrap();
+
+        write_file(p, "first", false).await.unwrap();
+        assert!(write_file(p, "second", false).await.is_err());
+
+        // With overwrite it succeeds and replaces content.
+        write_file(p, "second", true).await.unwrap();
+        let out = read_file(p, 0, None).await.unwrap();
+        assert!(out.contains("second") && !out.contains("first"));
+
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn write_creates_parent_directories() {
+        let dir = temp_dir("nested");
+        let file = dir.join("deep/inner/file.txt");
+        let p = file.to_str().unwrap();
+
+        write_file(p, "x", false).await.unwrap();
+        assert!(file.exists());
+
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn read_applies_offset_and_limit() {
+        let dir = temp_dir("offset");
+        let file = dir.join("lines.txt");
+        let p = file.to_str().unwrap();
+        let body: String = (1..=10).map(|i| format!("L{}\n", i)).collect();
+        write_file(p, &body, false).await.unwrap();
+
+        let out = read_file(p, 2, Some(3)).await.unwrap();
+        assert!(out.contains("L3") && out.contains("L5"));
+        assert!(!out.contains("\nL2") && !out.contains("L6"));
+
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn read_caps_huge_files_and_hints_offset() {
+        let dir = temp_dir("cap");
+        let file = dir.join("big.txt");
+        let p = file.to_str().unwrap();
+        let body: String = (0..5000).map(|i| format!("{}\n", i)).collect();
+        write_file(p, &body, false).await.unwrap();
+
+        let out = read_file(p, 0, None).await.unwrap();
+        assert!(out.contains("more lines"));
+        assert!(out.contains("offset=2000"));
+
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn read_missing_file_errors() {
+        assert!(read_file("/nonexistent/cricket/xyz.txt", 0, None).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn list_files_single_recursive_and_pattern() {
+        let dir = temp_dir("list");
+        fs::create_dir_all(dir.join("sub")).unwrap();
+        write_file(dir.join("alpha.rs").to_str().unwrap(), "x", false).await.unwrap();
+        write_file(dir.join("beta.txt").to_str().unwrap(), "x", false).await.unwrap();
+        write_file(dir.join("sub/gamma.rs").to_str().unwrap(), "x", false).await.unwrap();
+
+        let p = dir.to_str().unwrap();
+
+        let single = list_files(p, false, None).await.unwrap();
+        assert!(single.contains("alpha.rs") && single.contains("beta.txt"));
+        assert!(!single.contains("gamma.rs")); // non-recursive
+
+        let recursive = list_files(p, true, None).await.unwrap();
+        assert!(recursive.contains("gamma.rs"));
+
+        let filtered = list_files(p, false, Some(".rs")).await.unwrap();
+        assert!(filtered.contains("alpha.rs") && !filtered.contains("beta.txt"));
+
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn delete_file_behaviors() {
+        let dir = temp_dir("del");
+        let file = dir.join("gone.txt");
+        let p = file.to_str().unwrap();
+        write_file(p, "bye", false).await.unwrap();
+
+        assert!(delete_file(p).await.is_ok());
+        assert!(!file.exists());
+
+        // Missing file and directory both error.
+        assert!(delete_file(p).await.is_err());
+        assert!(delete_file(dir.to_str().unwrap()).await.is_err());
+
+        fs::remove_dir_all(&dir).ok();
     }
 }

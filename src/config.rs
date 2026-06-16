@@ -14,6 +14,10 @@ pub struct Config {
     pub provider: Provider,
     /// Model to use
     pub model: String,
+    /// Optional smaller model for light tasks (summarization/compaction).
+    /// `None` selects a provider-appropriate default via the router.
+    #[serde(default)]
+    pub light_model: Option<String>,
     /// API key for the LLM provider
     pub api_key: Option<String>,
     /// API endpoint URL
@@ -35,7 +39,8 @@ impl Default for Config {
         Config {
             codebase_path: PathBuf::from("."),
             provider: Provider::Mistral,
-            model: "mistral-tiny".to_string(),
+            model: "mistral-small-latest".to_string(),
+            light_model: None,
             api_key: None,
             api_url: None,
             max_tokens: 4096,
@@ -123,7 +128,9 @@ impl Config {
                     format!("Bearer {}", api_key)
                 }
                 Provider::Anthropic => {
-                    format!("Bearer {}", api_key)
+                    // Anthropic authenticates via the x-api-key header (added
+                    // below), not Authorization: Bearer.
+                    String::new()
                 }
                 Provider::Ollama => {
                     // Ollama doesn't typically need API key
@@ -147,35 +154,25 @@ impl Config {
         headers
     }
 
-    /// Get the system prompt for the agent
+    /// Get the system prompt for the agent.
+    ///
+    /// Kept short and directive: smaller open-weights models follow a terse,
+    /// tool-focused prompt more reliably and it costs fewer tokens every turn.
+    /// Tool schemas are sent separately via the API's native tools field, so
+    /// they are not duplicated here.
     pub fn get_system_prompt(&self) -> String {
         format!(
-            r#"You are Cricket, a CLI coding agent that helps developers navigate and modify codebases.
+            r#"You are Cricket, a CLI coding agent working in: {}
 
-Your capabilities include:
-- Reading, writing, and searching files
-- Executing shell commands
-- Running git operations
-- Searching for patterns in code
+Use the provided tools to inspect and modify the codebase. Work in small steps:
+- Call one or more tools to gather facts before answering; don't guess file contents.
+- Read a file before editing it.
+- When you have enough information, reply with a final answer and no tool call.
 
-You are currently operating in the directory: {}
+If a tool is unavailable for the response format, emit a single JSON object
+{{"name": "<tool>", "arguments": {{...}}}} and nothing else.
 
-Guidelines:
-1. Always confirm file operations before making changes
-2. Use tools to gather information before answering
-3. Be concise and precise in your responses
-4. When asked to modify code, read the file first to understand context
-5. For complex tasks, break them down into steps and confirm with the user
-
-Available tools (use these for precise operations):
-- read_file(path="...", offset=0, limit=100)
-- write_file(path="...", content="...", overwrite=true/false)
-- grep(pattern="...", path="...", max_matches=20)
-- bash(command="...", timeout=30)
-- git(command="..."): git status, git diff, git log, etc.
-
-For natural language requests, I will translate them to tool calls.
-"#,
+Be concise. Stop calling tools once the task is done."#,
             self.codebase_path.display()
         )
     }

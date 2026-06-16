@@ -1,8 +1,10 @@
 use anyhow::{Context, Result};
 use async_trait::async_trait;
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::Arc;
+
+use crate::llm::ToolSpec;
 
 pub mod file_tools;
 pub mod git_tools;
@@ -18,8 +20,22 @@ pub trait Tool: Send + Sync {
     /// Get a description of what the tool does
     fn description(&self) -> &str;
 
-    /// Get the schema of parameters this tool accepts
+    /// Get the human-readable schema of parameters this tool accepts
     fn parameters(&self) -> &str;
+
+    /// JSON Schema object for the tool's parameters, sent to the model for
+    /// native function calling. Defaults to a free-form object; tools should
+    /// override this with a precise, terse schema (cheap models do better with
+    /// fewer, simpler parameters).
+    fn input_schema(&self) -> Value {
+        json!({ "type": "object", "properties": {}, "additionalProperties": true })
+    }
+
+    /// Whether running this tool can modify the system or filesystem. Used to
+    /// gate execution behind an approval prompt in interactive mode.
+    fn is_destructive(&self) -> bool {
+        false
+    }
 
     /// Execute the tool with the given arguments
     async fn execute(&self, args: HashMap<String, Value>) -> Result<String>;
@@ -56,6 +72,26 @@ impl ToolRegistry {
             .collect()
     }
 
+    /// Build the tool specs advertised to the model. Only the named tools are
+    /// included (in the given order), keeping the advertised set lean so cheap
+    /// models stay focused and we spend fewer prompt tokens.
+    pub fn tool_specs(&self, allow: &[&str]) -> Vec<ToolSpec> {
+        allow
+            .iter()
+            .filter_map(|name| self.tools.get(*name))
+            .map(|tool| ToolSpec {
+                name: tool.name().to_string(),
+                description: tool.description().to_string(),
+                parameters: tool.input_schema(),
+            })
+            .collect()
+    }
+
+    /// Whether the named tool is destructive (modifies the system).
+    pub fn is_destructive(&self, name: &str) -> bool {
+        self.tools.get(name).map(|t| t.is_destructive()).unwrap_or(false)
+    }
+
     /// Execute a tool by name with arguments
     pub async fn execute(&self, name: &str, args: HashMap<String, Value>) -> Result<String> {
         let tool = self
@@ -70,6 +106,30 @@ impl Default for ToolRegistry {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// Truncate tool output to at most `max_chars`, keeping the head and tail with
+/// an elision marker in the middle. Bounds how many tokens a single
+/// observation (file read, shell output) can spend, which matters because the
+/// agent re-sends history on every tool iteration.
+pub fn truncate_output(text: &str, max_chars: usize) -> String {
+    let total = text.chars().count();
+    if total <= max_chars {
+        return text.to_string();
+    }
+
+    // Keep more of the head than the tail; both ends usually carry signal.
+    let head_len = max_chars * 2 / 3;
+    let tail_len = max_chars.saturating_sub(head_len);
+    let chars: Vec<char> = text.chars().collect();
+    let head: String = chars[..head_len].iter().collect();
+    let tail: String = chars[total - tail_len..].iter().collect();
+    let omitted = total - head_len - tail_len;
+
+    format!(
+        "{head}\n\n... [{omitted} characters truncated to save tokens; \
+         narrow the request to see more] ...\n\n{tail}"
+    )
 }
 
 /// Parse a tool call from a string like "read_file(path='src/main.rs', limit=100)"
@@ -150,5 +210,21 @@ mod tests {
     fn test_parse_tool_call_with_quotes() {
         let result = parse_tool_call(r#"grep(pattern="TODO", path="src/")"#);
         assert!(result.is_some());
+    }
+
+    #[test]
+    fn truncate_output_passes_through_short_text() {
+        let text = "small output";
+        assert_eq!(truncate_output(text, 100), text);
+    }
+
+    #[test]
+    fn truncate_output_elides_long_text_keeping_head_and_tail() {
+        let text: String = (0..1000).map(|i| format!("line {}\n", i)).collect();
+        let out = truncate_output(&text, 200);
+        assert!(out.chars().count() < text.chars().count());
+        assert!(out.contains("characters truncated"));
+        assert!(out.starts_with("line 0"));
+        assert!(out.trim_end().ends_with("line 999"));
     }
 }
