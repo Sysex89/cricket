@@ -124,10 +124,8 @@ struct Args {
 enum Provider {
     /// Mistral AI API
     Mistral,
-    /// OpenAI API
+    /// OpenAI-compatible API
     Openai,
-    /// Anthropic API
-    Anthropic,
     /// Local Ollama instance
     Ollama,
 }
@@ -137,7 +135,6 @@ impl std::fmt::Display for Provider {
         match self {
             Provider::Mistral => write!(f, "mistral"),
             Provider::Openai => write!(f, "openai"),
-            Provider::Anthropic => write!(f, "anthropic"),
             Provider::Ollama => write!(f, "ollama"),
         }
     }

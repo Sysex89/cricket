@@ -101,11 +101,6 @@ impl Config {
                     .clone()
                     .unwrap_or_else(|| "https://api.openai.com/v1/chat/completions".to_string())
             }
-            Provider::Anthropic => {
-                self.api_url
-                    .clone()
-                    .unwrap_or_else(|| "https://api.anthropic.com/v1/messages".to_string())
-            }
             Provider::Ollama => {
                 self.api_url
                     .clone()
@@ -121,34 +116,22 @@ impl Config {
         // Add content type
         headers.push(("Content-Type".to_string(), "application/json".to_string()));
 
-        // Add authorization if API key is provided
+        // Add authorization if an API key is provided. All supported providers
+        // speak the OpenAI standard and authenticate with a Bearer token; Ollama
+        // runs locally and usually needs none.
         if let Some(ref api_key) = self.api_key {
             let auth_header = match self.provider {
                 Provider::Mistral | Provider::Openai => {
                     format!("Bearer {}", api_key)
                 }
-                Provider::Anthropic => {
-                    // Anthropic authenticates via the x-api-key header (added
-                    // below), not Authorization: Bearer.
-                    String::new()
-                }
                 Provider::Ollama => {
-                    // Ollama doesn't typically need API key
+                    // Ollama doesn't typically need an API key.
                     String::new()
                 }
             };
             if !auth_header.is_empty() {
                 headers.push(("Authorization".to_string(), auth_header));
             }
-        }
-
-        // Provider-specific headers
-        match self.provider {
-            Provider::Anthropic => {
-                headers.push(("x-api-key".to_string(), self.api_key.clone().unwrap_or_default()));
-                headers.push(("anthropic-version".to_string(), "2023-06-01".to_string()));
-            }
-            _ => {}
         }
 
         headers
@@ -161,12 +144,14 @@ impl Config {
     /// Tool schemas are sent separately via the API's native tools field, so
     /// they are not duplicated here.
     pub fn get_system_prompt(&self) -> String {
-        format!(
+        let mut prompt = format!(
             r#"You are Cricket, a CLI coding agent working in: {}
 
 Use the provided tools to inspect and modify the codebase. Work in small steps:
 - Call one or more tools to gather facts before answering; don't guess file contents.
 - Read a file before editing it.
+- To change an existing file, prefer edit_file (a targeted find-and-replace) over
+  write_file; reserve write_file for creating new files or full rewrites.
 - When you have enough information, reply with a final answer and no tool call.
 
 If a tool is unavailable for the response format, emit a single JSON object
@@ -174,7 +159,48 @@ If a tool is unavailable for the response format, emit a single JSON object
 
 Be concise. Stop calling tools once the task is done."#,
             self.codebase_path.display()
-        )
+        );
+
+        if let Some(instructions) = self.load_project_instructions() {
+            prompt.push_str(
+                "\n\nProject-specific instructions (from the project's instructions file). \
+                 Follow these as well:\n",
+            );
+            prompt.push_str(&instructions);
+        }
+
+        prompt
+    }
+
+    /// Read project-specific instructions from the codebase root, if present.
+    ///
+    /// Checks a few conventional filenames in priority order and returns the
+    /// first one found. Content is bounded so an oversized file can't dominate
+    /// the prompt budget.
+    fn load_project_instructions(&self) -> Option<String> {
+        const CANDIDATES: &[&str] = &["CRICKET.md", "AGENTS.md", ".cricket.md"];
+        /// Cap on instruction-file characters folded into the system prompt.
+        const MAX_INSTRUCTION_CHARS: usize = 8_000;
+
+        for name in CANDIDATES {
+            let path = self.codebase_path.join(name);
+            if let Ok(content) = std::fs::read_to_string(&path) {
+                let content = content.trim();
+                if content.is_empty() {
+                    continue;
+                }
+                if content.chars().count() > MAX_INSTRUCTION_CHARS {
+                    let truncated: String =
+                        content.chars().take(MAX_INSTRUCTION_CHARS).collect();
+                    return Some(format!(
+                        "{}\n\n[instructions truncated at {} characters]",
+                        truncated, MAX_INSTRUCTION_CHARS
+                    ));
+                }
+                return Some(content.to_string());
+            }
+        }
+        None
     }
 }
 
@@ -189,5 +215,60 @@ impl fmt::Display for Config {
             self.max_tokens,
             self.temperature
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir()
+            .join(format!("cricket-config-{}-{}-{}", tag, std::process::id(), n));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn system_prompt_has_no_instructions_when_file_absent() {
+        let dir = temp_dir("none");
+        let config = Config {
+            codebase_path: dir.clone(),
+            ..Default::default()
+        };
+        let prompt = config.get_system_prompt();
+        assert!(prompt.contains("You are Cricket"));
+        assert!(!prompt.contains("Project-specific instructions"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn system_prompt_appends_project_instructions() {
+        let dir = temp_dir("with");
+        std::fs::write(dir.join("CRICKET.md"), "Always run `cargo test` before finishing.")
+            .unwrap();
+        let config = Config {
+            codebase_path: dir.clone(),
+            ..Default::default()
+        };
+        let prompt = config.get_system_prompt();
+        assert!(prompt.contains("Project-specific instructions"));
+        assert!(prompt.contains("Always run `cargo test`"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn agents_md_is_used_when_cricket_md_missing() {
+        let dir = temp_dir("agents");
+        std::fs::write(dir.join("AGENTS.md"), "Use four-space indentation.").unwrap();
+        let config = Config {
+            codebase_path: dir.clone(),
+            ..Default::default()
+        };
+        assert!(config.get_system_prompt().contains("four-space indentation"));
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

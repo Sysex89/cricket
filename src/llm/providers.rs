@@ -199,90 +199,6 @@ impl LLMProvider for OpenAIProvider {
     }
 }
 
-/// Anthropic provider
-#[derive(Debug, Clone)]
-pub struct AnthropicProvider {
-    client: Client,
-    config: Config,
-}
-
-#[async_trait]
-impl LLMProvider for AnthropicProvider {
-    async fn chat(&self, request: LLMRequest) -> Result<LLMResponse> {
-        let url = self.config.get_api_url();
-
-        // Anthropic uses a different message format
-        // Convert messages: system message goes to system field, others to messages array
-        let mut system_content = String::new();
-        let mut messages: Vec<Value> = Vec::new();
-
-        for msg in &request.messages {
-            match msg.role.as_str() {
-                "system" => {
-                    system_content = msg.content.clone();
-                }
-                _ => {
-                    messages.push(json!({
-                        "role": msg.role,
-                        "content": msg.content
-                    }));
-                }
-            }
-        }
-
-        let payload = json!({
-            "model": request.model,
-            "system": system_content,
-            "messages": messages,
-            "max_tokens": request.max_tokens,
-            "temperature": request.temperature,
-            "stream": request.stream
-        });
-
-        debug!("Sending request to Anthropic API: {}", url);
-
-        let mut req_builder = self.client.post(&url);
-        for (key, value) in self.config.get_headers() {
-            req_builder = req_builder.header(key, value);
-        }
-
-        let response = req_builder
-            .json(&payload)
-            .timeout(Duration::from_secs(self.config.timeout))
-            .send()
-            .await
-            .context("Failed to send request to Anthropic API")?;
-
-        let status = response.status();
-        let body = response
-            .text()
-            .await
-            .context("Failed to read response from Anthropic API")?;
-
-        if !status.is_success() {
-            error!("Anthropic API error: {} - {}", status, body);
-            return Err(anyhow::anyhow!(
-                "API error: {} - {}",
-                status,
-                truncate_string(&body, 200)
-            ));
-        }
-
-        let json: Value = serde_json::from_str(&body)
-            .context("Failed to parse Anthropic API response")?;
-
-        parse_anthropic_response(&json, &request)
-    }
-
-    fn name(&self) -> &str {
-        "anthropic"
-    }
-
-    async fn is_available(&self) -> bool {
-        self.config.api_key.is_some()
-    }
-}
-
 /// Ollama provider (local)
 #[derive(Debug, Clone)]
 pub struct OllamaProvider {
@@ -408,13 +324,6 @@ pub async fn create_provider(config: &Config) -> Result<Arc<dyn LLMProvider>> {
             };
             Arc::new(p) as Arc<dyn LLMProvider>
         }
-        Provider::Anthropic => {
-            let p = AnthropicProvider {
-                client: client.clone(),
-                config: config.clone(),
-            };
-            Arc::new(p) as Arc<dyn LLMProvider>
-        }
         Provider::Ollama => {
             let p = OllamaProvider {
                 client: client.clone(),
@@ -517,78 +426,6 @@ fn parse_openai_response(json: &Value, _request: &LLMRequest) -> Result<LLMRespo
     if tool_calls.is_empty() {
         tool_calls = extract_tool_calls_from_text(&content);
     }
-
-    Ok(LLMResponse {
-        content,
-        model,
-        finish_reason,
-        usage,
-        tool_calls,
-    })
-}
-
-/// Parse Anthropic API response
-fn parse_anthropic_response(json: &Value, _request: &LLMRequest) -> Result<LLMResponse> {
-    // Anthropic returns content directly or in a message
-    let content = if let Some(content) = json.get("content").and_then(|v| v.as_array()) {
-        content
-            .iter()
-            .filter_map(|v| {
-                if v.get("type").and_then(|t| t.as_str()) == Some("text") {
-                    v.get("text").and_then(|t| t.as_str())
-                } else {
-                    None
-                }
-            })
-            .collect::<Vec<_>>()
-            .join("")
-    } else if let Some(content) = json.get("content").and_then(|v| v.as_str()) {
-        content.to_string()
-    } else {
-        // Try to get from first message
-        if let Some(messages) = json.get("messages").and_then(|m| m.as_array()) {
-            if let Some(last_msg) = messages.last() {
-                if let Some(content_val) = last_msg.get("content") {
-                    if let Some(content_str) = content_val.as_str() {
-                        content_str.to_string()
-                    } else {
-                        String::new()
-                    }
-                } else {
-                    String::new()
-                }
-            } else {
-                String::new()
-            }
-        } else {
-            String::new()
-        }
-    };
-
-    let finish_reason = json
-        .get("stop_reason")
-        .and_then(|v| v.as_str())
-        .map(|s| s.to_string());
-
-    // Anthropic reports usage as input_tokens/output_tokens.
-    let usage = json.get("usage").map(|u| {
-        let prompt = u.get("input_tokens").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-        let completion = u.get("output_tokens").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-        Usage {
-            prompt_tokens: prompt,
-            completion_tokens: completion,
-            total_tokens: prompt + completion,
-        }
-    });
-
-    let model = json
-        .get("model")
-        .and_then(|v| v.as_str())
-        .unwrap_or("unknown")
-        .to_string();
-
-    // Native Anthropic tool-use isn't wired up yet; recover any inline calls.
-    let tool_calls = extract_tool_calls_from_text(&content);
 
     Ok(LLMResponse {
         content,
@@ -1369,26 +1206,6 @@ mod tests {
         let resp = parse_openai_response(&json, &LLMRequest::default()).unwrap();
         assert_eq!(resp.content, "Answer.");
         assert_eq!(resp.usage.unwrap().completion_tokens, 2);
-    }
-
-    #[test]
-    fn parses_anthropic_response_with_text_blocks_and_usage() {
-        let json = json!({
-            "model": "claude-x",
-            "stop_reason": "end_turn",
-            "content": [
-                { "type": "text", "text": "Part 1. " },
-                { "type": "text", "text": "Part 2." }
-            ],
-            "usage": { "input_tokens": 30, "output_tokens": 10 }
-        });
-        let resp = parse_anthropic_response(&json, &LLMRequest::default()).unwrap();
-        assert_eq!(resp.content, "Part 1. Part 2.");
-        assert_eq!(resp.finish_reason.as_deref(), Some("end_turn"));
-        let usage = resp.usage.unwrap();
-        assert_eq!(usage.prompt_tokens, 30);
-        assert_eq!(usage.completion_tokens, 10);
-        assert_eq!(usage.total_tokens, 40);
     }
 
     #[test]

@@ -108,6 +108,31 @@ impl Default for ToolRegistry {
     }
 }
 
+/// Directory names that recursive `grep`/`list_files` skip by default. These
+/// hold build artifacts, dependencies, or VCS data — searching them wastes
+/// tokens and buries real results in noise.
+pub const IGNORED_DIRS: &[&str] = &[
+    ".git",
+    "target",
+    "node_modules",
+    "dist",
+    "build",
+    "vendor",
+    ".venv",
+    "venv",
+    "__pycache__",
+    ".mypy_cache",
+    ".pytest_cache",
+    ".next",
+    ".gradle",
+    ".terraform",
+];
+
+/// Whether a directory with this name should be skipped during recursive walks.
+pub fn is_ignored_dir(name: &str) -> bool {
+    IGNORED_DIRS.contains(&name)
+}
+
 /// Truncate tool output to at most `max_chars`, keeping the head and tail with
 /// an elision marker in the middle. Bounds how many tokens a single
 /// observation (file read, shell output) can spend, which matters because the

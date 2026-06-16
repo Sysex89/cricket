@@ -12,7 +12,14 @@ models (Mistral, local Ollama) without giving up core agent features.
   fallback parser** that recovers tool calls emitted inline by smaller
   open-weights models (so cheap models keep working).
 - **Streaming output** by default, so responses appear as they are generated.
-- **Tools**: read/write/list/delete files, grep search, shell commands, and git.
+- **Tools**: read/edit/write/list/delete files, grep search, shell commands, and
+  git. `edit_file` does targeted find-and-replace so the model doesn't rewrite a
+  whole file to change one line.
+- **Project instructions**: a `CRICKET.md` (or `AGENTS.md`) at the project root is
+  folded into the system prompt automatically.
+- **Build-artifact aware**: recursive `grep`/`list_files` skip `.git`, `target`,
+  `node_modules`, and similar directories.
+- **Bounded shell**: `bash` enforces a real timeout and kills runaway commands.
 - **Approval prompts** before destructive actions (write, delete, shell).
 - **Sessions**: conversations auto-save to disk and can be resumed.
 - **Automatic compaction**: long histories are summarized instead of silently
@@ -86,7 +93,7 @@ Usage: cricket [OPTIONS]
 Options:
   -p, --path <DIRECTORY>      Codebase directory (default: current directory)
       --provider <PROVIDER>   LLM provider [default: mistral]
-                              [possible values: mistral, openai, anthropic, ollama]
+                              [possible values: mistral, openai, ollama]
       --model <MODEL>         Model to use [default: mistral-small-latest]
       --light-model <MODEL>   Smaller model for light tasks like compaction
                               (default on Mistral: ministral-3b-2512)
@@ -115,6 +122,20 @@ Options:
 - `LLM_API_KEY` — API key for the LLM provider.
 - `LLM_API_URL` — custom API endpoint URL.
 - `CRICKET_HOME` — base directory for Cricket data (default: `~/.cricket`).
+
+### Project instructions
+
+If a `CRICKET.md` file exists at the root of the codebase, its contents are
+appended to the system prompt on every turn — use it for project-specific
+conventions, the build/test commands, or anything you'd otherwise have to repeat.
+`AGENTS.md` and `.cricket.md` are accepted as fallbacks (first match wins), and
+the file is capped so it can't dominate the prompt budget.
+
+```markdown
+<!-- CRICKET.md -->
+- Run `cargo test` before declaring a task done.
+- Keep functions small; match the surrounding style.
+```
 
 ## Interactive mode
 
@@ -195,7 +216,8 @@ also available for explicit calls.
 | Tool | Description | Key parameters |
 |------|-------------|----------------|
 | `read_file` | Read file content | path, offset, limit |
-| `write_file` | Write to a file (destructive) | path, content, overwrite |
+| `edit_file` | Find-and-replace an exact snippet in a file (destructive) | path, old_string, new_string, replace_all |
+| `write_file` | Write/overwrite a whole file (destructive) | path, content, overwrite |
 | `list_files` | List directory contents | path, recursive, pattern |
 | `delete_file` | Delete a file (destructive) | path |
 | `grep` | Search for a regex pattern | pattern, path, max_matches, recursive, case_sensitive, include, exclude |
@@ -205,12 +227,17 @@ also available for explicit calls.
 
 ## Supported LLM Providers
 
+All providers speak the OpenAI standard chat/tools format. Cricket is built and
+tuned around Mistral and other open-weights models.
+
 | Provider | Endpoint | Tool calling | Streaming |
 |----------|----------|--------------|-----------|
 | **Mistral** (default) | `https://api.mistral.ai/v1/chat/completions` | native + text fallback | yes |
-| **OpenAI** | `https://api.openai.com/v1/chat/completions` | native + text fallback | yes |
+| **OpenAI-compatible** | `https://api.openai.com/v1/chat/completions` | native + text fallback | yes |
 | **Ollama** (local) | `http://localhost:11434/api/chat` | native + text fallback | yes |
-| **Anthropic** | `https://api.anthropic.com/v1/messages` | text fallback only | falls back to non-streaming |
+
+Point `--provider openai --api-url <url>` at any OpenAI-standard endpoint (e.g. a
+local vLLM/llama.cpp server or a hosted open-weights gateway) to use it.
 
 ## Architecture
 
