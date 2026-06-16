@@ -1,5 +1,6 @@
 use anyhow::{Context, Result};
 use async_trait::async_trait;
+use futures_util::StreamExt;
 use log::{debug, error};
 use reqwest::Client;
 use serde_json::{json, Value};
@@ -9,13 +10,30 @@ use std::time::Duration;
 use crate::config::Config;
 use crate::Provider;
 
-use super::{LLMRequest, LLMResponse, Message, ToolCall, ToolSpec, Usage};
+use super::{LLMRequest, LLMResponse, Message, TokenSink, ToolCall, ToolSpec, Usage};
 
 /// Trait for LLM providers
 #[async_trait]
 pub trait LLMProvider: Send + Sync {
     /// Send a request to the LLM and get a response
     async fn chat(&self, request: LLMRequest) -> Result<LLMResponse>;
+
+    /// Stream a response, emitting assistant text to `sink` as it arrives, and
+    /// returning the fully assembled response (including tool calls).
+    ///
+    /// The default implementation falls back to a single non-streaming `chat`
+    /// call, so providers without streaming support still work.
+    async fn chat_stream(
+        &self,
+        request: LLMRequest,
+        sink: &mut (dyn TokenSink + Send),
+    ) -> Result<LLMResponse> {
+        let response = self.chat(request).await?;
+        if !response.content.is_empty() {
+            sink.on_text(&response.content);
+        }
+        Ok(response)
+    }
 
     /// Get the provider name
     fn name(&self) -> &str;
@@ -37,20 +55,7 @@ impl LLMProvider for MistralProvider {
         let url = self.config.get_api_url();
 
         // Mistral speaks the OpenAI-style chat/tools format.
-        let messages = messages_to_openai_json(&request.messages);
-
-        let mut payload = json!({
-            "model": request.model,
-            "messages": messages,
-            "max_tokens": request.max_tokens,
-            "temperature": request.temperature,
-            "stream": request.stream
-        });
-
-        if !request.tools.is_empty() {
-            payload["tools"] = tools_to_openai_json(&request.tools);
-            payload["tool_choice"] = json!("auto");
-        }
+        let payload = build_openai_payload(&request, false);
 
         debug!("Sending request to Mistral API: {}", url);
 
@@ -87,6 +92,23 @@ impl LLMProvider for MistralProvider {
         parse_mistral_response(&json, &request)
     }
 
+    async fn chat_stream(
+        &self,
+        request: LLMRequest,
+        sink: &mut (dyn TokenSink + Send),
+    ) -> Result<LLMResponse> {
+        let url = self.config.get_api_url();
+        let payload = build_openai_payload(&request, true);
+        let mut req_builder = self.client.post(&url);
+        for (key, value) in self.config.get_headers() {
+            req_builder = req_builder.header(key, value);
+        }
+        let req_builder = req_builder
+            .json(&payload)
+            .timeout(Duration::from_secs(self.config.timeout.saturating_mul(20)));
+        stream_openai_compatible(req_builder, sink, "Mistral").await
+    }
+
     fn name(&self) -> &str {
         "mistral"
     }
@@ -114,20 +136,7 @@ impl LLMProvider for OpenAIProvider {
     async fn chat(&self, request: LLMRequest) -> Result<LLMResponse> {
         let url = self.config.get_api_url();
 
-        let messages = messages_to_openai_json(&request.messages);
-
-        let mut payload = json!({
-            "model": request.model,
-            "messages": messages,
-            "max_tokens": request.max_tokens,
-            "temperature": request.temperature,
-            "stream": request.stream
-        });
-
-        if !request.tools.is_empty() {
-            payload["tools"] = tools_to_openai_json(&request.tools);
-            payload["tool_choice"] = json!("auto");
-        }
+        let payload = build_openai_payload(&request, false);
 
         debug!("Sending request to OpenAI API: {}", url);
 
@@ -162,6 +171,23 @@ impl LLMProvider for OpenAIProvider {
             .context("Failed to parse OpenAI API response")?;
 
         parse_openai_response(&json, &request)
+    }
+
+    async fn chat_stream(
+        &self,
+        request: LLMRequest,
+        sink: &mut (dyn TokenSink + Send),
+    ) -> Result<LLMResponse> {
+        let url = self.config.get_api_url();
+        let payload = build_openai_payload(&request, true);
+        let mut req_builder = self.client.post(&url);
+        for (key, value) in self.config.get_headers() {
+            req_builder = req_builder.header(key, value);
+        }
+        let req_builder = req_builder
+            .json(&payload)
+            .timeout(Duration::from_secs(self.config.timeout.saturating_mul(20)));
+        stream_openai_compatible(req_builder, sink, "OpenAI").await
     }
 
     fn name(&self) -> &str {
@@ -320,6 +346,34 @@ impl LLMProvider for OllamaProvider {
         parse_ollama_response(&json, &request)
     }
 
+    async fn chat_stream(
+        &self,
+        request: LLMRequest,
+        sink: &mut (dyn TokenSink + Send),
+    ) -> Result<LLMResponse> {
+        let url = self.config.get_api_url();
+        let mut payload = json!({
+            "model": request.model,
+            "messages": messages_to_openai_json(&request.messages),
+            "options": {
+                "temperature": request.temperature,
+                "num_predict": request.max_tokens
+            },
+            "stream": true
+        });
+        if !request.tools.is_empty() {
+            payload["tools"] = tools_to_openai_json(&request.tools);
+        }
+
+        let req_builder = self
+            .client
+            .post(&url)
+            .header("Content-Type", "application/json")
+            .json(&payload)
+            .timeout(Duration::from_secs(self.config.timeout.saturating_mul(40)));
+        stream_ollama(req_builder, sink).await
+    }
+
     fn name(&self) -> &str {
         "ollama"
     }
@@ -332,8 +386,10 @@ impl LLMProvider for OllamaProvider {
 
 /// Create a provider based on configuration
 pub async fn create_provider(config: &Config) -> Result<Arc<dyn LLMProvider>> {
+    // Bound only connection setup globally; per-request timeouts cap the
+    // non-streaming calls, while streaming responses need to stay open.
     let client = Client::builder()
-        .timeout(Duration::from_secs(config.timeout))
+        .connect_timeout(Duration::from_secs(config.timeout))
         .build()
         .context("Failed to create HTTP client")?;
 
@@ -661,6 +717,262 @@ fn tools_to_openai_json(tools: &[ToolSpec]) -> Value {
     )
 }
 
+/// Build the OpenAI/Mistral chat payload (messages + optional tools), setting
+/// the streaming flag. When streaming we also opt into usage reporting.
+fn build_openai_payload(request: &LLMRequest, stream: bool) -> Value {
+    let mut payload = json!({
+        "model": request.model,
+        "messages": messages_to_openai_json(&request.messages),
+        "max_tokens": request.max_tokens,
+        "temperature": request.temperature,
+        "stream": stream,
+    });
+    if !request.tools.is_empty() {
+        payload["tools"] = tools_to_openai_json(&request.tools);
+        payload["tool_choice"] = json!("auto");
+    }
+    if stream {
+        // Ask compatible servers to include a final usage chunk.
+        payload["stream_options"] = json!({ "include_usage": true });
+    }
+    payload
+}
+
+/// Accumulates a single streamed tool call across deltas.
+#[derive(Default)]
+struct ToolAccum {
+    id: Option<String>,
+    name: Option<String>,
+    arguments: String,
+}
+
+/// Merge OpenAI-style streamed `tool_calls` deltas into the accumulator,
+/// indexed by the delta's `index` field.
+fn accumulate_tool_call_deltas(deltas: &[Value], accum: &mut Vec<ToolAccum>) {
+    for d in deltas {
+        let idx = d.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+        while accum.len() <= idx {
+            accum.push(ToolAccum::default());
+        }
+        let slot = &mut accum[idx];
+        if let Some(id) = d.get("id").and_then(|v| v.as_str()) {
+            if !id.is_empty() {
+                slot.id = Some(id.to_string());
+            }
+        }
+        if let Some(f) = d.get("function") {
+            if let Some(n) = f.get("name").and_then(|v| v.as_str()) {
+                if !n.is_empty() {
+                    slot.name = Some(n.to_string());
+                }
+            }
+            if let Some(a) = f.get("arguments").and_then(|v| v.as_str()) {
+                slot.arguments.push_str(a);
+            }
+        }
+    }
+}
+
+/// Finalize accumulated tool calls into [`ToolCall`]s, parsing argument strings.
+fn finalize_tool_accum(accum: Vec<ToolAccum>) -> Vec<ToolCall> {
+    accum
+        .into_iter()
+        .enumerate()
+        .filter_map(|(i, a)| {
+            let name = a.name.filter(|n| !n.is_empty())?;
+            let arguments = if a.arguments.trim().is_empty() {
+                json!({})
+            } else {
+                serde_json::from_str(&a.arguments).unwrap_or_else(|_| json!({}))
+            };
+            Some(ToolCall {
+                id: a.id.unwrap_or_else(|| gen_call_id(i)),
+                name,
+                arguments,
+            })
+        })
+        .collect()
+}
+
+/// Stream an OpenAI/Mistral SSE response, emitting content deltas to `sink` and
+/// assembling the final response (content, tool calls, usage).
+async fn stream_openai_compatible(
+    req_builder: reqwest::RequestBuilder,
+    sink: &mut (dyn TokenSink + Send),
+    provider: &str,
+) -> Result<LLMResponse> {
+    let response = req_builder
+        .send()
+        .await
+        .with_context(|| format!("Failed to send request to {} API", provider))?;
+
+    let status = response.status();
+    if !status.is_success() {
+        let body = response.text().await.unwrap_or_default();
+        error!("{} API error: {} - {}", provider, status, body);
+        return Err(anyhow::anyhow!(
+            "API error: {} - {}",
+            status,
+            truncate_string(&body, 200)
+        ));
+    }
+
+    let mut stream = response.bytes_stream();
+    let mut buffer = String::new();
+    let mut content = String::new();
+    let mut model = String::from("unknown");
+    let mut finish_reason: Option<String> = None;
+    let mut usage: Option<Usage> = None;
+    let mut tool_accum: Vec<ToolAccum> = Vec::new();
+
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.context("Error reading stream chunk")?;
+        buffer.push_str(&String::from_utf8_lossy(&chunk));
+
+        while let Some(nl) = buffer.find('\n') {
+            let line: String = buffer.drain(..=nl).collect();
+            let line = line.trim();
+            let data = match line.strip_prefix("data:") {
+                Some(d) => d.trim(),
+                None => continue,
+            };
+            if data == "[DONE]" {
+                continue;
+            }
+            let json: Value = match serde_json::from_str(data) {
+                Ok(v) => v,
+                Err(_) => continue,
+            };
+
+            if let Some(m) = json.get("model").and_then(|v| v.as_str()) {
+                model = m.to_string();
+            }
+            if let Some(u) = parse_openai_usage(&json) {
+                usage = Some(u);
+            }
+            if let Some(choice) = json.get("choices").and_then(|v| v.as_array()).and_then(|c| c.first()) {
+                if let Some(fr) = choice.get("finish_reason").and_then(|v| v.as_str()) {
+                    finish_reason = Some(fr.to_string());
+                }
+                if let Some(delta) = choice.get("delta") {
+                    if let Some(text) = delta.get("content").and_then(|v| v.as_str()) {
+                        if !text.is_empty() {
+                            content.push_str(text);
+                            sink.on_text(text);
+                        }
+                    }
+                    if let Some(tcs) = delta.get("tool_calls").and_then(|v| v.as_array()) {
+                        accumulate_tool_call_deltas(tcs, &mut tool_accum);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut tool_calls = finalize_tool_accum(tool_accum);
+    if tool_calls.is_empty() {
+        tool_calls = extract_tool_calls_from_text(&content);
+    }
+
+    Ok(LLMResponse {
+        content,
+        model,
+        finish_reason,
+        usage,
+        tool_calls,
+    })
+}
+
+/// Stream an Ollama response (newline-delimited JSON objects), emitting content
+/// deltas to `sink` and assembling the final response.
+async fn stream_ollama(
+    req_builder: reqwest::RequestBuilder,
+    sink: &mut (dyn TokenSink + Send),
+) -> Result<LLMResponse> {
+    let response = req_builder
+        .send()
+        .await
+        .context("Failed to send request to Ollama API")?;
+
+    let status = response.status();
+    if !status.is_success() {
+        let body = response.text().await.unwrap_or_default();
+        error!("Ollama API error: {} - {}", status, body);
+        return Err(anyhow::anyhow!(
+            "API error: {} - {}",
+            status,
+            truncate_string(&body, 200)
+        ));
+    }
+
+    let mut stream = response.bytes_stream();
+    let mut buffer = String::new();
+    let mut content = String::new();
+    let mut model = String::from("unknown");
+    let mut finish_reason: Option<String> = None;
+    let mut usage: Option<Usage> = None;
+    let mut tool_calls: Vec<ToolCall> = Vec::new();
+
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.context("Error reading stream chunk")?;
+        buffer.push_str(&String::from_utf8_lossy(&chunk));
+
+        while let Some(nl) = buffer.find('\n') {
+            let line: String = buffer.drain(..=nl).collect();
+            let line = line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            let json: Value = match serde_json::from_str(line) {
+                Ok(v) => v,
+                Err(_) => continue,
+            };
+
+            if let Some(m) = json.get("model").and_then(|v| v.as_str()) {
+                model = m.to_string();
+            }
+            if let Some(message) = json.get("message").and_then(|v| v.as_object()) {
+                if let Some(text) = message.get("content").and_then(|v| v.as_str()) {
+                    if !text.is_empty() {
+                        content.push_str(text);
+                        sink.on_text(text);
+                    }
+                }
+                let calls = parse_openai_tool_calls(message);
+                if !calls.is_empty() {
+                    tool_calls = calls;
+                }
+            }
+            if json.get("done").and_then(|v| v.as_bool()).unwrap_or(false) {
+                finish_reason = Some("stop".to_string());
+                let prompt = json.get("prompt_eval_count").and_then(|v| v.as_u64());
+                let completion = json.get("eval_count").and_then(|v| v.as_u64());
+                if prompt.is_some() || completion.is_some() {
+                    let prompt = prompt.unwrap_or(0) as usize;
+                    let completion = completion.unwrap_or(0) as usize;
+                    usage = Some(Usage {
+                        prompt_tokens: prompt,
+                        completion_tokens: completion,
+                        total_tokens: prompt + completion,
+                    });
+                }
+            }
+        }
+    }
+
+    if tool_calls.is_empty() {
+        tool_calls = extract_tool_calls_from_text(&content);
+    }
+
+    Ok(LLMResponse {
+        content,
+        model,
+        finish_reason,
+        usage,
+        tool_calls,
+    })
+}
+
 /// Parse the OpenAI-style `usage` object.
 fn parse_openai_usage(json: &Value) -> Option<Usage> {
     json.get("usage").and_then(|u| {
@@ -948,6 +1260,70 @@ mod tests {
     fn fallback_ignores_json_without_tool_name() {
         let text = r#"Here is the config: {"temperature": 0.7, "model": "mistral-small"}"#;
         assert!(extract_tool_calls_from_text(text).is_empty());
+    }
+
+    #[test]
+    fn streamed_tool_call_deltas_assemble() {
+        // Simulate OpenAI/Mistral streaming: name arrives first, arguments in
+        // pieces across subsequent deltas.
+        let mut accum = Vec::new();
+        accumulate_tool_call_deltas(
+            &[json!({"index": 0, "id": "call00001", "function": {"name": "read_file", "arguments": ""}})],
+            &mut accum,
+        );
+        accumulate_tool_call_deltas(
+            &[json!({"index": 0, "function": {"arguments": "{\"path\":"}})],
+            &mut accum,
+        );
+        accumulate_tool_call_deltas(
+            &[json!({"index": 0, "function": {"arguments": " \"a.rs\"}"}})],
+            &mut accum,
+        );
+
+        let calls = finalize_tool_accum(accum);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "read_file");
+        assert_eq!(calls[0].id, "call00001");
+        assert_eq!(calls[0].arguments["path"], "a.rs");
+    }
+
+    struct OneShotProvider {
+        content: String,
+    }
+
+    #[async_trait]
+    impl LLMProvider for OneShotProvider {
+        async fn chat(&self, _request: LLMRequest) -> Result<LLMResponse> {
+            Ok(LLMResponse {
+                content: self.content.clone(),
+                model: "oneshot".to_string(),
+                finish_reason: Some("stop".to_string()),
+                usage: None,
+                tool_calls: Vec::new(),
+            })
+        }
+        fn name(&self) -> &str {
+            "oneshot"
+        }
+        async fn is_available(&self) -> bool {
+            true
+        }
+    }
+
+    #[tokio::test]
+    async fn default_chat_stream_falls_back_to_chat() {
+        // Providers without native streaming should still emit their content
+        // to the sink via the default chat_stream implementation.
+        let provider = OneShotProvider {
+            content: "hello world".to_string(),
+        };
+        let mut sink = crate::llm::BufferSink::default();
+        let resp = provider
+            .chat_stream(LLMRequest::default(), &mut sink)
+            .await
+            .unwrap();
+        assert_eq!(sink.text, "hello world");
+        assert_eq!(resp.content, "hello world");
     }
 
     #[test]

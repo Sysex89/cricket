@@ -4,6 +4,35 @@ pub use providers::{create_provider, LLMProvider};
 
 use serde_json::Value;
 
+/// Receives streamed assistant text as it arrives from a provider.
+pub trait TokenSink: Send {
+    fn on_text(&mut self, delta: &str);
+}
+
+/// A [`TokenSink`] that writes deltas straight to stdout, flushing each one so
+/// output appears live.
+pub struct StdoutSink;
+
+impl TokenSink for StdoutSink {
+    fn on_text(&mut self, delta: &str) {
+        use std::io::Write;
+        print!("{}", delta);
+        let _ = std::io::stdout().flush();
+    }
+}
+
+/// A [`TokenSink`] that just collects everything into a string. Handy in tests.
+#[derive(Default)]
+pub struct BufferSink {
+    pub text: String,
+}
+
+impl TokenSink for BufferSink {
+    fn on_text(&mut self, delta: &str) {
+        self.text.push_str(delta);
+    }
+}
+
 /// A tool call requested by the model
 #[derive(Debug, Clone, PartialEq)]
 pub struct ToolCall {
