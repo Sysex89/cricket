@@ -21,6 +21,7 @@ const ADVERTISED_TOOLS: &[&str] = &[
     "write_file",
     "list_files",
     "delete_file",
+    "search_docs",
     "grep",
     "bash",
     "smoke_run",
@@ -56,22 +57,61 @@ fn docs_hint() -> Option<String> {
     docs_hint_for(&crate::session::docs_dir())
 }
 
+/// Whether the docs dir exists and holds at least one non-hidden entry. Gates
+/// both the docs hint and advertising the `search_docs` tool.
+fn docs_available() -> bool {
+    let dir = crate::session::docs_dir();
+    std::fs::read_dir(&dir)
+        .map(|rd| {
+            rd.flatten()
+                .any(|e| !e.file_name().to_string_lossy().starts_with('.'))
+        })
+        .unwrap_or(false)
+}
+
 /// Pure core of [`docs_hint`], parameterized on the directory so it can be
 /// tested without touching `CRICKET_HOME`.
+///
+/// The hint lists the directory's top-level entries verbatim. Grounding it this
+/// way matters for cheap models: an abstract "grep your docs" is easily ignored,
+/// but seeing `sdl3/, godot4.7/` listed exactly when asked about SDL or Godot
+/// gives the model a concrete target. We also explicitly forbid the failure mode
+/// observed in practice (searching the system / regenerating docs instead).
 fn docs_hint_for(dir: &std::path::Path) -> Option<String> {
-    let has_entries = std::fs::read_dir(dir)
+    /// Cap on entries listed so a large docs dir can't dominate the prompt.
+    const MAX_ENTRIES: usize = 30;
+
+    let mut entries: Vec<String> = std::fs::read_dir(dir)
         .ok()?
         .flatten()
-        .any(|e| !e.file_name().to_string_lossy().starts_with('.'));
-    if !has_entries {
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if name.starts_with('.') {
+                return None;
+            }
+            let is_dir = e.file_type().map(|t| t.is_dir()).unwrap_or(false);
+            Some(if is_dir { format!("{}/", name) } else { name })
+        })
+        .collect();
+    if entries.is_empty() {
         return None;
     }
+    entries.sort();
+
+    let shown = entries.len().min(MAX_ENTRIES);
+    let mut listing = entries[..shown].join(", ");
+    if entries.len() > shown {
+        listing.push_str(&format!(", … (+{} more)", entries.len() - shown));
+    }
+
     Some(format!(
-        "\n\nThe user keeps personal notes and frequently-used documentation in \
-         {}. When a request touches conventions, commands, snippets, or preferences \
-         that the project itself does not answer, grep that directory for relevant \
-         notes before asking the user.",
-        dir.display()
+        "\n\nThe user vendors reference docs locally in {dir} (currently: {listing}). \
+         When a request mentions a library, framework, API, or \"documentation\" (e.g. \
+         SDL, Godot), use the search_docs tool FIRST to answer it. Do NOT search the \
+         system (no `find /usr`, no regenerating docs), do NOT fetch the web, and do \
+         NOT fall back on training knowledge until search_docs comes up empty.",
+        dir = dir.display(),
+        listing = listing,
     ))
 }
 
@@ -222,6 +262,9 @@ impl Agent {
             .iter()
             .copied()
             .filter(|t| self.allow_shell || (*t != "bash" && *t != "git" && *t != "smoke_run"))
+            // Only offer search_docs when there's actually something to search and
+            // we can reach it: under --confine the docs live outside the root.
+            .filter(|t| *t != "search_docs" || (!self.confine && docs_available()))
             .collect()
     }
 
@@ -692,6 +735,7 @@ impl Agent {
         tool_registry.register(Arc::new(crate::tools::shell_tools::ShellTool));
         tool_registry.register(Arc::new(crate::tools::shell_tools::SmokeRunTool));
         tool_registry.register(Arc::new(crate::tools::grep_tools::GrepTool));
+        tool_registry.register(Arc::new(crate::tools::docs_tools::SearchDocsTool));
 
         tool_registry.register(Arc::new(crate::tools::git_tools::GitTool));
         tool_registry.register(Arc::new(crate::tools::git_tools::GitStatusTool));
@@ -970,7 +1014,10 @@ mod tests {
 
         let hint = super::docs_hint_for(&dir).expect("populated docs dir should yield a hint");
         assert!(hint.contains(&dir.display().to_string()));
-        assert!(hint.to_lowercase().contains("grep"));
+        // The hint must steer the model to the dedicated tool, not generic prose.
+        assert!(hint.contains("search_docs"), "hint should name the tool: {hint}");
+        // ...and list actual contents so the model has a concrete target.
+        assert!(hint.contains("deploy.md"), "hint should enumerate entries: {hint}");
         std::fs::remove_dir_all(&dir).ok();
     }
 }

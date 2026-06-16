@@ -45,15 +45,21 @@ dist: build
 	@mkdir -p "$(DOCSDIR)"
 	@if [ ! -e "$(DOCSDIR)/README.md" ]; then \
 		printf '%s\n' \
-			'# Cricket personal docs' \
+			'# Cricket reference docs' \
 			'' \
-			'Drop notes here for things you use often: shell snippets, project' \
-			'conventions, command incantations, API quirks — anything you would' \
-			'otherwise re-explain to the agent.' \
+			'A greppable doc store the agent consults across every project.' \
 			'' \
-			'Cricket greps this directory (when not run with --confine), so a' \
-			'request like "deploy the way I usually do" can find your note here' \
-			'instead of asking you. One topic per file keeps grep results sharp.' \
+			'Put two kinds of things here:' \
+			'  - Personal notes: shell snippets, deploy steps, conventions you' \
+			'    keep re-explaining.' \
+			'  - Vendored library/API docs: text source the model may not know or' \
+			'    has stale knowledge of (e.g. the SDL3 wiki, Godot doc/classes/*.xml,' \
+			'    a library README/headers). Then "how do I X in SDL3?" is answered' \
+			'    from here, not a guess.' \
+			'' \
+			'Cricket greps this directory (when not run with --confine). For large' \
+			'doc sets use subfolders (sdl3/, godot4/) and one topic per file so grep' \
+			'results stay sharp. Grep reads UTF-8 text only — vendor source, not PDFs.' \
 			> "$(DOCSDIR)/README.md"; \
 		echo "seeded $(DOCSDIR)/README.md"; \
 	fi

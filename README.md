@@ -37,8 +37,8 @@ make dist          # build release + install onto your PATH
 
 `make dist` (alias `make install`) builds the release binary, installs it to
 `~/.local/bin/cricket`, symlinks the `cricket-run` wrapper next to it, and
-creates a personal docs directory at `~/.cricket/docs` (see
-[Personal docs](#personal-docs)). Override the location with `PREFIX` or
+creates a reference-docs directory at `~/.cricket/docs` (see
+[Reference docs](#reference-docs)). Override the location with `PREFIX` or
 `BINDIR`:
 
 ```bash
@@ -190,19 +190,35 @@ the file is capped so it can't dominate the prompt budget.
 - Keep functions small; match the surrounding style.
 ```
 
-### Personal docs
+### Reference docs
 
-`make dist` creates `~/.cricket/docs` (honors `CRICKET_HOME`) — a place for
-notes that follow *you* across every project, rather than living in one repo:
-shell snippets, the way you like to deploy, API quirks, command incantations.
+`make dist` creates `~/.cricket/docs` (honors `CRICKET_HOME`) — a greppable doc
+store that follows *you* across every project instead of living in one repo. Two
+things belong here:
 
-When that directory exists and is non-empty, Cricket tells the model about it,
-so a request like *"deploy the way I usually do"* makes the agent `grep` your
-notes instead of asking you. Keep one topic per file so grep results stay sharp.
+- **Personal notes**: shell snippets, the way you like to deploy, command
+  incantations, conventions you keep re-explaining.
+- **Vendored library/API docs**: drop in the text source of references the model
+  may not know well or have stale knowledge of — the SDL3 wiki, Godot's
+  `doc/classes/*.xml`, a library's `.md`/`.rst`/headers. Now *"how do I create a
+  window in SDL3?"* is answered from your local copy, not a guess.
 
-This is suppressed under `--confine` (and therefore in `cricket-run`): a session
-locked to someone else's folder can't reach — and shouldn't be told about —
-your personal docs.
+When the directory exists and is non-empty, Cricket advertises a dedicated
+`search_docs` tool (and tells the model to reach for it first) so a request like
+*"find the SDL haptic API"* searches your local copy before falling back on
+training knowledge, the system, or the web. A plain system-prompt hint wasn't
+enough — cheap models ignore "grep your docs" prose and reach for `find`/`curl`;
+a first-class, purpose-named tool is what they actually pick.
+
+Practical notes:
+
+- Grep reads files as UTF-8 text — great for `.md`/`.rst`/`.txt`/`.h`/`.xml`,
+  not PDFs or binaries. Vendor the text source, not rendered output.
+- It's recursive and reads every file on a *miss*, so for large doc sets use
+  subfolders (`docs/sdl3/`, `docs/godot4/`) and keep one topic per file; the
+  agent can then grep just the relevant subtree.
+- Suppressed under `--confine` (and therefore in `cricket-run`): a session locked
+  to someone else's folder can't reach — and isn't told about — your docs.
 
 ## Interactive mode
 
@@ -316,6 +332,7 @@ also available for explicit calls.
 | `write_file` | Write/overwrite a whole file (destructive) | path, content, overwrite |
 | `list_files` | List directory contents | path, recursive, pattern |
 | `delete_file` | Delete a file (destructive) | path |
+| `search_docs` | Search your vendored reference docs in `~/.cricket/docs` (case-insensitive). Only advertised when that dir is non-empty and not `--confine`d. | query, subdir, max_matches |
 | `grep` | Search for a regex pattern | pattern, path, max_matches, recursive, case_sensitive, include, exclude |
 | `bash` | Run a shell command (destructive) | command, timeout, cwd |
 | `smoke_run` | Run a program to catch runtime/startup errors (non-zero exit = fail; still running after the timeout = pass) | command, timeout, cwd |
@@ -358,6 +375,7 @@ cricket/
         ├── file_tools.rs
         ├── shell_tools.rs
         ├── grep_tools.rs
+        ├── docs_tools.rs   # search_docs: grep ~/.cricket/docs
         └── git_tools.rs
 ```
 
