@@ -1,8 +1,9 @@
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use std::collections::HashMap;
-use std::io::Read;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
+use std::time::Duration;
+use tokio::process::Command;
 
 use serde_json::{json, Value};
 use super::{truncate_output, Tool};
@@ -11,6 +12,10 @@ use super::{truncate_output, Tool};
 /// commands can emit huge output (test runs, `cat` of a big file); without a
 /// cap that output is re-sent on every subsequent tool iteration.
 const MAX_SHELL_OUTPUT_CHARS: usize = 12_000;
+
+/// Hard ceiling on a command's timeout in seconds, so a runaway value the model
+/// supplies still can't hang the agent indefinitely.
+const MAX_TIMEOUT_SECS: u64 = 600;
 
 /// Tool for executing shell commands
 #[derive(Debug, Clone)]
@@ -67,8 +72,14 @@ impl Tool for ShellTool {
     }
 }
 
-/// Execute a shell command using blocking I/O (simplified approach)
-pub async fn execute_command(command: &str, _timeout: u64, cwd: Option<&str>) -> Result<String> {
+/// Execute a shell command, enforcing a wall-clock timeout.
+///
+/// The child is spawned with `kill_on_drop`, so if the timeout elapses the
+/// future is dropped and the process (and its `sh -c` subtree) is killed rather
+/// than left to hang the agent forever.
+pub async fn execute_command(command: &str, timeout: u64, cwd: Option<&str>) -> Result<String> {
+    let timeout = timeout.clamp(1, MAX_TIMEOUT_SECS);
+
     let mut cmd = if cfg!(windows) {
         let mut cmd = Command::new("cmd");
         cmd.arg("/C").arg(command);
@@ -84,57 +95,52 @@ pub async fn execute_command(command: &str, _timeout: u64, cwd: Option<&str>) ->
         cmd.current_dir(dir);
     }
 
-    let mut child = cmd
+    let child = cmd
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
+        .kill_on_drop(true)
         .spawn()
         .with_context(|| format!("Failed to spawn command: {}", command))?;
 
-    let mut stdout_buf = vec![];
-    let mut stderr_buf = vec![];
+    let output = match tokio::time::timeout(
+        Duration::from_secs(timeout),
+        child.wait_with_output(),
+    )
+    .await
+    {
+        // Completed within the timeout.
+        Ok(result) => result.with_context(|| format!("Failed to run command: {}", command))?,
+        // Timed out: the dropped future kills the child via kill_on_drop.
+        Err(_elapsed) => {
+            return Ok(format!(
+                "Command timed out after {}s and was killed: {}\n\
+                 (Increase the timeout, or run long-lived processes in the background.)",
+                timeout, command
+            ));
+        }
+    };
 
-    // Read stdout
-    if let Some(stdout) = child.stdout.take() {
-        let mut stdout_file = stdout;
-        stdout_file
-            .read_to_end(&mut stdout_buf)
-            .context("Failed to read stdout")?;
-    }
+    let stdout_str = String::from_utf8_lossy(&output.stdout).to_string();
+    let stderr_str = String::from_utf8_lossy(&output.stderr).to_string();
+    let exit_code = output.status.code().unwrap_or(-1);
 
-    // Read stderr
-    if let Some(stderr) = child.stderr.take() {
-        let mut stderr_file = stderr;
-        stderr_file
-            .read_to_end(&mut stderr_buf)
-            .context("Failed to read stderr")?;
-    }
-
-    let status = child
-        .wait()
-        .with_context(|| format!("Failed to wait for command: {}", command))?;
-
-    let stdout_str = String::from_utf8_lossy(&stdout_buf).to_string();
-    let stderr_str = String::from_utf8_lossy(&stderr_buf).to_string();
-
-    let exit_code = status.code().unwrap_or(-1);
-
-    let mut output = String::new();
+    let mut combined = String::new();
     if !stdout_str.is_empty() {
-        output.push_str(&stdout_str);
+        combined.push_str(&stdout_str);
     }
     if !stderr_str.is_empty() {
-        if !output.is_empty() {
-            output.push_str("\n");
+        if !combined.is_empty() {
+            combined.push('\n');
         }
-        output.push_str(&stderr_str);
+        combined.push_str(&stderr_str);
     }
 
-    let output = truncate_output(&output, MAX_SHELL_OUTPUT_CHARS);
+    let combined = truncate_output(&combined, MAX_SHELL_OUTPUT_CHARS);
 
     if exit_code != 0 {
-        Ok(format!("Command exited with code {}:\n{}", exit_code, output))
+        Ok(format!("Command exited with code {}:\n{}", exit_code, combined))
     } else {
-        Ok(output)
+        Ok(combined)
     }
 }
 
@@ -150,5 +156,20 @@ mod tests {
             .unwrap();
         assert!(result.chars().count() <= MAX_SHELL_OUTPUT_CHARS + 200);
         assert!(result.contains("characters truncated"));
+    }
+
+    #[tokio::test]
+    async fn slow_command_is_killed_at_timeout() {
+        let start = std::time::Instant::now();
+        let result = execute_command("sleep 30", 1, None).await.unwrap();
+        // Must return promptly (well before the 30s sleep) and report the timeout.
+        assert!(start.elapsed().as_secs() < 10, "command was not interrupted");
+        assert!(result.contains("timed out"));
+    }
+
+    #[tokio::test]
+    async fn fast_command_returns_output() {
+        let result = execute_command("echo hello", 5, None).await.unwrap();
+        assert!(result.contains("hello"));
     }
 }

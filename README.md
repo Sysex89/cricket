@@ -12,7 +12,14 @@ models (Mistral, local Ollama) without giving up core agent features.
   fallback parser** that recovers tool calls emitted inline by smaller
   open-weights models (so cheap models keep working).
 - **Streaming output** by default, so responses appear as they are generated.
-- **Tools**: read/write/list/delete files, grep search, shell commands, and git.
+- **Tools**: read/edit/write/list/delete files, grep search, shell commands, and
+  git. `edit_file` does targeted find-and-replace so the model doesn't rewrite a
+  whole file to change one line.
+- **Project instructions**: a `CRICKET.md` (or `AGENTS.md`) at the project root is
+  folded into the system prompt automatically.
+- **Build-artifact aware**: recursive `grep`/`list_files` skip `.git`, `target`,
+  `node_modules`, and similar directories.
+- **Bounded shell**: `bash` enforces a real timeout and kills runaway commands.
 - **Approval prompts** before destructive actions (write, delete, shell).
 - **Sessions**: conversations auto-save to disk and can be resumed.
 - **Automatic compaction**: long histories are summarized instead of silently
@@ -116,6 +123,20 @@ Options:
 - `LLM_API_URL` — custom API endpoint URL.
 - `CRICKET_HOME` — base directory for Cricket data (default: `~/.cricket`).
 
+### Project instructions
+
+If a `CRICKET.md` file exists at the root of the codebase, its contents are
+appended to the system prompt on every turn — use it for project-specific
+conventions, the build/test commands, or anything you'd otherwise have to repeat.
+`AGENTS.md` and `.cricket.md` are accepted as fallbacks (first match wins), and
+the file is capped so it can't dominate the prompt budget.
+
+```markdown
+<!-- CRICKET.md -->
+- Run `cargo test` before declaring a task done.
+- Keep functions small; match the surrounding style.
+```
+
 ## Interactive mode
 
 ```bash
@@ -195,7 +216,8 @@ also available for explicit calls.
 | Tool | Description | Key parameters |
 |------|-------------|----------------|
 | `read_file` | Read file content | path, offset, limit |
-| `write_file` | Write to a file (destructive) | path, content, overwrite |
+| `edit_file` | Find-and-replace an exact snippet in a file (destructive) | path, old_string, new_string, replace_all |
+| `write_file` | Write/overwrite a whole file (destructive) | path, content, overwrite |
 | `list_files` | List directory contents | path, recursive, pattern |
 | `delete_file` | Delete a file (destructive) | path |
 | `grep` | Search for a regex pattern | pattern, path, max_matches, recursive, case_sensitive, include, exclude |

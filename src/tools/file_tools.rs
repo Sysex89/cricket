@@ -124,6 +124,71 @@ impl Tool for WriteFileTool {
     }
 }
 
+/// Tool for making a targeted, in-place edit to an existing file.
+#[derive(Debug, Clone)]
+pub struct EditFileTool;
+
+#[async_trait]
+impl Tool for EditFileTool {
+    fn name(&self) -> &str {
+        "edit_file"
+    }
+
+    fn description(&self) -> &str {
+        "Replace an exact snippet of text in an existing file. Prefer this over \
+         write_file for changes to a file you have already read — it is cheaper \
+         and safer than rewriting the whole file."
+    }
+
+    fn parameters(&self) -> &str {
+        r#"{"path": "string (required) - Path to the file", "old_string": "string (required) - Exact text to find (include surrounding context so it is unique)", "new_string": "string (required) - Replacement text", "replace_all": "boolean (optional, default: false) - Replace every occurrence"}"#
+    }
+
+    fn input_schema(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "Path to the file to edit"},
+                "old_string": {"type": "string", "description": "Exact text to find. Include enough surrounding lines to be unique unless replace_all is set."},
+                "new_string": {"type": "string", "description": "Text to replace it with"},
+                "replace_all": {"type": "boolean", "description": "Replace every occurrence instead of requiring a single unique match"}
+            },
+            "required": ["path", "old_string", "new_string"]
+        })
+    }
+
+    fn is_destructive(&self) -> bool {
+        true
+    }
+
+    async fn execute(&self, args: HashMap<String, Value>) -> Result<String> {
+        let path = args
+            .get("path")
+            .ok_or_else(|| anyhow::anyhow!("Missing required parameter: path"))?
+            .as_str()
+            .ok_or_else(|| anyhow::anyhow!("Parameter 'path' must be a string"))?;
+
+        let old_string = args
+            .get("old_string")
+            .ok_or_else(|| anyhow::anyhow!("Missing required parameter: old_string"))?
+            .as_str()
+            .ok_or_else(|| anyhow::anyhow!("Parameter 'old_string' must be a string"))?;
+
+        let new_string = args
+            .get("new_string")
+            .ok_or_else(|| anyhow::anyhow!("Missing required parameter: new_string"))?
+            .as_str()
+            .ok_or_else(|| anyhow::anyhow!("Parameter 'new_string' must be a string"))?;
+
+        let replace_all = args
+            .get("replace_all")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+
+        edit_file(path, old_string, new_string, replace_all).await
+    }
+}
+
 /// Tool for listing files in a directory
 #[derive(Debug, Clone)]
 pub struct ListFilesTool;
@@ -302,6 +367,74 @@ pub async fn write_file(path: &str, content: &str, overwrite: bool) -> Result<St
     Ok(format!("Successfully wrote {} bytes to {}", content.len(), path.display()))
 }
 
+/// Apply a find-and-replace edit to an existing file.
+///
+/// By default the match must be unique: this protects against an ambiguous
+/// `old_string` silently rewriting the wrong location. Pass `replace_all` to
+/// change every occurrence.
+pub async fn edit_file(
+    path: &str,
+    old_string: &str,
+    new_string: &str,
+    replace_all: bool,
+) -> Result<String> {
+    let path = PathBuf::from(path);
+
+    if !path.exists() {
+        return Err(anyhow::anyhow!("File not found: {}", path.display()));
+    }
+    if !path.is_file() {
+        return Err(anyhow::anyhow!("Path is not a file: {}", path.display()));
+    }
+    if old_string.is_empty() {
+        return Err(anyhow::anyhow!(
+            "old_string must not be empty. To create a file, use write_file."
+        ));
+    }
+    if old_string == new_string {
+        return Err(anyhow::anyhow!(
+            "old_string and new_string are identical; nothing to change."
+        ));
+    }
+
+    let content = fs::read_to_string(&path)
+        .with_context(|| format!("Failed to read file: {}", path.display()))?;
+
+    let count = content.matches(old_string).count();
+    if count == 0 {
+        return Err(anyhow::anyhow!(
+            "old_string not found in {}. It must match the file exactly, \
+             including whitespace and indentation.",
+            path.display()
+        ));
+    }
+
+    let updated = if replace_all {
+        content.replace(old_string, new_string)
+    } else {
+        if count > 1 {
+            return Err(anyhow::anyhow!(
+                "old_string is not unique in {} ({} matches). Add surrounding \
+                 lines to make it unique, or set replace_all=true.",
+                path.display(),
+                count
+            ));
+        }
+        content.replacen(old_string, new_string, 1)
+    };
+
+    fs::write(&path, &updated)
+        .with_context(|| format!("Failed to write file: {}", path.display()))?;
+
+    let plural = if count == 1 { "" } else { "s" };
+    Ok(format!(
+        "Edited {} ({} replacement{}).",
+        path.display(),
+        count,
+        plural
+    ))
+}
+
 /// List files in a directory
 pub async fn list_files(path: &str, recursive: bool, pattern: Option<&str>) -> Result<String> {
     let path = PathBuf::from(path);
@@ -378,12 +511,20 @@ fn list_files_recursive(
 
         let indent = "  ".repeat(depth);
         let prefix = if path.is_dir() { "📁 " } else { "📄 " };
-        output.push_str(&format!("{}{}{}\n", indent, prefix, name));
 
         if path.is_dir() {
+            // Show build/dependency dirs but don't descend into them — recursing
+            // would bury real files and waste tokens.
+            if super::is_ignored_dir(&name) {
+                output.push_str(&format!("{}{}{}/ (not expanded)\n", indent, prefix, name));
+                continue;
+            }
+            output.push_str(&format!("{}{}{}\n", indent, prefix, name));
             if let Err(e) = list_files_recursive(&path, output, pattern, depth + 1) {
                 output.push_str(&format!("{}Error reading {}: {}\n", indent, name, e));
             }
+        } else {
+            output.push_str(&format!("{}{}{}\n", indent, prefix, name));
         }
     }
 
@@ -541,8 +682,71 @@ mod tests {
         let recursive = list_files(p, true, None).await.unwrap();
         assert!(recursive.contains("gamma.rs"));
 
+        // Build/dependency dirs are shown but not expanded.
+        fs::create_dir_all(dir.join("node_modules/pkg")).unwrap();
+        write_file(dir.join("node_modules/pkg/index.js").to_str().unwrap(), "x", false)
+            .await
+            .unwrap();
+        let with_ignored = list_files(p, true, None).await.unwrap();
+        assert!(with_ignored.contains("node_modules") && with_ignored.contains("not expanded"));
+        assert!(!with_ignored.contains("index.js"));
+
         let filtered = list_files(p, false, Some(".rs")).await.unwrap();
         assert!(filtered.contains("alpha.rs") && !filtered.contains("beta.txt"));
+
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn edit_file_replaces_unique_match() {
+        let dir = temp_dir("edit");
+        let file = dir.join("code.rs");
+        let p = file.to_str().unwrap();
+        write_file(p, "fn main() {\n    let x = 1;\n}\n", false).await.unwrap();
+
+        let msg = edit_file(p, "let x = 1;", "let x = 42;", false).await.unwrap();
+        assert!(msg.contains("1 replacement"));
+
+        let out = read_file(p, 0, None).await.unwrap();
+        assert!(out.contains("let x = 42;") && !out.contains("let x = 1;"));
+
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn edit_file_requires_unique_match_unless_replace_all() {
+        let dir = temp_dir("edit-ambig");
+        let file = dir.join("dup.txt");
+        let p = file.to_str().unwrap();
+        write_file(p, "a\na\na\n", false).await.unwrap();
+
+        // Ambiguous match is rejected.
+        let err = edit_file(p, "a", "b", false).await.unwrap_err().to_string();
+        assert!(err.contains("not unique") && err.contains("3 matches"));
+
+        // replace_all rewrites every occurrence.
+        let msg = edit_file(p, "a", "b", true).await.unwrap();
+        assert!(msg.contains("3 replacement"));
+        let body = fs::read_to_string(&file).unwrap();
+        assert_eq!(body, "b\nb\nb\n");
+
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn edit_file_reports_missing_and_identical_strings() {
+        let dir = temp_dir("edit-miss");
+        let file = dir.join("f.txt");
+        let p = file.to_str().unwrap();
+        write_file(p, "hello world", false).await.unwrap();
+
+        assert!(edit_file(p, "goodbye", "hi", false).await.is_err());
+        assert!(edit_file(p, "hello", "hello", false).await.is_err());
+        assert!(edit_file(p, "", "x", false).await.is_err());
+        // Editing a nonexistent file errors rather than creating it.
+        assert!(edit_file(dir.join("nope.txt").to_str().unwrap(), "a", "b", false)
+            .await
+            .is_err());
 
         fs::remove_dir_all(&dir).ok();
     }

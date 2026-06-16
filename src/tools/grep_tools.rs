@@ -244,10 +244,10 @@ fn collect_files(
         let entry = entry?;
         let path = entry.path();
 
-        // Skip hidden files and directories
+        // Skip hidden files/directories and well-known build/dependency dirs.
         if let Some(name_os) = path.file_name() {
             if let Some(name) = name_os.to_str() {
-                if name.starts_with('.') {
+                if name.starts_with('.') || (path.is_dir() && super::is_ignored_dir(name)) {
                     continue;
                 }
             }
@@ -307,6 +307,21 @@ mod tests {
             .unwrap();
         assert!(out.contains("a.rs:2"));
         assert!(out.contains("c.rs:1"));
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn build_dirs_are_not_searched() {
+        let dir = fixture();
+        // A match buried in target/ must be skipped during a recursive search.
+        fs::create_dir_all(dir.join("target")).unwrap();
+        fs::write(dir.join("target/generated.rs"), "// TODO in build output\n").unwrap();
+
+        let out = grep_search("TODO", dir.to_str().unwrap(), 50, true, true, None, None)
+            .await
+            .unwrap();
+        assert!(out.contains("a.rs"));
+        assert!(!out.contains("generated.rs"), "should not search target/");
         fs::remove_dir_all(&dir).ok();
     }
 
