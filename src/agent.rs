@@ -7,6 +7,7 @@ use std::sync::Arc;
 use crate::config::Config;
 use crate::llm::providers::LLMProvider;
 use crate::llm::{Conversation, Message, RequestBuilder, StdoutSink, ToolCall, Usage};
+use crate::router::{ModelRouter, TaskKind};
 use crate::session::{self, Session};
 use crate::tools::parse_tool_call;
 use crate::tools::ToolRegistry;
@@ -57,6 +58,8 @@ pub struct Agent {
     keep_recent: usize,
     /// Read-only planning mode: destructive tools are blocked
     plan_mode: bool,
+    /// Routes tasks to models (main vs. light)
+    router: ModelRouter,
 }
 
 impl Agent {
@@ -66,6 +69,11 @@ impl Agent {
         Self::register_default_tools(&mut tool_registry);
 
         let session = Session::new(&config.model);
+        let router = ModelRouter::new(
+            config.provider,
+            config.model.clone(),
+            config.light_model.clone(),
+        );
 
         Ok(Agent {
             config: config.clone(),
@@ -82,6 +90,7 @@ impl Agent {
             compact_threshold: 6000,
             keep_recent: 8,
             plan_mode: false,
+            router,
         })
     }
 
@@ -218,7 +227,7 @@ impl Agent {
             self.maybe_compact().await;
 
             let request = RequestBuilder::new()
-                .with_model(&self.config.model)
+                .with_model(self.router.model_for(TaskKind::Reasoning))
                 .with_max_tokens(self.config.max_tokens)
                 .with_temperature(self.config.temperature)
                 .with_stream(false)
@@ -421,7 +430,11 @@ impl Agent {
         ));
         rebuilt.extend(recent);
         self.conversation.set_messages(rebuilt);
-        info!("Compacted conversation: summarized {} earlier messages", older.len());
+        info!(
+            "Compacted conversation: summarized {} earlier messages with {}",
+            older.len(),
+            self.router.model_for(TaskKind::Light)
+        );
     }
 
     /// Ask the model for a concise summary of a slice of older messages.
@@ -437,7 +450,7 @@ impl Agent {
         }
 
         let request = RequestBuilder::new()
-            .with_model(self.config.summary_model())
+            .with_model(self.router.model_for(TaskKind::Light))
             .with_max_tokens(512)
             .with_temperature(0.3)
             .with_stream(false)
