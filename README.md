@@ -88,7 +88,8 @@ Options:
       --provider <PROVIDER>   LLM provider [default: mistral]
                               [possible values: mistral, openai, anthropic, ollama]
       --model <MODEL>         Model to use [default: mistral-small-latest]
-      --summary-model <MODEL> Cheaper model for internal summarization
+      --light-model <MODEL>   Smaller model for light tasks like compaction
+                              (default on Mistral: ministral-3b-2512)
   -a, --api-key <API_KEY>     API key for the provider [env: LLM_API_KEY]
       --api-url <API_URL>     Override the provider endpoint [env: LLM_API_URL]
       --max-tokens <N>        Max tokens in a response [default: 4096]
@@ -162,6 +163,15 @@ outputs are the main token cost. Cricket bounds them: `read_file` returns at mos
 with a marker. Per-call and per-session token usage is logged (use `-v` for
 detail). For compaction, point `--summary-model` at a cheaper model so
 summarizing old history costs almost nothing.
+
+### Model routing
+
+Cricket routes work to two model tiers: the main `--model` handles reasoning and
+tool use, while a smaller `--light-model` handles auxiliary tasks such as
+compaction summaries. On Mistral the light tier defaults to `ministral-3b-2512`
+(a small, cheap model that still supports function calling); on other providers
+it falls back to the main model unless you set `--light-model` explicitly. As
+more lightweight functionality is added, it will route through the same tier.
 
 ## Safety / approvals
 

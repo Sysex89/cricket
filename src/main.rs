@@ -9,6 +9,7 @@ use std::path::PathBuf;
 mod agent;
 mod config;
 mod llm;
+mod router;
 mod session;
 mod tools;
 
@@ -34,9 +35,10 @@ struct Args {
     #[arg(long, default_value = "mistral-small-latest")]
     model: String,
 
-    /// Cheaper model used for internal summarization/compaction
-    #[arg(long)]
-    summary_model: Option<String>,
+    /// Smaller model for light tasks like compaction summaries
+    /// (default: ministral-3b-2512 on Mistral)
+    #[arg(long, alias = "summary-model")]
+    light_model: Option<String>,
 
     /// API key for the LLM provider
     #[arg(short, long, env = "LLM_API_KEY")]
@@ -164,7 +166,7 @@ async fn main() -> Result<()> {
         codebase_path: args.path.clone().unwrap_or_else(|| PathBuf::from(".")),
         provider: args.provider,
         model: args.model.clone(),
-        summary_model: args.summary_model.clone(),
+        light_model: args.light_model.clone(),
         api_key: args.api_key.clone(),
         api_url: args.api_url.clone(),
         max_tokens: args.max_tokens,
