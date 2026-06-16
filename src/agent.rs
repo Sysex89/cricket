@@ -27,6 +27,18 @@ const ADVERTISED_TOOLS: &[&str] = &[
     "git",
 ];
 
+/// System prompt for the optional reprompt step. Deliberately *scope-preserving*:
+/// it sharpens a terse request without inflating it into a bigger project (which,
+/// empirically, is what an unconstrained "expand into a detailed spec" does).
+const REPROMPT_SYSTEM: &str = "You rewrite a user's coding request into one precise \
+task statement for a coding agent. Rules: PRESERVE the original scope — do NOT add \
+features, files, libraries, configuration, or complexity the user did not ask for, and \
+prefer the smallest solution that satisfies the request. Resolve obvious ambiguity with \
+minimal, conventional defaults and state them briefly. Give a few concrete, testable \
+acceptance criteria. End with 'Verify it runs before finishing.' Output ONLY the \
+rewritten task statement — no preamble, no code, no markdown headings. Keep it to a \
+short paragraph.";
+
 /// Appended to the system prompt when the shell is available, nudging the model
 /// to verify that code actually runs rather than merely compiles.
 const SMOKE_RUN_HINT: &str = "\n\nAfter writing or editing code that can run, \
@@ -76,6 +88,9 @@ pub struct Agent {
     confine: bool,
     /// Whether the `bash` and freeform `git` tools are usable this session.
     allow_shell: bool,
+    /// Rewrite a terse first request into a tighter, scope-preserving task
+    /// statement before the agent acts on it.
+    reprompt: bool,
     /// Routes tasks to models (main vs. light)
     router: ModelRouter,
 }
@@ -111,6 +126,7 @@ impl Agent {
             force_first_tool: true,
             confine: false,
             allow_shell: true,
+            reprompt: false,
             router,
         })
     }
@@ -163,6 +179,11 @@ impl Agent {
     /// Allow or forbid the `bash` and freeform `git` tools.
     pub fn set_allow_shell(&mut self, allow: bool) {
         self.allow_shell = allow;
+    }
+
+    /// Rewrite a terse first request into a tighter task statement before acting.
+    pub fn set_reprompt(&mut self, enabled: bool) {
+        self.reprompt = enabled;
     }
 
     /// Tools advertised to the model this session, dropping the shell and
@@ -260,6 +281,29 @@ impl Agent {
     /// tools it requests, feed the results back, and repeat until it produces a
     /// final answer or we hit the iteration cap.
     async fn run_turn_inner(&mut self, input: &str) -> Result<String> {
+        // Optionally sharpen a terse first request before acting on it. Only on
+        // the first turn ("in the beginning") and never destructively — it's one
+        // text-only model call that rewrites the request.
+        let input_owned: String = if self.reprompt && self.conversation.get_messages().is_empty() {
+            match self.reprompt_request(input).await {
+                Ok(r) if !r.trim().is_empty() => {
+                    let r = r.trim().to_string();
+                    println!("\n── reprompt ──────────────────────────────");
+                    println!("{}", r);
+                    println!("──────────────────────────────────────────\n");
+                    r
+                }
+                Ok(_) => input.to_string(),
+                Err(e) => {
+                    log::warn!("Reprompt skipped: {}", e);
+                    input.to_string()
+                }
+            }
+        } else {
+            input.to_string()
+        };
+        let input = input_owned.as_str();
+
         self.conversation.add_message("user", input);
 
         let mut system_prompt = self.config.get_system_prompt();
@@ -541,6 +585,27 @@ impl Agent {
             older.len(),
             self.router.model_for(TaskKind::Light)
         );
+    }
+
+    /// Rewrite a terse user request into a tighter, scope-preserving task
+    /// statement. One model call, no tools; used only when `--reprompt` is set.
+    async fn reprompt_request(&mut self, input: &str) -> Result<String> {
+        let request = RequestBuilder::new()
+            .with_model(self.router.model_for(TaskKind::Reasoning))
+            .with_max_tokens(600)
+            .with_temperature(0.2)
+            .with_stream(false)
+            .add_system_message(REPROMPT_SYSTEM)
+            .add_user_message(input)
+            .build();
+
+        let response = self
+            .llm_provider
+            .chat(request)
+            .await
+            .context("Failed to reprompt the request")?;
+        self.record_usage(&response.usage);
+        Ok(response.content)
     }
 
     /// Ask the model for a concise summary of a slice of older messages.

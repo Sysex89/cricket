@@ -91,6 +91,18 @@ the codebase it already has access to before answering. The default sampling
 temperature is low (0.2) for the same reason: consistent tool-use decisions.
 Disable the forced first call with `--no-force-first-tool`.
 
+### Reprompting (`--reprompt`)
+
+With `--reprompt`, Cricket makes one extra model call on the first turn to rewrite
+a terse request into a tighter task statement — adding sensible defaults and
+testable acceptance criteria — and prints it before acting. It is deliberately
+**scope-preserving**: it sharpens intent without inventing features or files. (An
+unconstrained "expand into a full spec" reprompt does the opposite — it balloons a
+"small game" into a multi-module project — which is why this is opt-in and
+constrained.) Example: `minesweeper in python3 with tkinter` becomes "Write a
+Python 3 Minesweeper game using Tkinter with a 9x9 grid, 10 mines… and display a
+win/lose message when the game ends."
+
 ## Configuration
 
 ### Command Line Options
@@ -120,6 +132,7 @@ Options:
       --no-force-first-tool   Don't force a tool call on the first turn
       --confine               Restrict all tool file access to the -p directory
       --no-shell              Disable the bash, smoke_run, and freeform git tools
+      --reprompt              Sharpen a terse first request before acting on it
       --list-tools            List available tools and exit
   -v, --verbose               Enable verbose logging
   -i, --interactive           Start in interactive mode (default)

@@ -122,6 +122,11 @@ struct Args {
     #[arg(long)]
     no_shell: bool,
 
+    /// Rewrite a terse first request into a tighter, scope-preserving task
+    /// statement (printed for you to see) before the agent acts on it.
+    #[arg(long)]
+    reprompt: bool,
+
     /// List available tools and exit
     #[arg(long)]
     list_tools: bool,
@@ -215,6 +220,7 @@ async fn main() -> Result<()> {
     agent.set_force_first_tool(!args.no_force_first_tool);
     agent.set_confine(args.confine);
     agent.set_allow_shell(!args.no_shell);
+    agent.set_reprompt(args.reprompt);
 
     // List sessions and exit if requested
     if args.list_sessions {
