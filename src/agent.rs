@@ -63,6 +63,11 @@ pub struct Agent {
     /// models from hedging ("which project do you mean?") instead of inspecting
     /// the codebase they already have access to.
     force_first_tool: bool,
+    /// Confine all tool file access to `config.codebase_path`. Paths resolving
+    /// outside it are rejected; bash/git default their cwd to it.
+    confine: bool,
+    /// Whether the `bash` and freeform `git` tools are usable this session.
+    allow_shell: bool,
     /// Routes tasks to models (main vs. light)
     router: ModelRouter,
 }
@@ -96,6 +101,8 @@ impl Agent {
             keep_recent: 8,
             plan_mode: false,
             force_first_tool: true,
+            confine: false,
+            allow_shell: true,
             router,
         })
     }
@@ -138,6 +145,26 @@ impl Agent {
     /// Force a tool call on the first model turn of each request.
     pub fn set_force_first_tool(&mut self, enabled: bool) {
         self.force_first_tool = enabled;
+    }
+
+    /// Confine all tool file access to the codebase directory.
+    pub fn set_confine(&mut self, enabled: bool) {
+        self.confine = enabled;
+    }
+
+    /// Allow or forbid the `bash` and freeform `git` tools.
+    pub fn set_allow_shell(&mut self, allow: bool) {
+        self.allow_shell = allow;
+    }
+
+    /// Tools advertised to the model this session, dropping the shell and
+    /// freeform git when they are disabled so the model doesn't try to use them.
+    fn advertised_tools(&self) -> Vec<&'static str> {
+        ADVERTISED_TOOLS
+            .iter()
+            .copied()
+            .filter(|t| self.allow_shell || (*t != "bash" && *t != "git"))
+            .collect()
     }
 
     /// Whether the agent is currently in plan mode
@@ -231,7 +258,7 @@ impl Agent {
         if self.plan_mode {
             system_prompt.push_str(PLAN_MODE_SUFFIX);
         }
-        let tools = self.tool_registry.tool_specs(ADVERTISED_TOOLS);
+        let tools = self.tool_registry.tool_specs(&self.advertised_tools());
 
         for iteration in 0..self.max_iterations {
             // Summarize older history if the conversation has grown too large.
@@ -359,22 +386,56 @@ impl Agent {
         self.invoke_tool(&call.name, args).await
     }
 
-    /// Normalize paths and execute a tool against the registry.
+    /// Normalize paths, enforce confinement, and execute a tool.
     async fn invoke_tool(
         &mut self,
         tool_name: &str,
         args: HashMap<String, Value>,
     ) -> Result<String> {
+        use std::path::Path;
+
+        // Block the shell / freeform git when they are disabled. Returned as an
+        // error so the model sees it and can pick another approach.
+        if !self.allow_shell && (tool_name == "bash" || tool_name == "git") {
+            return Err(anyhow::anyhow!(
+                "'{}' is disabled in this session (--no-shell)",
+                tool_name
+            ));
+        }
+
         let mut args = args;
-        if let Some(path_val) = args.get_mut("path") {
-            if let Some(path_str) = path_val.as_str() {
-                let path = std::path::PathBuf::from(path_str);
-                if !path.is_absolute() {
-                    let absolute = self.config.codebase_path.join(path);
-                    if let Some(abs_str) = absolute.to_str() {
-                        *path_val = Value::String(abs_str.to_string());
-                    }
-                }
+        let root = self.config.codebase_path.clone();
+
+        // Resolve the `path` argument against the codebase root. Under
+        // confinement, a path that escapes the root is rejected outright;
+        // otherwise a relative path is just joined for convenience.
+        if let Some(path_str) = args.get("path").and_then(|v| v.as_str()) {
+            let path = std::path::PathBuf::from(path_str);
+            let resolved = if self.confine {
+                crate::sandbox::confine(&root, &path)
+                    .with_context(|| format!("{} blocked", tool_name))?
+            } else if path.is_absolute() {
+                path
+            } else {
+                root.join(path)
+            };
+            if let Some(s) = resolved.to_str() {
+                args.insert("path".to_string(), Value::String(s.to_string()));
+            }
+        }
+
+        // Under confinement, keep shell/git inside the root too: confine an
+        // explicit `cwd`, and default it to the root when none was given so
+        // commands never run in cricket's own launch directory.
+        if self.confine && (tool_name == "bash" || tool_name.starts_with("git")) {
+            let cwd = match args.get("cwd").and_then(|v| v.as_str()) {
+                Some(cwd) => crate::sandbox::confine(&root, Path::new(cwd))
+                    .with_context(|| format!("{} blocked", tool_name))?,
+                None => crate::sandbox::confine(&root, Path::new("."))
+                    .with_context(|| format!("{} blocked", tool_name))?,
+            };
+            if let Some(s) = cwd.to_str() {
+                args.insert("cwd".to_string(), Value::String(s.to_string()));
             }
         }
 

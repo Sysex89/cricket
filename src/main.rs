@@ -10,6 +10,7 @@ mod agent;
 mod config;
 mod llm;
 mod router;
+mod sandbox;
 mod session;
 mod tools;
 
@@ -110,6 +111,17 @@ struct Args {
     #[arg(long)]
     no_force_first_tool: bool,
 
+    /// Confine all tool file access to the codebase directory (-p). Paths that
+    /// resolve outside it (absolute, .., or via symlinks) are rejected, and
+    /// bash/git run with their working directory inside it.
+    #[arg(long)]
+    confine: bool,
+
+    /// Disable the shell (`bash`) and freeform `git` tools entirely. Combine
+    /// with --confine for exclusive access to a single directory.
+    #[arg(long)]
+    no_shell: bool,
+
     /// List available tools and exit
     #[arg(long)]
     list_tools: bool,
@@ -201,6 +213,8 @@ async fn main() -> Result<()> {
     agent.set_compaction(!args.no_compact);
     agent.set_plan_mode(args.plan);
     agent.set_force_first_tool(!args.no_force_first_tool);
+    agent.set_confine(args.confine);
+    agent.set_allow_shell(!args.no_shell);
 
     // List sessions and exit if requested
     if args.list_sessions {

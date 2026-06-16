@@ -118,6 +118,8 @@ Options:
       --no-save               Do not auto-save the session
       --no-compact            Disable automatic conversation compaction
       --no-force-first-tool   Don't force a tool call on the first turn
+      --confine               Restrict all tool file access to the -p directory
+      --no-shell              Disable the bash and freeform git tools
       --list-tools            List available tools and exit
   -v, --verbose               Enable verbose logging
   -i, --interactive           Start in interactive mode (default)
@@ -178,6 +180,35 @@ Commands available at the prompt:
 | `save` | Save the current session to disk |
 | `new` | Start a fresh session |
 | *anything else* | A natural-language request or an explicit `tool(...)` call |
+
+## Running against another folder
+
+To point Cricket at a project elsewhere while keeping your key in this repo, use
+the `scripts/cricket-run` wrapper:
+
+```bash
+scripts/cricket-run ~/code/myapp                          # confined to ~/code/myapp
+scripts/cricket-run ~/code/myapp -c "what is this about?"
+scripts/cricket-run ~/code/myapp --no-shell               # also block bash/git
+```
+
+The wrapper reads the key from this repo (`key.mistral`, or `$CRICKET_KEY_FILE`),
+passes it via `$LLM_API_KEY`, and launches `cricket --confine -p <folder>`. Symlink
+it onto your `PATH` to use it from anywhere:
+
+```bash
+ln -s "$(pwd)/scripts/cricket-run" ~/.local/bin/cricket-run
+```
+
+### Confinement (`--confine`)
+
+With `--confine`, every path a tool touches is resolved against the `-p`
+directory and **rejected if it escapes** — whether via an absolute path, `..`, or
+a symlink pointing out of the tree. `bash` and `git` also run with their working
+directory inside it. This is an in-process guard, so an arbitrary shell can still
+*read* outside the folder; for true exclusive access, add **`--no-shell`**, which
+removes the `bash` and freeform `git` tools entirely. The wrapper applies
+`--confine` by default; append `--no-shell` for a full lockdown.
 
 ## Sessions
 
@@ -267,10 +298,13 @@ local vLLM/llama.cpp server or a hosted open-weights gateway) to use it.
 ```
 cricket/
 ├── Cargo.toml
+├── scripts/
+│   └── cricket-run     # Wrapper: run against another folder, confined, repo key
 └── src/
     ├── main.rs          # CLI entry point and interactive REPL
     ├── config.rs        # Configuration, system prompt, provider headers
     ├── agent.rs         # Agent loop, tool dispatch, approvals, compaction
+    ├── sandbox.rs       # Path confinement for --confine
     ├── session.rs       # Session save/load/list
     ├── llm/
     │   ├── mod.rs       # Message/request/response types, conversation, sinks

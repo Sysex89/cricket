@@ -1,0 +1,70 @@
+#!/usr/bin/env bash
+#
+# cricket-run — run Cricket against another folder, with the API key sourced
+# from THIS repo and tool access confined to that folder.
+#
+# Usage:
+#   cricket-run <folder> [extra cricket args...]
+#
+# Examples:
+#   cricket-run ~/code/myapp                 # confined to ~/code/myapp
+#   cricket-run ~/code/myapp -c "what is this project about?"
+#   cricket-run ~/code/myapp --no-shell      # also block bash/git (true lockdown)
+#
+# The key is read from this repo's key file (key.mistral by default; override
+# with CRICKET_KEY_FILE) and passed via $LLM_API_KEY, because --confine prevents
+# the agent from reading anything outside the target folder — including the key.
+#
+# Install (optional): symlink onto your PATH, e.g.
+#   ln -s "$(pwd)/scripts/cricket-run" ~/.local/bin/cricket-run
+
+set -euo pipefail
+
+# Resolve this script's real location (following symlinks) to find the repo.
+source="${BASH_SOURCE[0]}"
+while [ -h "$source" ]; do
+  dir="$(cd -P "$(dirname "$source")" && pwd)"
+  source="$(readlink "$source")"
+  [[ "$source" != /* ]] && source="$dir/$source"
+done
+script_dir="$(cd -P "$(dirname "$source")" && pwd)"
+repo_dir="$(cd "$script_dir/.." && pwd)"
+
+if [ $# -lt 1 ]; then
+  echo "usage: cricket-run <folder> [extra cricket args...]" >&2
+  exit 2
+fi
+
+target="$1"
+shift
+
+if [ ! -d "$target" ]; then
+  echo "error: '$target' is not a directory" >&2
+  exit 2
+fi
+
+# Locate the built binary (prefer release).
+bin=""
+for candidate in "$repo_dir/target/release/cricket" "$repo_dir/target/debug/cricket"; do
+  if [ -x "$candidate" ]; then
+    bin="$candidate"
+    break
+  fi
+done
+if [ -z "$bin" ]; then
+  echo "error: cricket binary not found; build it first:" >&2
+  echo "       (cd '$repo_dir' && cargo build --release)" >&2
+  exit 1
+fi
+
+# Source the API key from this repo and hand it over via the environment.
+key_file="${CRICKET_KEY_FILE:-$repo_dir/key.mistral}"
+if [ -f "$key_file" ]; then
+  # Strip surrounding whitespace/newlines so the Authorization header is clean.
+  LLM_API_KEY="$(tr -d '[:space:]' < "$key_file")"
+  export LLM_API_KEY
+elif [ -z "${LLM_API_KEY:-}" ]; then
+  echo "warning: no key file at '$key_file' and \$LLM_API_KEY is unset" >&2
+fi
+
+exec "$bin" --confine -p "$target" "$@"
