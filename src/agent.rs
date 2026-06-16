@@ -7,6 +7,7 @@ use std::sync::Arc;
 use crate::config::Config;
 use crate::llm::providers::LLMProvider;
 use crate::llm::{Conversation, Message, RequestBuilder, StdoutSink, ToolCall, Usage};
+use crate::session::{self, Session};
 use crate::tools::parse_tool_call;
 use crate::tools::ToolRegistry;
 
@@ -37,6 +38,16 @@ pub struct Agent {
     stream: bool,
     /// Cumulative token usage across the session
     total_usage: Usage,
+    /// The session this agent is recording into
+    session: Session,
+    /// Persist the session to disk after each turn
+    auto_save: bool,
+    /// Summarize older history once it grows past `compact_threshold` tokens
+    compact_enabled: bool,
+    /// Estimated-token threshold that triggers compaction
+    compact_threshold: usize,
+    /// Number of most-recent messages kept verbatim during compaction
+    keep_recent: usize,
 }
 
 impl Agent {
@@ -45,15 +56,22 @@ impl Agent {
         let mut tool_registry = ToolRegistry::new();
         Self::register_default_tools(&mut tool_registry);
 
+        let session = Session::new(&config.model);
+
         Ok(Agent {
             config: config.clone(),
             tool_registry,
             llm_provider,
-            conversation: Conversation::new(50),
+            conversation: Conversation::new(200),
             max_iterations: 10,
             auto_approve: false,
             stream: false,
             total_usage: Usage::default(),
+            session,
+            auto_save: true,
+            compact_enabled: true,
+            compact_threshold: 6000,
+            keep_recent: 8,
         })
     }
 
@@ -75,6 +93,56 @@ impl Agent {
     /// Stream assistant text to stdout as it is generated
     pub fn set_stream(&mut self, stream: bool) {
         self.stream = stream;
+    }
+
+    /// Persist the session to disk after each turn
+    pub fn set_auto_save(&mut self, auto_save: bool) {
+        self.auto_save = auto_save;
+    }
+
+    /// Enable/disable automatic history compaction
+    pub fn set_compaction(&mut self, enabled: bool) {
+        self.compact_enabled = enabled;
+    }
+
+    /// The id of the current session
+    pub fn session_id(&self) -> &str {
+        &self.session.id
+    }
+
+    /// Resume a previously saved session, loading its messages.
+    pub fn resume(&mut self, session: Session) {
+        self.conversation.set_messages(session.messages.clone());
+        self.session = session;
+    }
+
+    /// Start a fresh session, clearing history.
+    pub fn new_session(&mut self) {
+        self.conversation.clear();
+        self.session = Session::new(&self.config.model);
+    }
+
+    /// Force-save the current session regardless of the auto-save setting.
+    pub fn save_session(&mut self) -> Result<std::path::PathBuf> {
+        self.sync_session();
+        self.session.save()
+    }
+
+    /// Copy the live conversation into the session record.
+    fn sync_session(&mut self) {
+        self.session.messages = self.conversation.get_messages();
+        self.session.updated_at = session::now_secs();
+    }
+
+    /// Persist after a turn if auto-save is on (failures are logged, not fatal).
+    fn persist(&mut self) {
+        if !self.auto_save {
+            return;
+        }
+        self.sync_session();
+        if let Err(e) = self.session.save() {
+            log::warn!("Failed to save session: {}", e);
+        }
     }
 
     /// List all available tools
@@ -100,16 +168,26 @@ impl Agent {
         self.run_turn(input).await
     }
 
+    /// Run one user turn and persist the session afterward.
+    pub async fn run_turn(&mut self, input: &str) -> Result<String> {
+        let result = self.run_turn_inner(input).await;
+        self.persist();
+        result
+    }
+
     /// Run one user turn through the agent loop: call the model, execute any
     /// tools it requests, feed the results back, and repeat until it produces a
     /// final answer or we hit the iteration cap.
-    pub async fn run_turn(&mut self, input: &str) -> Result<String> {
+    async fn run_turn_inner(&mut self, input: &str) -> Result<String> {
         self.conversation.add_message("user", input);
 
         let system_prompt = self.config.get_system_prompt();
         let tools = self.tool_registry.tool_specs(ADVERTISED_TOOLS);
 
         for _ in 0..self.max_iterations {
+            // Summarize older history if the conversation has grown too large.
+            self.maybe_compact().await;
+
             let request = RequestBuilder::new()
                 .with_model(&self.config.model)
                 .with_max_tokens(self.config.max_tokens)
@@ -258,6 +336,91 @@ impl Agent {
         }
     }
 
+    /// If the conversation has grown past the threshold, summarize the older
+    /// messages with the model and replace them with a single summary, keeping
+    /// the system prompt and the most recent messages intact. Failures are
+    /// logged and left non-fatal so a turn can still proceed.
+    async fn maybe_compact(&mut self) {
+        if !self.compact_enabled || self.conversation.estimated_tokens() < self.compact_threshold {
+            return;
+        }
+
+        let messages = self.conversation.get_messages();
+        let system: Vec<Message> = messages.iter().filter(|m| m.role == "system").cloned().collect();
+        let non_system: Vec<Message> =
+            messages.iter().filter(|m| m.role != "system").cloned().collect();
+
+        if non_system.len() <= self.keep_recent {
+            return;
+        }
+
+        let split = non_system.len() - self.keep_recent;
+        let older = &non_system[..split];
+
+        // Keep the recent tail, but don't let it start with an orphaned tool
+        // result (providers reject a tool message without its preceding call).
+        let mut recent = non_system[split..].to_vec();
+        while recent.first().map(|m| m.role == "tool").unwrap_or(false) {
+            recent.remove(0);
+        }
+
+        if older.len() < 2 {
+            return;
+        }
+
+        let summary = match self.summarize(older).await {
+            Ok(s) if !s.trim().is_empty() => s,
+            Ok(_) => return,
+            Err(e) => {
+                log::warn!("Compaction skipped: {}", e);
+                return;
+            }
+        };
+
+        let mut rebuilt = system;
+        rebuilt.push(Message::new(
+            "user",
+            &format!("[Summary of earlier conversation]\n{}", summary),
+        ));
+        rebuilt.extend(recent);
+        self.conversation.set_messages(rebuilt);
+        info!("Compacted conversation: summarized {} earlier messages", older.len());
+    }
+
+    /// Ask the model for a concise summary of a slice of older messages.
+    async fn summarize(&mut self, messages: &[Message]) -> Result<String> {
+        let mut transcript = String::new();
+        for m in messages {
+            if !m.content.trim().is_empty() {
+                transcript.push_str(&format!("{}: {}\n", m.role, m.content));
+            }
+            for tc in &m.tool_calls {
+                transcript.push_str(&format!("assistant called {}({})\n", tc.name, tc.arguments));
+            }
+        }
+
+        let request = RequestBuilder::new()
+            .with_model(&self.config.model)
+            .with_max_tokens(512)
+            .with_temperature(0.3)
+            .with_stream(false)
+            .add_system_message(
+                "Summarize this coding-session transcript concisely. Preserve key decisions, \
+                 file paths touched, important findings, and any unfinished tasks. \
+                 Output only the summary.",
+            )
+            .add_user_message(&transcript)
+            .build();
+
+        let response = self
+            .llm_provider
+            .chat(request)
+            .await
+            .context("Failed to summarize conversation for compaction")?;
+        self.record_usage(&response.usage);
+        Ok(response.content)
+    }
+
     /// Register all default tools
     fn register_default_tools(tool_registry: &mut ToolRegistry) {
         use std::sync::Arc;
@@ -356,6 +519,7 @@ mod tests {
 
         let mut agent = Agent::new(Config::default(), mock.clone()).unwrap();
         agent.set_auto_approve(true);
+        agent.set_auto_save(false);
 
         let result = agent.run_turn("list the source files").await.unwrap();
         assert_eq!(result, "Listed the source files.");
@@ -395,6 +559,7 @@ mod tests {
 
         let mut agent = Agent::new(Config::default(), mock).unwrap();
         agent.set_auto_approve(true);
+        agent.set_auto_save(false);
         agent.set_max_iterations(3);
 
         let result = agent.run_turn("loop forever").await.unwrap();
@@ -422,6 +587,7 @@ mod tests {
 
         let mut agent = Agent::new(Config::default(), mock.clone()).unwrap();
         agent.set_auto_approve(true);
+        agent.set_auto_save(false);
 
         let result = agent.run_turn("make coffee").await.unwrap();
         assert_eq!(result, "Sorry, I can't do that.");
@@ -432,6 +598,49 @@ mod tests {
             .find(|m| m.role == "tool")
             .expect("error should be fed back as a tool result");
         assert!(tool_msg.content.contains("Unknown tool"));
+    }
+
+    #[tokio::test]
+    async fn large_history_is_compacted_before_the_call() {
+        // First response is the compaction summary; second is the final answer.
+        let scripted = VecDeque::from(vec![
+            response("SUMMARY: earlier work on the parser.", vec![]),
+            response("All done.", vec![]),
+        ]);
+        let mock = Arc::new(MockProvider {
+            responses: Mutex::new(scripted),
+            seen: Mutex::new(Vec::new()),
+        });
+
+        let mut agent = Agent::new(Config::default(), mock.clone()).unwrap();
+        agent.set_auto_approve(true);
+        agent.set_auto_save(false);
+
+        // Seed a long history that exceeds the compaction threshold.
+        let big = "x".repeat(2000);
+        let mut seeded = Vec::new();
+        for i in 0..20 {
+            seeded.push(Message::new("user", &format!("msg {} {}", i, big)));
+            seeded.push(Message::new("assistant", &format!("reply {}", i)));
+        }
+        agent.conversation.set_messages(seeded);
+        assert!(agent.conversation.estimated_tokens() >= 6000);
+
+        let result = agent.run_turn("what's next?").await.unwrap();
+        assert_eq!(result, "All done.");
+
+        let seen = mock.seen.lock().unwrap();
+        // Two model calls: the summarization, then the actual turn.
+        assert_eq!(seen.len(), 2);
+
+        // The final turn must contain the injected summary and be far shorter
+        // than the original seeded history.
+        let final_turn = &seen[1];
+        assert!(final_turn
+            .iter()
+            .any(|m| m.content.contains("[Summary of earlier conversation]")
+                && m.content.contains("SUMMARY: earlier work")));
+        assert!(final_turn.len() < 20);
     }
 }
 

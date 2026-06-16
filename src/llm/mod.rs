@@ -2,6 +2,7 @@ pub mod providers;
 
 pub use providers::{create_provider, LLMProvider};
 
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// Receives streamed assistant text as it arrives from a provider.
@@ -34,7 +35,7 @@ impl TokenSink for BufferSink {
 }
 
 /// A tool call requested by the model
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ToolCall {
     /// Provider-assigned id (used to correlate the result). May be synthesized
     /// for providers/models that don't return one (e.g. the text fallback).
@@ -55,15 +56,18 @@ pub struct ToolSpec {
 }
 
 /// Message in a conversation
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Message {
     pub role: String, // "system", "user", "assistant", "tool"
     pub content: String,
     /// Tool calls requested by an assistant message (empty otherwise)
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tool_calls: Vec<ToolCall>,
     /// For "tool" role messages: the id of the call this result answers
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_call_id: Option<String>,
     /// For "tool" role messages: the name of the tool that produced this result
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
 }
 
@@ -208,6 +212,28 @@ impl Conversation {
 
     pub fn get_messages(&self) -> Vec<Message> {
         self.messages.clone()
+    }
+
+    /// Replace all messages (used when resuming a session or after compaction).
+    pub fn set_messages(&mut self, messages: Vec<Message>) {
+        self.messages = messages;
+    }
+
+    /// Rough token estimate for the whole conversation (~4 chars per token),
+    /// used to decide when to compact.
+    pub fn estimated_tokens(&self) -> usize {
+        let chars: usize = self
+            .messages
+            .iter()
+            .map(|m| {
+                m.content.len()
+                    + m.tool_calls
+                        .iter()
+                        .map(|t| t.name.len() + t.arguments.to_string().len())
+                        .sum::<usize>()
+            })
+            .sum();
+        chars / 4
     }
 
     pub fn clear(&mut self) {

@@ -9,6 +9,7 @@ use std::path::PathBuf;
 mod agent;
 mod config;
 mod llm;
+mod session;
 mod tools;
 
 use agent::Agent;
@@ -72,6 +73,26 @@ struct Args {
     /// Disable streaming of assistant output
     #[arg(long)]
     no_stream: bool,
+
+    /// Resume a saved session by id
+    #[arg(long, value_name = "SESSION_ID")]
+    resume: Option<String>,
+
+    /// Resume the most recently updated session
+    #[arg(long = "continue")]
+    continue_last: bool,
+
+    /// List saved sessions and exit
+    #[arg(long)]
+    list_sessions: bool,
+
+    /// Do not auto-save the session to disk
+    #[arg(long)]
+    no_save: bool,
+
+    /// Disable automatic conversation compaction
+    #[arg(long)]
+    no_compact: bool,
 
     /// List available tools and exit
     #[arg(long)]
@@ -157,6 +178,22 @@ async fn main() -> Result<()> {
     agent.set_max_iterations(args.max_iterations);
     agent.set_auto_approve(args.yes);
     agent.set_stream(!args.no_stream);
+    agent.set_auto_save(!args.no_save);
+    agent.set_compaction(!args.no_compact);
+
+    // List sessions and exit if requested
+    if args.list_sessions {
+        let sessions = session::list_sessions().context("Failed to list sessions")?;
+        if sessions.is_empty() {
+            println!("No saved sessions.");
+        } else {
+            println!("Saved sessions (most recent first):");
+            for meta in sessions {
+                println!("  {}  ({} msgs)  {}", meta.id, meta.message_count, meta.preview);
+            }
+        }
+        return Ok(());
+    }
 
     // List tools and exit if requested
     if args.list_tools {
@@ -165,6 +202,22 @@ async fn main() -> Result<()> {
             println!("  {}: {}", name, description);
         }
         return Ok(());
+    }
+
+    // Resume a session if requested (explicit id wins over --continue).
+    let resume_id = args
+        .resume
+        .clone()
+        .or_else(|| if args.continue_last { session::latest_session_id() } else { None });
+    if let Some(id) = resume_id {
+        match session::Session::load(&id) {
+            Ok(loaded) => {
+                let count = loaded.messages.len();
+                agent.resume(loaded);
+                info!("Resumed session {} ({} messages)", id, count);
+            }
+            Err(e) => error!("Could not resume session {}: {}", id, e),
+        }
     }
 
     // Handle single command mode
@@ -238,6 +291,33 @@ async fn run_interactive_mode(agent: &mut Agent) -> Result<()> {
                         }
                         continue;
                     }
+                    "sessions" => {
+                        match session::list_sessions() {
+                            Ok(sessions) if sessions.is_empty() => println!("No saved sessions."),
+                            Ok(sessions) => {
+                                for meta in sessions {
+                                    println!(
+                                        "  {}  ({} msgs)  {}",
+                                        meta.id, meta.message_count, meta.preview
+                                    );
+                                }
+                            }
+                            Err(e) => error!("Could not list sessions: {}", e),
+                        }
+                        continue;
+                    }
+                    "save" => {
+                        match agent.save_session() {
+                            Ok(path) => println!("Saved session to {}", path.display()),
+                            Err(e) => error!("Could not save session: {}", e),
+                        }
+                        continue;
+                    }
+                    "new" => {
+                        agent.new_session();
+                        println!("Started new session {}", agent.session_id());
+                        continue;
+                    }
                     _ => {}
                 }
 
@@ -273,6 +353,9 @@ fn print_help() {
     println!("  exit, quit, q    - Exit the agent");
     println!("  clear, cls       - Clear the screen");
     println!("  tools            - List available tools");
+    println!("  sessions         - List saved sessions");
+    println!("  save             - Save the current session to disk");
+    println!("  new              - Start a fresh session");
     println!("  <command>        - Execute a command or natural language request");
     println!();
     println!("Tool Usage:");
