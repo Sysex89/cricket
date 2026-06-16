@@ -1407,4 +1407,157 @@ mod tests {
         assert_eq!(usage.prompt_tokens, 18);
         assert_eq!(usage.total_tokens, 24);
     }
+
+    // --- HTTP / streaming integration tests (against a mock server) ---
+
+    mod http {
+        use super::super::*;
+        use crate::config::Config;
+        use crate::llm::BufferSink;
+        use crate::Provider;
+        use reqwest::Client;
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        fn cfg(url: &str, provider: Provider) -> Config {
+            let mut c = Config::default();
+            c.provider = provider;
+            c.api_url = Some(url.to_string());
+            c.api_key = Some("test-key".to_string());
+            c.timeout = 10;
+            c
+        }
+
+        #[tokio::test]
+        async fn mistral_chat_posts_and_parses() {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "model": "mistral-small-latest",
+                    "choices": [{
+                        "message": { "role": "assistant", "content": "hi from mock" },
+                        "finish_reason": "stop"
+                    }],
+                    "usage": { "prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5 }
+                })))
+                .mount(&server)
+                .await;
+
+            let provider = MistralProvider {
+                client: Client::new(),
+                config: cfg(&server.uri(), Provider::Mistral),
+            };
+            let resp = provider.chat(LLMRequest::default()).await.unwrap();
+            assert_eq!(resp.content, "hi from mock");
+            assert_eq!(resp.usage.unwrap().total_tokens, 5);
+        }
+
+        #[tokio::test]
+        async fn openai_chat_posts_and_parses() {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "model": "gpt-4o-mini",
+                    "choices": [{
+                        "message": { "role": "assistant", "content": "openai mock" },
+                        "finish_reason": "stop"
+                    }],
+                    "usage": { "prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2 }
+                })))
+                .mount(&server)
+                .await;
+
+            let provider = OpenAIProvider {
+                client: Client::new(),
+                config: cfg(&server.uri(), Provider::Openai),
+            };
+            let resp = provider.chat(LLMRequest::default()).await.unwrap();
+            assert_eq!(resp.content, "openai mock");
+        }
+
+        #[tokio::test]
+        async fn http_error_status_is_surfaced() {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .respond_with(ResponseTemplate::new(500).set_body_string("boom"))
+                .mount(&server)
+                .await;
+
+            let provider = MistralProvider {
+                client: Client::new(),
+                config: cfg(&server.uri(), Provider::Mistral),
+            };
+            let err = provider.chat(LLMRequest::default()).await.unwrap_err();
+            assert!(err.to_string().contains("500"));
+        }
+
+        #[tokio::test]
+        async fn mistral_streaming_assembles_text_and_tool_calls() {
+            let sse = concat!(
+                "data: {\"model\":\"m\",\"choices\":[{\"delta\":{\"content\":\"Hel\"}}]}\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"lo\"}}]}\n",
+                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"abc123xyz\",\"function\":{\"name\":\"read_file\",\"arguments\":\"\"}}]}}]}\n",
+                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"{\\\"path\\\":\\\"a.txt\\\"}\"}}]}}]}\n",
+                "data: {\"choices\":[{\"finish_reason\":\"tool_calls\"}]}\n",
+                "data: [DONE]\n",
+            );
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_raw(sse.as_bytes().to_vec(), "text/event-stream"),
+                )
+                .mount(&server)
+                .await;
+
+            let provider = MistralProvider {
+                client: Client::new(),
+                config: cfg(&server.uri(), Provider::Mistral),
+            };
+            let mut sink = BufferSink::default();
+            let resp = provider
+                .chat_stream(LLMRequest::default(), &mut sink)
+                .await
+                .unwrap();
+
+            assert_eq!(sink.text, "Hello");
+            assert_eq!(resp.content, "Hello");
+            assert_eq!(resp.finish_reason.as_deref(), Some("tool_calls"));
+            assert_eq!(resp.tool_calls.len(), 1);
+            assert_eq!(resp.tool_calls[0].name, "read_file");
+            assert_eq!(resp.tool_calls[0].arguments["path"], "a.txt");
+        }
+
+        #[tokio::test]
+        async fn ollama_streaming_assembles_text_and_usage() {
+            let body = concat!(
+                "{\"model\":\"llama3\",\"message\":{\"role\":\"assistant\",\"content\":\"Hi\"},\"done\":false}\n",
+                "{\"model\":\"llama3\",\"message\":{\"role\":\"assistant\",\"content\":\" there\"},\"done\":false}\n",
+                "{\"model\":\"llama3\",\"message\":{\"role\":\"assistant\",\"content\":\"\"},\"done\":true,\"prompt_eval_count\":4,\"eval_count\":3}\n",
+            );
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_raw(body.as_bytes().to_vec(), "application/x-ndjson"),
+                )
+                .mount(&server)
+                .await;
+
+            let provider = OllamaProvider {
+                client: Client::new(),
+                config: cfg(&server.uri(), Provider::Ollama),
+            };
+            let mut sink = BufferSink::default();
+            let resp = provider
+                .chat_stream(LLMRequest::default(), &mut sink)
+                .await
+                .unwrap();
+
+            assert_eq!(sink.text, "Hi there");
+            assert_eq!(resp.content, "Hi there");
+            assert_eq!(resp.finish_reason.as_deref(), Some("stop"));
+            assert_eq!(resp.usage.unwrap().total_tokens, 7);
+        }
+    }
 }
