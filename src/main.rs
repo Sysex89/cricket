@@ -69,6 +69,10 @@ struct Args {
     #[arg(short = 'y', long)]
     yes: bool,
 
+    /// Disable streaming of assistant output
+    #[arg(long)]
+    no_stream: bool,
+
     /// List available tools and exit
     #[arg(long)]
     list_tools: bool,
@@ -152,6 +156,7 @@ async fn main() -> Result<()> {
     let mut agent = Agent::new(config.clone(), llm_provider)?;
     agent.set_max_iterations(args.max_iterations);
     agent.set_auto_approve(args.yes);
+    agent.set_stream(!args.no_stream);
 
     // List tools and exit if requested
     if args.list_tools {
@@ -167,7 +172,12 @@ async fn main() -> Result<()> {
         info!("Executing command: {}", command);
         let result = agent.execute_command(&command).await;
         match result {
-            Ok(response) => println!("{}", response),
+            // Streamed answers are already on stdout and come back empty.
+            Ok(response) => {
+                if !response.is_empty() {
+                    println!("{}", response);
+                }
+            }
             Err(e) => error!("Command failed: {}", e),
         }
         return Ok(());
@@ -235,7 +245,10 @@ async fn run_interactive_mode(agent: &mut Agent) -> Result<()> {
                 let response = agent.execute_command(&line).await;
                 match response {
                     Ok(output) => {
-                        println!("{}", output);
+                        // Streamed answers are already printed and return empty.
+                        if !output.is_empty() {
+                            println!("{}", output);
+                        }
                     }
                     Err(e) => {
                         error!("Error: {}", e);

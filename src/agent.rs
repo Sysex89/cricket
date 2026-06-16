@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use crate::config::Config;
 use crate::llm::providers::LLMProvider;
-use crate::llm::{Conversation, Message, RequestBuilder, ToolCall, Usage};
+use crate::llm::{Conversation, Message, RequestBuilder, StdoutSink, ToolCall, Usage};
 use crate::tools::parse_tool_call;
 use crate::tools::ToolRegistry;
 
@@ -33,6 +33,8 @@ pub struct Agent {
     max_iterations: usize,
     /// Skip the approval prompt for destructive tools (non-interactive use)
     auto_approve: bool,
+    /// Stream assistant text to stdout as it arrives
+    stream: bool,
     /// Cumulative token usage across the session
     total_usage: Usage,
 }
@@ -50,6 +52,7 @@ impl Agent {
             conversation: Conversation::new(50),
             max_iterations: 10,
             auto_approve: false,
+            stream: false,
             total_usage: Usage::default(),
         })
     }
@@ -67,6 +70,11 @@ impl Agent {
     /// Auto-approve destructive tool calls without prompting
     pub fn set_auto_approve(&mut self, auto: bool) {
         self.auto_approve = auto;
+    }
+
+    /// Stream assistant text to stdout as it is generated
+    pub fn set_stream(&mut self, stream: bool) {
+        self.stream = stream;
     }
 
     /// List all available tools
@@ -112,22 +120,39 @@ impl Agent {
                 .with_tools(tools.clone())
                 .build();
 
-            let response = self
-                .llm_provider
-                .chat(request)
-                .await
-                .context("Failed to get response from LLM")?;
+            let response = if self.stream {
+                let mut sink = StdoutSink;
+                self.llm_provider
+                    .chat_stream(request, &mut sink)
+                    .await
+                    .context("Failed to get response from LLM")?
+            } else {
+                self.llm_provider
+                    .chat(request)
+                    .await
+                    .context("Failed to get response from LLM")?
+            };
 
             self.record_usage(&response.usage);
 
             // No tool calls => this is the final answer.
             if response.tool_calls.is_empty() {
                 self.conversation.add_message("assistant", &response.content);
+                if self.stream {
+                    // Text was already streamed to stdout; just end the line.
+                    println!();
+                    return Ok(String::new());
+                }
                 return Ok(response.content);
             }
 
             // Record the assistant's tool-call turn, surfacing any interim text.
-            if !response.content.trim().is_empty() {
+            if self.stream {
+                // Streamed live; terminate the line if anything was printed.
+                if !response.content.trim().is_empty() {
+                    println!();
+                }
+            } else if !response.content.trim().is_empty() {
                 println!("{}", response.content);
             }
             self.conversation.push(Message::assistant_tool_calls(
