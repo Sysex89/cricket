@@ -239,14 +239,20 @@ clarify — call list_files on the root and read the README to answer."#
         prompt
     }
 
+    /// Absolute, canonical path of the codebase root. Falls back to the
+    /// configured path as-is if it can't be canonicalized (e.g. it doesn't
+    /// exist yet). Anchors both the prompt's working directory and the shell
+    /// tools' working directory, so commands run against `-p` rather than
+    /// cricket's own launch directory.
+    pub fn abs_codebase_path(&self) -> PathBuf {
+        std::fs::canonicalize(&self.codebase_path).unwrap_or_else(|_| self.codebase_path.clone())
+    }
+
     /// Absolute path of the codebase root, for grounding the prompt. Falls back
     /// to the configured path if it can't be canonicalized (e.g. it doesn't
     /// exist yet) so the prompt never shows a bare ".".
     fn display_path(&self) -> String {
-        std::fs::canonicalize(&self.codebase_path)
-            .unwrap_or_else(|_| self.codebase_path.clone())
-            .display()
-            .to_string()
+        self.abs_codebase_path().display().to_string()
     }
 
     /// A short, non-recursive snapshot of the working directory's top-level

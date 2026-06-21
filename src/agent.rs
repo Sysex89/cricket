@@ -521,14 +521,43 @@ impl Agent {
         self.invoke_tool(&call.name, args).await
     }
 
+    /// Resolve the working directory for a shell/git tool call, anchoring it to
+    /// the codebase root so commands never run in cricket's own launch
+    /// directory. Returns `Ok(None)` for non-shell tools (they take a `path`,
+    /// not a `cwd`). For shell tools: under confinement the cwd is forced inside
+    /// the root (an escaping cwd is rejected); otherwise an absolute cwd is
+    /// honored, a relative one is joined to the root, and a missing one defaults
+    /// to the root.
+    fn resolve_shell_cwd(&self, tool_name: &str, raw: Option<&str>) -> Result<Option<String>> {
+        use std::path::{Path, PathBuf};
+
+        let is_shell =
+            tool_name == "bash" || tool_name == "smoke_run" || tool_name.starts_with("git");
+        if !is_shell {
+            return Ok(None);
+        }
+
+        let resolved: PathBuf = if self.confine {
+            crate::sandbox::confine(&self.config.codebase_path, Path::new(raw.unwrap_or(".")))
+                .with_context(|| format!("{} blocked", tool_name))?
+        } else {
+            let root = self.config.abs_codebase_path();
+            match raw {
+                Some(cwd) if Path::new(cwd).is_absolute() => PathBuf::from(cwd),
+                Some(cwd) => root.join(cwd),
+                None => root,
+            }
+        };
+
+        Ok(resolved.to_str().map(|s| s.to_string()))
+    }
+
     /// Normalize paths, enforce confinement, and execute a tool.
     async fn invoke_tool(
         &mut self,
         tool_name: &str,
         args: HashMap<String, Value>,
     ) -> Result<String> {
-        use std::path::Path;
-
         // Block the shell / freeform git when they are disabled. Returned as an
         // error so the model sees it and can pick another approach.
         if !self.allow_shell && (tool_name == "bash" || tool_name == "git" || tool_name == "smoke_run")
@@ -560,19 +589,13 @@ impl Agent {
             }
         }
 
-        // Under confinement, keep shell/git inside the root too: confine an
-        // explicit `cwd`, and default it to the root when none was given so
-        // commands never run in cricket's own launch directory.
-        if self.confine && (tool_name == "bash" || tool_name == "smoke_run" || tool_name.starts_with("git")) {
-            let cwd = match args.get("cwd").and_then(|v| v.as_str()) {
-                Some(cwd) => crate::sandbox::confine(&root, Path::new(cwd))
-                    .with_context(|| format!("{} blocked", tool_name))?,
-                None => crate::sandbox::confine(&root, Path::new("."))
-                    .with_context(|| format!("{} blocked", tool_name))?,
-            };
-            if let Some(s) = cwd.to_str() {
-                args.insert("cwd".to_string(), Value::String(s.to_string()));
-            }
+        // Anchor shell/git to the codebase root. Without an explicit cwd these
+        // tools otherwise inherit cricket's own launch directory, so a run
+        // against a `-p` elsewhere would operate on the wrong project entirely
+        // (or none at all). See `resolve_shell_cwd`.
+        let raw_cwd = args.get("cwd").and_then(|v| v.as_str()).map(|s| s.to_string());
+        if let Some(cwd) = self.resolve_shell_cwd(tool_name, raw_cwd.as_deref())? {
+            args.insert("cwd".to_string(), Value::String(cwd));
         }
 
         self.tool_registry
@@ -798,6 +821,90 @@ mod tests {
             usage: None,
             tool_calls,
         }
+    }
+
+    /// An agent whose codebase root is `root`, with no scripted responses (for
+    /// exercising pure helpers like `resolve_shell_cwd` that never call the LLM).
+    fn agent_rooted_at(root: std::path::PathBuf, confine: bool) -> Agent {
+        let mock = Arc::new(MockProvider {
+            responses: Mutex::new(VecDeque::new()),
+            seen: Mutex::new(Vec::new()),
+        });
+        let mut config = Config::default();
+        config.codebase_path = root;
+        let mut agent = Agent::new(config, mock).unwrap();
+        agent.set_confine(confine);
+        agent
+    }
+
+    /// A freshly-created, unique temp directory for cwd-anchoring tests.
+    fn fresh_temp_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "cricket-cwd-{}-{}-{}",
+            tag,
+            std::process::id(),
+            crate::session::now_secs()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn shell_cwd_defaults_to_codebase_root() {
+        // The whole point of Finding #1: a shell call with no cwd must run in
+        // the `-p` root, not cricket's launch directory.
+        let dir = fresh_temp_dir("default");
+        let agent = agent_rooted_at(dir.clone(), false);
+        let expected = std::fs::canonicalize(&dir).unwrap();
+        for tool in ["bash", "smoke_run", "git", "git_status"] {
+            let got = agent.resolve_shell_cwd(tool, None).unwrap();
+            assert_eq!(
+                got.as_deref(),
+                expected.to_str(),
+                "{tool} with no cwd should default to the codebase root"
+            );
+        }
+    }
+
+    #[test]
+    fn shell_cwd_resolves_relative_against_root() {
+        let dir = fresh_temp_dir("relative");
+        let agent = agent_rooted_at(dir.clone(), false);
+        let expected = std::fs::canonicalize(&dir).unwrap().join("build");
+        let got = agent.resolve_shell_cwd("bash", Some("build")).unwrap();
+        assert_eq!(got.as_deref(), expected.to_str());
+    }
+
+    #[test]
+    fn shell_cwd_honors_absolute() {
+        let dir = fresh_temp_dir("absolute");
+        let agent = agent_rooted_at(dir, false);
+        // An explicit absolute cwd is passed through verbatim.
+        let got = agent.resolve_shell_cwd("bash", Some("/tmp")).unwrap();
+        assert_eq!(got.as_deref(), Some("/tmp"));
+    }
+
+    #[test]
+    fn shell_cwd_is_none_for_file_tools() {
+        let dir = fresh_temp_dir("filetools");
+        let agent = agent_rooted_at(dir, false);
+        // File tools take a `path`, not a `cwd`, so they must not be rewritten.
+        assert!(agent.resolve_shell_cwd("write_file", None).unwrap().is_none());
+        assert!(agent
+            .resolve_shell_cwd("read_file", Some("x"))
+            .unwrap()
+            .is_none());
+        assert!(agent.resolve_shell_cwd("grep", None).unwrap().is_none());
+    }
+
+    #[test]
+    fn shell_cwd_under_confine_rejects_escape() {
+        let dir = fresh_temp_dir("confine");
+        let agent = agent_rooted_at(dir.clone(), true);
+        // Inside the root: anchored and accepted.
+        assert!(agent.resolve_shell_cwd("bash", None).unwrap().is_some());
+        // Escaping the root: rejected outright.
+        assert!(agent.resolve_shell_cwd("bash", Some("/etc")).is_err());
     }
 
     #[tokio::test]
