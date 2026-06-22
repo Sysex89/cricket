@@ -122,11 +122,18 @@ diff/log). Do NOT modify files or run shell commands. When you understand the \
 task, respond with a concise, numbered implementation plan and stop. The user \
 will review the plan before anything is executed.";
 
-/// File extensions the verify-gate knows how to check. A file written/edited
-/// this turn whose extension is in this set is tracked as "unverified" until a
-/// deterministic run passes. Phase 1 ships the Python rung only; the verifier
-/// ladder (project build/test, more languages) extends this and `choose_verifier`.
-const VERIFIABLE_EXTS: &[&str] = &["py"];
+/// File extensions the verify-gate tracks. A file written/edited this turn whose
+/// extension is in this set is held as "unverified" until a deterministic run
+/// passes. The set is broad — it covers every language we have *some* rung for
+/// (per-file checker or project entrypoint). Whether a checker is actually
+/// available is decided later by `choose_verifier`; if none applies, the finish
+/// is accepted with an honest "unverified" note rather than blocked.
+const VERIFIABLE_EXTS: &[&str] = &[
+    "py", "sh", "js", // per-file checkers
+    "rs", // cargo
+    "c", "cc", "cpp", "cxx", "h", "hpp", // make
+    "gd", // godot
+];
 
 /// The main agent that orchestrates tool usage and LLM interaction
 pub struct Agent {
@@ -172,6 +179,10 @@ pub struct Agent {
     /// How many times the verify-gate may re-run the model after a failed check
     /// before giving up and returning an honestly-annotated answer.
     max_verify_retries: usize,
+    /// Optional verify-gate command override, run verbatim instead of the
+    /// auto-detected checker (also resolvable from `CRICKET_VERIFY` or a
+    /// `.cricket/verify` file in the codebase root).
+    verify_cmd: Option<String>,
     /// Routes tasks to models (main vs. light)
     router: ModelRouter,
 }
@@ -210,6 +221,7 @@ impl Agent {
             reprompt: false,
             verify_enabled: true,
             max_verify_retries: 2,
+            verify_cmd: None,
             router,
         })
     }
@@ -279,6 +291,12 @@ impl Agent {
     /// check before giving up and annotating the answer as unverified.
     pub fn set_max_verify_retries(&mut self, retries: usize) {
         self.max_verify_retries = retries;
+    }
+
+    /// Override the verify-gate's check command (run verbatim). `None` falls
+    /// back to `CRICKET_VERIFY`, a `.cricket/verify` file, then auto-detection.
+    pub fn set_verify_cmd(&mut self, cmd: Option<String>) {
+        self.verify_cmd = cmd.filter(|c| !c.trim().is_empty());
     }
 
     /// Tools advertised to the model this session, dropping the shell and
@@ -681,6 +699,63 @@ impl Agent {
         }
     }
 
+    /// Resolve an explicit verify command, in precedence order: the per-run
+    /// `--verify-cmd`, then the `CRICKET_VERIFY` environment variable, then a
+    /// `.cricket/verify` file in the codebase root. Returns the first non-empty
+    /// one. An explicit override is the most robust rung — it sidesteps guessing
+    /// a checker entirely for projects where the user knows the right command.
+    fn verify_override(&self) -> Option<String> {
+        if let Some(cmd) = &self.verify_cmd {
+            let c = cmd.trim();
+            if !c.is_empty() {
+                return Some(c.to_string());
+            }
+        }
+        if let Ok(cmd) = std::env::var("CRICKET_VERIFY") {
+            let c = cmd.trim().to_string();
+            if !c.is_empty() {
+                return Some(c);
+            }
+        }
+        let path = self.config.abs_codebase_path().join(".cricket/verify");
+        if let Ok(content) = std::fs::read_to_string(&path) {
+            let c = content.trim().to_string();
+            if !c.is_empty() {
+                return Some(c);
+            }
+        }
+        None
+    }
+
+    /// Pick a deterministic verifier for the files written this turn, following
+    /// the ladder: explicit override (verbatim) → project entrypoint (cargo /
+    /// make / godot, when the matching manifest is present) → per-file checker.
+    /// Returns `None` when nothing applies, so the caller accepts the finish
+    /// annotated `unverified` rather than fabricating a command (conservatism:
+    /// a false failure blocking a correct answer is worse than a missed check).
+    fn choose_verifier(&self, pending: &[std::path::PathBuf]) -> Option<(String, u64, VerifyKind)> {
+        // 1. Explicit override wins, run verbatim as a check.
+        if let Some(cmd) = self.verify_override() {
+            return Some((cmd, 180, VerifyKind::Check));
+        }
+
+        // 2. Project entrypoint, gated on the matching manifest being present.
+        let root = self.config.abs_codebase_path();
+        let has = |exts: &[&str]| pending.iter().any(|p| path_has_ext(p, exts));
+        if has(&["rs"]) && root.join("Cargo.toml").exists() {
+            return Some(("cargo check".to_string(), 180, VerifyKind::Check));
+        }
+        if has(&["gd"]) && root.join("project.godot").exists() {
+            return Some(("godot --headless --check-only".to_string(), 60, VerifyKind::Check));
+        }
+        if has(&["c", "cc", "cpp", "cxx", "h", "hpp"]) && root.join("Makefile").exists() {
+            return Some(("make".to_string(), 180, VerifyKind::Check));
+        }
+
+        // 3. Per-file checker for the most recently written file that has one.
+        pending.iter().rev().find_map(|p| per_file_verifier(p))
+    }
+
     /// The verify-before-done gate. Called when the model produces a final
     /// answer (no tool calls). If it wrote runnable code this turn that no
     /// deterministic check has passed, run the check now (the harness runs it,
@@ -717,26 +792,33 @@ impl Agent {
             ))));
         }
 
-        let Some((command, timeout)) = choose_verifier(pending) else {
+        let Some((command, timeout, kind)) = self.choose_verifier(pending) else {
             return GateOutcome::Accept(Some(unverified_note(
                 "no automatic checker is wired up for these files",
             )));
         };
 
         // Run the verifier ourselves. `invoke_tool` anchors its cwd to the root.
+        // A "run" verifier executes the program (still-running = clean start, so
+        // smoke_run); a "check" must terminate, so a hang/timeout is a failure
+        // (bash, where the exit code is authoritative).
+        let tool = match kind {
+            VerifyKind::Run => "smoke_run",
+            VerifyKind::Check => "bash",
+        };
         let args: HashMap<String, Value> = [
             ("command".to_string(), Value::String(command.clone())),
             ("timeout".to_string(), Value::Number(timeout.into())),
         ]
         .into_iter()
         .collect();
-        let result = match self.invoke_tool("smoke_run", args).await {
+        let result = match self.invoke_tool(tool, args).await {
             Ok(text) => text,
             Err(e) => format!("Error: {}", e),
         };
         info!("verify-gate ran `{}`", command);
 
-        if result.starts_with("SMOKE OK") {
+        if verifier_passed(kind, &result) {
             pending.clear();
             return GateOutcome::Accept(None);
         }
@@ -1371,34 +1453,120 @@ mod tests {
         }
     }
 
-    #[test]
-    fn is_verifiable_path_matches_python_only_for_now() {
-        use super::is_verifiable_path;
-        assert!(is_verifiable_path(std::path::Path::new("/x/foo.py")));
-        // Extension match is case-insensitive.
-        assert!(is_verifiable_path(std::path::Path::new("/x/FOO.PY")));
-        // Non-runnable and extensionless files are not tracked.
-        assert!(!is_verifiable_path(std::path::Path::new("/x/readme.md")));
-        assert!(!is_verifiable_path(std::path::Path::new("/x/Makefile")));
+    use super::VerifyKind;
+
+    fn pb(p: &str) -> std::path::PathBuf {
+        std::path::PathBuf::from(p)
     }
 
     #[test]
-    fn choose_verifier_runs_most_recent_python_file() {
-        use super::choose_verifier;
-        let pending = vec![
-            std::path::PathBuf::from("/proj/a.py"),
-            std::path::PathBuf::from("/proj/b.py"),
-        ];
-        let (cmd, _timeout) = choose_verifier(&pending).expect("a .py file should map to a checker");
-        assert!(cmd.starts_with("python3 "), "got: {cmd}");
-        assert!(cmd.contains("b.py"), "should run the most recent file: {cmd}");
+    fn is_verifiable_path_tracks_known_languages() {
+        use super::is_verifiable_path;
+        for ok in ["/x/foo.py", "/x/FOO.PY", "/x/a.rs", "/x/b.c", "/x/c.sh", "/x/scene.gd"] {
+            assert!(is_verifiable_path(std::path::Path::new(ok)), "{ok} should track");
+        }
+        for no in ["/x/readme.md", "/x/data.txt", "/x/Makefile", "/x/notes"] {
+            assert!(!is_verifiable_path(std::path::Path::new(no)), "{no} should not track");
+        }
+    }
+
+    #[test]
+    fn choose_verifier_per_file_kinds() {
+        // No project manifests in a bare temp root → per-file checkers.
+        let agent = agent_rooted_at(fresh_temp_dir("perfile"), false);
+        let (cmd, _t, kind) = agent.choose_verifier(&[pb("/proj/b.py"), pb("/proj/a.py")]).unwrap();
+        // Most recent first: a.py is last in the list.
+        assert!(cmd.starts_with("python3 ") && cmd.contains("a.py"), "got: {cmd}");
+        assert_eq!(kind, VerifyKind::Run);
+
+        let (cmd, _t, kind) = agent.choose_verifier(&[pb("/proj/x.sh")]).unwrap();
+        assert!(cmd.starts_with("sh -n "), "got: {cmd}");
+        assert_eq!(kind, VerifyKind::Check);
+
+        let (cmd, _t, kind) = agent.choose_verifier(&[pb("/proj/x.js")]).unwrap();
+        assert!(cmd.starts_with("node --check "), "got: {cmd}");
+        assert_eq!(kind, VerifyKind::Check);
     }
 
     #[test]
     fn choose_verifier_is_none_without_a_checkable_file() {
-        use super::choose_verifier;
-        let pending = vec![std::path::PathBuf::from("/proj/notes.md")];
-        assert!(choose_verifier(&pending).is_none());
+        let agent = agent_rooted_at(fresh_temp_dir("cvnone"), false);
+        assert!(agent.choose_verifier(&[pb("/proj/notes.md")]).is_none());
+    }
+
+    #[test]
+    fn choose_verifier_uses_override_verbatim() {
+        let mut agent = agent_rooted_at(fresh_temp_dir("override"), false);
+        agent.set_verify_cmd(Some("make test".to_string()));
+        // Override beats everything, regardless of file type.
+        let (cmd, _t, kind) = agent.choose_verifier(&[pb("/proj/whatever.py")]).unwrap();
+        assert_eq!(cmd, "make test");
+        assert_eq!(kind, VerifyKind::Check);
+    }
+
+    #[test]
+    fn choose_verifier_reads_dotcricket_verify_file() {
+        let dir = fresh_temp_dir("dotcricket");
+        std::fs::create_dir_all(dir.join(".cricket")).unwrap();
+        std::fs::write(dir.join(".cricket/verify"), "pytest -q\n").unwrap();
+        let agent = agent_rooted_at(dir, false);
+        // The project file override beats the per-file python checker.
+        let (cmd, _t, _k) = agent.choose_verifier(&[pb("/proj/app.py")]).unwrap();
+        assert_eq!(cmd, "pytest -q");
+    }
+
+    #[test]
+    fn choose_verifier_detects_project_entrypoints() {
+        // Cargo.
+        let dir = fresh_temp_dir("cargo");
+        std::fs::write(dir.join("Cargo.toml"), "[package]").unwrap();
+        let agent = agent_rooted_at(dir, false);
+        let (cmd, _t, kind) = agent.choose_verifier(&[pb("/p/src/lib.rs")]).unwrap();
+        assert_eq!((cmd.as_str(), kind), ("cargo check", VerifyKind::Check));
+
+        // Makefile + a C source.
+        let dir = fresh_temp_dir("make");
+        std::fs::write(dir.join("Makefile"), "all:\n\tcc main.c").unwrap();
+        let agent = agent_rooted_at(dir, false);
+        let (cmd, _t, _k) = agent.choose_verifier(&[pb("/p/main.c")]).unwrap();
+        assert_eq!(cmd, "make");
+
+        // Godot project + a script.
+        let dir = fresh_temp_dir("godot");
+        std::fs::write(dir.join("project.godot"), "[application]").unwrap();
+        let agent = agent_rooted_at(dir, false);
+        let (cmd, _t, _k) = agent.choose_verifier(&[pb("/p/player.gd")]).unwrap();
+        assert!(cmd.starts_with("godot ") && cmd.contains("--check-only"), "got: {cmd}");
+    }
+
+    #[test]
+    fn choose_verifier_precedence_override_then_project_then_file() {
+        let dir = fresh_temp_dir("prec");
+        std::fs::write(dir.join("Cargo.toml"), "[package]").unwrap();
+        let mut agent = agent_rooted_at(dir, false);
+
+        // Project beats per-file: a .rs (cargo) wins over a .py in the same turn.
+        let (cmd, _t, _k) = agent.choose_verifier(&[pb("/p/a.py"), pb("/p/b.rs")]).unwrap();
+        assert_eq!(cmd, "cargo check");
+
+        // Override beats the project entrypoint.
+        agent.set_verify_cmd(Some("just check".to_string()));
+        let (cmd, _t, _k) = agent.choose_verifier(&[pb("/p/b.rs")]).unwrap();
+        assert_eq!(cmd, "just check");
+    }
+
+    #[test]
+    fn verifier_passed_judges_by_kind() {
+        use super::verifier_passed;
+        // Run: only an explicit SMOKE OK passes.
+        assert!(verifier_passed(VerifyKind::Run, "SMOKE OK: `python3 a.py` exited 0."));
+        assert!(verifier_passed(VerifyKind::Run, "SMOKE OK: still running after 5s"));
+        assert!(!verifier_passed(VerifyKind::Run, "SMOKE FAILED: ... exit code 1"));
+        // Check: success exit / plain output passes; non-zero or hang fails.
+        assert!(verifier_passed(VerifyKind::Check, ""));
+        assert!(verifier_passed(VerifyKind::Check, "Checking foo\nFinished"));
+        assert!(!verifier_passed(VerifyKind::Check, "Command exited with code 101:\nerror"));
+        assert!(!verifier_passed(VerifyKind::Check, "Command timed out after 180s and was killed"));
     }
 
     #[test]
@@ -1411,7 +1579,9 @@ mod tests {
     #[test]
     fn verifier_unavailable_detects_only_a_missing_toolchain() {
         use super::verifier_unavailable;
+        // Both phrasings: smoke_run ("exit code 127") and bash ("exited with code 127").
         assert!(verifier_unavailable("SMOKE FAILED ... exit code 127 ..."));
+        assert!(verifier_unavailable("Command exited with code 127:\nsh: cargo: not found"));
         assert!(verifier_unavailable("sh: python3: command not found"));
         // A real crash (syntax error, exit 1) must NOT be treated as unavailable.
         assert!(!verifier_unavailable("SMOKE FAILED ... exit code 1 ... SyntaxError"));
@@ -1561,6 +1731,45 @@ mod tests {
         assert!(result.contains("could not verify"), "got: {result}");
         assert!(result.contains("still failed"), "got: {result}");
     }
+
+    #[tokio::test]
+    async fn verify_gate_check_kind_blocks_then_accepts_after_fix() {
+        // Exercises a Check-kind verifier end to end with `sh -n` (universally
+        // available, no python/cargo needed): a broken script blocks the finish,
+        // a fix lets it through, and the raw failure is fed back.
+        let dir = fresh_temp_dir("shcheck");
+        let responses = vec![
+            response("", vec![write_call("1", "run.sh", "if true\n")]), // missing then/fi
+            response("done", vec![]),                                   // gate: `sh -n` fails
+            response("", vec![write_call("2", "run.sh", "echo ok\n")]), // fix
+            response("fixed", vec![]),                                  // gate: `sh -n` passes
+        ];
+        let mut agent = scripted_agent(dir, responses);
+
+        let result = agent.run_turn("write a shell script").await.unwrap();
+        assert_eq!(result, "fixed");
+        let msgs = agent.conversation.get_messages();
+        assert!(
+            msgs.iter().any(|m| m.content.contains("[verify]")
+                && m.content.contains("Command exited with code")),
+            "the raw check failure should have been fed back"
+        );
+    }
+
+    #[tokio::test]
+    async fn verify_gate_override_is_used_instead_of_autodetect() {
+        // With an override set, the gate runs it — not the (broken) python file —
+        // so a passing override lets the finish through without running the code.
+        let dir = fresh_temp_dir("ovrun");
+        let responses = vec![
+            response("", vec![write_call("1", "app.py", "def broken(:\n")]), // would fail if run
+            response("shipped", vec![]),
+        ];
+        let mut agent = scripted_agent(dir, responses);
+        agent.set_verify_cmd(Some("true".to_string())); // always passes
+        let result = agent.run_turn("write app.py").await.unwrap();
+        assert_eq!(result, "shipped");
+    }
 }
 
 /// Result of the verify-gate when the model tries to finish a turn.
@@ -1574,30 +1783,55 @@ enum GateOutcome {
     Retry(String),
 }
 
-/// Whether a written/edited file is one the verify-gate knows how to check.
+/// How a verifier's result is judged.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum VerifyKind {
+    /// The command *runs* the program: a clean exit OR still-running after the
+    /// grace period (a GUI/server that started) is a pass. Uses `smoke_run`.
+    Run,
+    /// The command is a syntax/type/compile *check* that must terminate: success
+    /// exit is a pass; a non-zero exit or a hang/timeout is a failure. Uses `bash`.
+    Check,
+}
+
+/// Lowercased file extension, if any.
+fn ext_of(p: &std::path::Path) -> Option<String> {
+    p.extension().and_then(|e| e.to_str()).map(|e| e.to_lowercase())
+}
+
+/// Whether `p`'s extension is one of `exts` (compared lowercased).
+fn path_has_ext(p: &std::path::Path, exts: &[&str]) -> bool {
+    matches!(ext_of(p), Some(e) if exts.contains(&e.as_str()))
+}
+
+/// Whether a written/edited file is one the verify-gate tracks.
 fn is_verifiable_path(path: &std::path::Path) -> bool {
-    match path.extension().and_then(|e| e.to_str()) {
-        Some(ext) => {
-            let ext = ext.to_lowercase();
-            VERIFIABLE_EXTS.contains(&ext.as_str())
-        }
-        None => false,
+    path_has_ext(path, VERIFIABLE_EXTS)
+}
+
+/// A file-level checker for a single source file, or `None` if its language has
+/// no per-file rung. `.py` is *run* (it executes the program); the others are
+/// syntax checks that must terminate.
+fn per_file_verifier(p: &std::path::Path) -> Option<(String, u64, VerifyKind)> {
+    let q = shell_quote(&p.to_string_lossy());
+    match ext_of(p).as_deref()? {
+        "py" => Some((format!("python3 {}", q), 10, VerifyKind::Run)),
+        "sh" => Some((format!("sh -n {}", q), 10, VerifyKind::Check)),
+        "js" => Some((format!("node --check {}", q), 10, VerifyKind::Check)),
+        _ => None,
     }
 }
 
-/// Pick a deterministic verifier command for the files written this turn.
-///
-/// Phase 1 wires the Python rung only: run the most recently written `.py` file
-/// (smoke_run semantics — a clean exit or still-running counts as a pass).
-/// Returns `None` when nothing in `pending` has a checker, so the caller accepts
-/// the finish (annotated unverified) rather than fabricating a command. The
-/// override → project-ladder fallback lands here in Phase 2.
-fn choose_verifier(pending: &[std::path::PathBuf]) -> Option<(String, u64)> {
-    let py = pending
-        .iter()
-        .rev()
-        .find(|p| is_verifiable_path(p))?;
-    Some((format!("python3 {}", shell_quote(&py.to_string_lossy())), 10))
+/// Judge a verifier's raw output against its kind. Reads only the tools' own
+/// status strings (`SMOKE OK` from smoke_run; the `Command exited with code` /
+/// `timed out` prefixes from bash), never the model's word.
+fn verifier_passed(kind: VerifyKind, result: &str) -> bool {
+    match kind {
+        VerifyKind::Run => result.starts_with("SMOKE OK"),
+        VerifyKind::Check => {
+            !result.starts_with("Command exited with code") && !result.contains("timed out after")
+        }
+    }
 }
 
 /// Single-quote a string for safe interpolation into a `sh -c` command line.
@@ -1620,7 +1854,9 @@ fn first_line(s: &str) -> &str {
 /// (exit 127 / "command not found"), rather than because the code is broken?
 /// Such a failure is an environment gap and must not block a finish.
 fn verifier_unavailable(result: &str) -> bool {
-    result.contains("exit code 127") || result.to_lowercase().contains("command not found")
+    // Exit 127 = "command not found", phrased "exit code 127" by smoke_run and
+    // "exited with code 127" by bash — both contain "code 127".
+    result.contains("code 127") || result.to_lowercase().contains("command not found")
 }
 
 /// Render tool arguments compactly for display, truncating long values.

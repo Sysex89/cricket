@@ -128,10 +128,16 @@ struct Args {
     reprompt: bool,
 
     /// Disable the verify-before-done gate. By default, when the agent writes
-    /// runnable code (currently Python) it must pass a deterministic run before
-    /// it may declare the task done; this flag turns that enforcement off.
+    /// runnable code it must pass a deterministic check before it may declare
+    /// the task done; this flag turns that enforcement off.
     #[arg(long)]
     no_verify: bool,
+
+    /// Override the verify-gate's check command, run verbatim after the agent
+    /// writes code (e.g. "make test"). Takes precedence over auto-detection and
+    /// over CRICKET_VERIFY / a .cricket/verify file in the project root.
+    #[arg(long, value_name = "CMD")]
+    verify_cmd: Option<String>,
 
     /// List available tools and exit
     #[arg(long)]
@@ -228,6 +234,7 @@ async fn main() -> Result<()> {
     agent.set_allow_shell(!args.no_shell);
     agent.set_reprompt(args.reprompt);
     agent.set_verify(!args.no_verify);
+    agent.set_verify_cmd(args.verify_cmd.clone());
 
     // List sessions and exit if requested
     if args.list_sessions {
