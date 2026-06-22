@@ -127,6 +127,12 @@ struct Args {
     #[arg(long)]
     reprompt: bool,
 
+    /// Disable the verify-before-done gate. By default, when the agent writes
+    /// runnable code (currently Python) it must pass a deterministic run before
+    /// it may declare the task done; this flag turns that enforcement off.
+    #[arg(long)]
+    no_verify: bool,
+
     /// List available tools and exit
     #[arg(long)]
     list_tools: bool,
@@ -221,6 +227,7 @@ async fn main() -> Result<()> {
     agent.set_confine(args.confine);
     agent.set_allow_shell(!args.no_shell);
     agent.set_reprompt(args.reprompt);
+    agent.set_verify(!args.no_verify);
 
     // List sessions and exit if requested
     if args.list_sessions {

@@ -122,6 +122,12 @@ diff/log). Do NOT modify files or run shell commands. When you understand the \
 task, respond with a concise, numbered implementation plan and stop. The user \
 will review the plan before anything is executed.";
 
+/// File extensions the verify-gate knows how to check. A file written/edited
+/// this turn whose extension is in this set is tracked as "unverified" until a
+/// deterministic run passes. Phase 1 ships the Python rung only; the verifier
+/// ladder (project build/test, more languages) extends this and `choose_verifier`.
+const VERIFIABLE_EXTS: &[&str] = &["py"];
+
 /// The main agent that orchestrates tool usage and LLM interaction
 pub struct Agent {
     config: Config,
@@ -160,6 +166,12 @@ pub struct Agent {
     /// Rewrite a terse first request into a tighter, scope-preserving task
     /// statement before the agent acts on it.
     reprompt: bool,
+    /// Enforce that runnable code written this turn passes a deterministic
+    /// check before the agent is allowed to declare the task done.
+    verify_enabled: bool,
+    /// How many times the verify-gate may re-run the model after a failed check
+    /// before giving up and returning an honestly-annotated answer.
+    max_verify_retries: usize,
     /// Routes tasks to models (main vs. light)
     router: ModelRouter,
 }
@@ -196,6 +208,8 @@ impl Agent {
             confine: false,
             allow_shell: true,
             reprompt: false,
+            verify_enabled: true,
+            max_verify_retries: 2,
             router,
         })
     }
@@ -253,6 +267,18 @@ impl Agent {
     /// Rewrite a terse first request into a tighter task statement before acting.
     pub fn set_reprompt(&mut self, enabled: bool) {
         self.reprompt = enabled;
+    }
+
+    /// Enable/disable the verify-before-done gate (deterministic check of
+    /// runnable code before the agent may declare success).
+    pub fn set_verify(&mut self, enabled: bool) {
+        self.verify_enabled = enabled;
+    }
+
+    /// Set how many times the verify-gate may re-run the model after a failed
+    /// check before giving up and annotating the answer as unverified.
+    pub fn set_max_verify_retries(&mut self, retries: usize) {
+        self.max_verify_retries = retries;
     }
 
     /// Tools advertised to the model this session, dropping the shell and
@@ -395,6 +421,13 @@ impl Agent {
         }
         let tools = self.tool_registry.tool_specs(&self.advertised_tools());
 
+        // Verify-gate state for this turn: runnable files written that no
+        // deterministic check has passed yet, the gate's remaining retry budget,
+        // and the last check failure (kept so an exhausted gate can say why).
+        let mut pending_verify: Vec<std::path::PathBuf> = Vec::new();
+        let mut verify_budget = self.max_verify_retries;
+        let mut last_verify_failure: Option<String> = None;
+
         for iteration in 0..self.max_iterations {
             // Summarize older history if the conversation has grown too large.
             self.maybe_compact().await;
@@ -443,15 +476,48 @@ impl Agent {
 
             self.record_usage(&response.usage);
 
-            // No tool calls => this is the final answer.
+            // No tool calls => the model wants to finish. Run the verify-gate
+            // first: if it wrote runnable code this turn that nothing has
+            // checked, run the check now and feed the result back instead of
+            // taking "it works" on faith.
             if response.tool_calls.is_empty() {
-                self.conversation.add_message("assistant", &response.content);
-                if stream_now {
-                    // Text was already streamed to stdout; just end the line.
-                    println!();
-                    return Ok(String::new());
+                match self
+                    .run_verify_gate(
+                        &mut pending_verify,
+                        &mut verify_budget,
+                        &mut last_verify_failure,
+                    )
+                    .await
+                {
+                    // A deterministic check failed: record the premature answer,
+                    // feed the raw failure back, and loop so the model fixes it.
+                    GateOutcome::Retry(observation) => {
+                        if stream_now && !response.content.trim().is_empty() {
+                            println!();
+                        }
+                        self.conversation.add_message("assistant", &response.content);
+                        self.conversation.add_message("user", &observation);
+                        continue;
+                    }
+                    // Accept the finish, appending an honest "unverified" note
+                    // when we couldn't actually run the check.
+                    GateOutcome::Accept(note) => {
+                        let answer = match &note {
+                            Some(n) => format!("{}\n\n{}", response.content.trim_end(), n),
+                            None => response.content.clone(),
+                        };
+                        self.conversation.add_message("assistant", &answer);
+                        if stream_now {
+                            // The model text already streamed; print only the note.
+                            match &note {
+                                Some(n) => println!("\n{}", n),
+                                None => println!(),
+                            }
+                            return Ok(String::new());
+                        }
+                        return Ok(answer);
+                    }
                 }
-                return Ok(response.content);
             }
 
             // Record the assistant's tool-call turn, surfacing any interim text —
@@ -478,6 +544,7 @@ impl Agent {
                     Ok(text) => text,
                     Err(e) => format!("Error: {}", e),
                 };
+                self.update_verify_state(&call, &result_text, &mut pending_verify);
                 self.conversation
                     .push(Message::tool_result(&call.id, &call.name, &result_text));
             }
@@ -550,6 +617,145 @@ impl Agent {
         };
 
         Ok(resolved.to_str().map(|s| s.to_string()))
+    }
+
+    /// Whether the verify-gate can actually run a check this session: the shell
+    /// must be enabled (verifiers run code) and we must not be in read-only plan
+    /// mode (where nothing was modified to begin with).
+    fn gate_active(&self) -> bool {
+        self.allow_shell && !self.plan_mode
+    }
+
+    /// Resolve a tool's `path` argument to an absolute path under the codebase
+    /// root, mirroring how `invoke_tool` anchors relative paths, so the
+    /// verify-gate tracks and runs files by an unambiguous absolute path.
+    fn resolve_under_root(&self, path: &str) -> std::path::PathBuf {
+        let p = std::path::PathBuf::from(path);
+        if p.is_absolute() {
+            p
+        } else {
+            self.config.abs_codebase_path().join(p)
+        }
+    }
+
+    /// Update the per-turn verify state from a just-executed tool call.
+    ///
+    /// The one rule that keeps this robust: the *only* thing that clears the
+    /// pending set is a passing deterministic run (`SMOKE OK`) — never the
+    /// model's prose, and never a guess about what a `bash` call "meant". A
+    /// successful write/edit of a checkable file adds it; deleting it removes it.
+    fn update_verify_state(
+        &self,
+        call: &ToolCall,
+        result: &str,
+        pending: &mut Vec<std::path::PathBuf>,
+    ) {
+        // A passing smoke run/compile — whoever launched it — is ground truth
+        // that the code runs; stop tracking.
+        if result.starts_with("SMOKE OK") {
+            pending.clear();
+            return;
+        }
+
+        let path_arg = call.arguments.get("path").and_then(|v| v.as_str());
+        match call.name.as_str() {
+            "write_file" | "edit_file" => {
+                // Track only a *successful* write of a file we can actually check.
+                if result.starts_with("Error") {
+                    return;
+                }
+                if let Some(p) = path_arg {
+                    let abs = self.resolve_under_root(p);
+                    if is_verifiable_path(&abs) && !pending.contains(&abs) {
+                        pending.push(abs);
+                    }
+                }
+            }
+            "delete_file" => {
+                if let Some(p) = path_arg {
+                    let abs = self.resolve_under_root(p);
+                    pending.retain(|x| x != &abs);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The verify-before-done gate. Called when the model produces a final
+    /// answer (no tool calls). If it wrote runnable code this turn that no
+    /// deterministic check has passed, run the check now (the harness runs it,
+    /// not the model) and feed the raw result back rather than trusting "it
+    /// works". Bounded by `max_verify_retries` and the outer iteration cap.
+    ///
+    /// Conservatism is the safety property: when we can't confidently verify
+    /// (gate off, no checker, missing toolchain, retries spent) we accept the
+    /// finish but annotate it `unverified` — we never block a correct answer on
+    /// a command we had to guess, and never claim success we didn't check.
+    async fn run_verify_gate(
+        &mut self,
+        pending: &mut Vec<std::path::PathBuf>,
+        budget: &mut usize,
+        last_failure: &mut Option<String>,
+    ) -> GateOutcome {
+        // Nothing runnable was written, or the gate is off: accept cleanly.
+        if pending.is_empty() || !self.verify_enabled {
+            return GateOutcome::Accept(None);
+        }
+        if !self.gate_active() {
+            return GateOutcome::Accept(Some(unverified_note(
+                "the code-running tools are disabled, so it was not run",
+            )));
+        }
+        if *budget == 0 {
+            let why = last_failure
+                .as_deref()
+                .map(first_line)
+                .unwrap_or("the check did not pass");
+            return GateOutcome::Accept(Some(unverified_note(&format!(
+                "the last check still failed ({})",
+                why
+            ))));
+        }
+
+        let Some((command, timeout)) = choose_verifier(pending) else {
+            return GateOutcome::Accept(Some(unverified_note(
+                "no automatic checker is wired up for these files",
+            )));
+        };
+
+        // Run the verifier ourselves. `invoke_tool` anchors its cwd to the root.
+        let args: HashMap<String, Value> = [
+            ("command".to_string(), Value::String(command.clone())),
+            ("timeout".to_string(), Value::Number(timeout.into())),
+        ]
+        .into_iter()
+        .collect();
+        let result = match self.invoke_tool("smoke_run", args).await {
+            Ok(text) => text,
+            Err(e) => format!("Error: {}", e),
+        };
+        info!("verify-gate ran `{}`", command);
+
+        if result.starts_with("SMOKE OK") {
+            pending.clear();
+            return GateOutcome::Accept(None);
+        }
+
+        // A missing interpreter/toolchain is an environment gap, not a code bug:
+        // don't block a finish on it.
+        if verifier_unavailable(&result) {
+            return GateOutcome::Accept(Some(unverified_note(
+                "the checker tool was not available to run",
+            )));
+        }
+
+        *budget -= 1;
+        *last_failure = Some(result.clone());
+        GateOutcome::Retry(format!(
+            "[verify] You wrote code but did not run it. Before finishing I ran \
+             `{}` to check it, and it failed:\n\n{}\n\nFix the problem above, then finish.",
+            command, result
+        ))
     }
 
     /// Normalize paths, enforce confinement, and execute a tool.
@@ -1127,6 +1333,294 @@ mod tests {
         assert!(hint.contains("deploy.md"), "hint should enumerate entries: {hint}");
         std::fs::remove_dir_all(&dir).ok();
     }
+
+    // ---- Verify-gate (Phase 1) ----
+
+    /// A scripted agent rooted at `root` that actually executes tools (writes
+    /// real files, runs real commands) and auto-approves destructive calls.
+    fn scripted_agent(root: std::path::PathBuf, responses: Vec<LLMResponse>) -> Agent {
+        let mock = Arc::new(MockProvider {
+            responses: Mutex::new(VecDeque::from(responses)),
+            seen: Mutex::new(Vec::new()),
+        });
+        let config = Config {
+            codebase_path: root,
+            ..Config::default()
+        };
+        let mut agent = Agent::new(config, mock).unwrap();
+        agent.set_auto_approve(true);
+        agent.set_auto_save(false);
+        agent
+    }
+
+    /// Whether `python3` is on PATH, so the gate's real-execution tests can be
+    /// skipped (rather than spuriously failing) on a host without it.
+    fn python3_available() -> bool {
+        std::process::Command::new("python3")
+            .arg("--version")
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+    }
+
+    fn write_call(id: &str, path: &str, content: &str) -> ToolCall {
+        ToolCall {
+            id: id.to_string(),
+            name: "write_file".to_string(),
+            arguments: json!({ "path": path, "content": content, "overwrite": true }),
+        }
+    }
+
+    #[test]
+    fn is_verifiable_path_matches_python_only_for_now() {
+        use super::is_verifiable_path;
+        assert!(is_verifiable_path(std::path::Path::new("/x/foo.py")));
+        // Extension match is case-insensitive.
+        assert!(is_verifiable_path(std::path::Path::new("/x/FOO.PY")));
+        // Non-runnable and extensionless files are not tracked.
+        assert!(!is_verifiable_path(std::path::Path::new("/x/readme.md")));
+        assert!(!is_verifiable_path(std::path::Path::new("/x/Makefile")));
+    }
+
+    #[test]
+    fn choose_verifier_runs_most_recent_python_file() {
+        use super::choose_verifier;
+        let pending = vec![
+            std::path::PathBuf::from("/proj/a.py"),
+            std::path::PathBuf::from("/proj/b.py"),
+        ];
+        let (cmd, _timeout) = choose_verifier(&pending).expect("a .py file should map to a checker");
+        assert!(cmd.starts_with("python3 "), "got: {cmd}");
+        assert!(cmd.contains("b.py"), "should run the most recent file: {cmd}");
+    }
+
+    #[test]
+    fn choose_verifier_is_none_without_a_checkable_file() {
+        use super::choose_verifier;
+        let pending = vec![std::path::PathBuf::from("/proj/notes.md")];
+        assert!(choose_verifier(&pending).is_none());
+    }
+
+    #[test]
+    fn shell_quote_wraps_and_escapes() {
+        use super::shell_quote;
+        assert_eq!(shell_quote("/a/b.py"), "'/a/b.py'");
+        assert_eq!(shell_quote("o'brien.py"), r"'o'\''brien.py'");
+    }
+
+    #[test]
+    fn verifier_unavailable_detects_only_a_missing_toolchain() {
+        use super::verifier_unavailable;
+        assert!(verifier_unavailable("SMOKE FAILED ... exit code 127 ..."));
+        assert!(verifier_unavailable("sh: python3: command not found"));
+        // A real crash (syntax error, exit 1) must NOT be treated as unavailable.
+        assert!(!verifier_unavailable("SMOKE FAILED ... exit code 1 ... SyntaxError"));
+    }
+
+    #[test]
+    fn update_verify_state_tracks_python_and_clears_on_smoke_ok() {
+        let dir = fresh_temp_dir("vstate");
+        let agent = agent_rooted_at(dir.clone(), false);
+        let root = std::fs::canonicalize(&dir).unwrap();
+        let mut pending = Vec::new();
+
+        // A successful write of a .py file is tracked (by absolute path).
+        agent.update_verify_state(&write_call("1", "main.py", "x"), "Wrote 1 byte", &mut pending);
+        assert_eq!(pending, vec![root.join("main.py")]);
+
+        // A failed write is not tracked.
+        agent.update_verify_state(
+            &write_call("2", "other.py", "x"),
+            "Error: permission denied",
+            &mut pending,
+        );
+        assert_eq!(pending.len(), 1);
+
+        // A non-runnable file is ignored.
+        agent.update_verify_state(&write_call("3", "README.md", "x"), "Wrote", &mut pending);
+        assert_eq!(pending.len(), 1);
+
+        // A passing smoke run is ground truth — it clears the pending set.
+        let smoke = ToolCall {
+            id: "4".into(),
+            name: "smoke_run".into(),
+            arguments: json!({ "command": "python3 main.py" }),
+        };
+        agent.update_verify_state(&smoke, "SMOKE OK: `python3 main.py` exited 0.", &mut pending);
+        assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn update_verify_state_untracks_a_deleted_file() {
+        let dir = fresh_temp_dir("vdel");
+        let agent = agent_rooted_at(dir.clone(), false);
+        let root = std::fs::canonicalize(&dir).unwrap();
+        let mut pending = vec![root.join("main.py")];
+        let del = ToolCall {
+            id: "1".into(),
+            name: "delete_file".into(),
+            arguments: json!({ "path": "main.py" }),
+        };
+        agent.update_verify_state(&del, "Deleted", &mut pending);
+        assert!(pending.is_empty());
+    }
+
+    #[tokio::test]
+    async fn verify_gate_ignores_non_runnable_files() {
+        let dir = fresh_temp_dir("md");
+        let responses = vec![
+            response("", vec![write_call("1", "NOTES.md", "# notes\n")]),
+            response("Wrote the notes.", vec![]),
+        ];
+        let mut agent = scripted_agent(dir, responses);
+        // No checkable file written: the gate must accept cleanly, no extra turn.
+        let result = agent.run_turn("write notes").await.unwrap();
+        assert_eq!(result, "Wrote the notes.");
+    }
+
+    #[tokio::test]
+    async fn verify_gate_is_a_noop_when_disabled() {
+        let dir = fresh_temp_dir("disabled");
+        let responses = vec![
+            response("", vec![write_call("1", "app.py", "print('hi')\n")]),
+            response("Done.", vec![]),
+        ];
+        let mut agent = scripted_agent(dir, responses);
+        agent.set_verify(false);
+        // With the gate off, the .py is never checked: the answer passes through.
+        let result = agent.run_turn("write app.py").await.unwrap();
+        assert_eq!(result, "Done.");
+    }
+
+    #[tokio::test]
+    async fn verify_gate_annotates_when_shell_disabled() {
+        let dir = fresh_temp_dir("noshell");
+        let responses = vec![
+            response("", vec![write_call("1", "app.py", "print('hi')\n")]),
+            response("All done!", vec![]),
+        ];
+        let mut agent = scripted_agent(dir, responses);
+        agent.set_allow_shell(false);
+        // Can't run a checker, so accept but mark it honestly unverified.
+        let result = agent.run_turn("write app.py").await.unwrap();
+        assert!(result.starts_with("All done!"), "got: {result}");
+        assert!(result.contains("could not verify"), "got: {result}");
+        assert!(result.to_lowercase().contains("disabled"), "got: {result}");
+    }
+
+    #[tokio::test]
+    async fn verify_gate_blocks_then_accepts_after_fix() {
+        if !python3_available() {
+            eprintln!("skipping verify_gate_blocks_then_accepts_after_fix: python3 not on PATH");
+            return;
+        }
+        let dir = fresh_temp_dir("blockfix");
+        let responses = vec![
+            // 1) write a syntactically broken Python file
+            response("", vec![write_call("1", "app.py", "def broken(:\n    pass\n")]),
+            // 2) prematurely declare success -> gate runs python3, it FAILS
+            response("It works!", vec![]),
+            // 3) fix the file
+            response("", vec![write_call("2", "app.py", "print('verified')\n")]),
+            // 4) declare success -> gate runs python3, it PASSES
+            response("Fixed and verified.", vec![]),
+        ];
+        let mut agent = scripted_agent(dir, responses);
+
+        let result = agent.run_turn("write app.py").await.unwrap();
+        assert_eq!(result, "Fixed and verified.");
+
+        // The raw failure (CRITIC feedback) must have reached the conversation.
+        let msgs = agent.conversation.get_messages();
+        assert!(
+            msgs.iter()
+                .any(|m| m.content.contains("[verify]") && m.content.contains("SMOKE FAILED")),
+            "the raw verifier failure should have been fed back to the model"
+        );
+    }
+
+    #[tokio::test]
+    async fn verify_gate_respects_retry_budget() {
+        if !python3_available() {
+            eprintln!("skipping verify_gate_respects_retry_budget: python3 not on PATH");
+            return;
+        }
+        let dir = fresh_temp_dir("budget");
+        let responses = vec![
+            response("", vec![write_call("1", "app.py", "def broken(:\n")]),
+            // Insist it's done without fixing, twice.
+            response("Done.", vec![]),
+            response("Still done.", vec![]),
+        ];
+        let mut agent = scripted_agent(dir, responses);
+        agent.set_max_verify_retries(1);
+
+        let result = agent.run_turn("write app.py").await.unwrap();
+        // Budget exhausted after one failed re-run: accept, but annotate honestly.
+        assert!(result.starts_with("Still done."), "got: {result}");
+        assert!(result.contains("could not verify"), "got: {result}");
+        assert!(result.contains("still failed"), "got: {result}");
+    }
+}
+
+/// Result of the verify-gate when the model tries to finish a turn.
+enum GateOutcome {
+    /// Accept the finish. `Some(note)` appends an honest "unverified" annotation
+    /// to the answer (we couldn't run the check); `None` means it passed or
+    /// there was nothing to check.
+    Accept(Option<String>),
+    /// A deterministic check failed: feed this observation back to the model and
+    /// continue the loop so it can fix the problem.
+    Retry(String),
+}
+
+/// Whether a written/edited file is one the verify-gate knows how to check.
+fn is_verifiable_path(path: &std::path::Path) -> bool {
+    match path.extension().and_then(|e| e.to_str()) {
+        Some(ext) => {
+            let ext = ext.to_lowercase();
+            VERIFIABLE_EXTS.contains(&ext.as_str())
+        }
+        None => false,
+    }
+}
+
+/// Pick a deterministic verifier command for the files written this turn.
+///
+/// Phase 1 wires the Python rung only: run the most recently written `.py` file
+/// (smoke_run semantics — a clean exit or still-running counts as a pass).
+/// Returns `None` when nothing in `pending` has a checker, so the caller accepts
+/// the finish (annotated unverified) rather than fabricating a command. The
+/// override → project-ladder fallback lands here in Phase 2.
+fn choose_verifier(pending: &[std::path::PathBuf]) -> Option<(String, u64)> {
+    let py = pending
+        .iter()
+        .rev()
+        .find(|p| is_verifiable_path(p))?;
+    Some((format!("python3 {}", shell_quote(&py.to_string_lossy())), 10))
+}
+
+/// Single-quote a string for safe interpolation into a `sh -c` command line.
+fn shell_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', r"'\''"))
+}
+
+/// Standard suffix marking an answer the harness could not verify, so the user
+/// is never misled into thinking the code was actually run and checked.
+fn unverified_note(reason: &str) -> String {
+    format!("⚠ Note: I could not verify this runs — {}.", reason)
+}
+
+/// First line of a (possibly multi-line) string, for compact annotations.
+fn first_line(s: &str) -> &str {
+    s.lines().next().unwrap_or(s).trim()
+}
+
+/// Did the verifier fail because the interpreter/toolchain itself is missing
+/// (exit 127 / "command not found"), rather than because the code is broken?
+/// Such a failure is an environment gap and must not block a finish.
+fn verifier_unavailable(result: &str) -> bool {
+    result.contains("exit code 127") || result.to_lowercase().contains("command not found")
 }
 
 /// Render tool arguments compactly for display, truncating long values.
