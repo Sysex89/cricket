@@ -135,6 +135,17 @@ const VERIFIABLE_EXTS: &[&str] = &[
     "gd", // godot
 ];
 
+/// Interpreters whose first non-flag argument is the script to run, used by the
+/// poka-yoke precheck to spot "run a file that doesn't exist yet". Matched on
+/// the command's basename, so an absolute interpreter path also counts.
+const SCRIPT_INTERPRETERS: &[&str] =
+    &["python3", "python", "node", "deno", "ruby", "perl", "php", "bash", "sh", "zsh", "lua"];
+
+/// Extensions that mark a token as a runnable script file (so a subcommand like
+/// `pytest` or a `-m module` argument isn't mistaken for a missing file).
+const SCRIPT_EXTS: &[&str] =
+    &["py", "sh", "bash", "zsh", "js", "mjs", "cjs", "ts", "rb", "pl", "php", "lua"];
+
 /// The main agent that orchestrates tool usage and LLM interaction
 pub struct Agent {
     config: Config,
@@ -886,6 +897,26 @@ impl Agent {
             args.insert("cwd".to_string(), Value::String(cwd));
         }
 
+        // Poka-yoke: catch "run a file that doesn't exist yet" before executing,
+        // and return an actionable error instead of opaque shell noise — the
+        // model otherwise reads `No such file` as a broken environment and goes
+        // chasing it rather than just writing the file.
+        if tool_name == "bash" || tool_name == "smoke_run" {
+            if let (Some(cmd), Some(cwd)) = (
+                args.get("command").and_then(|v| v.as_str()),
+                args.get("cwd").and_then(|v| v.as_str()),
+            ) {
+                if let Some(missing) = missing_script_target(cmd, std::path::Path::new(cwd)) {
+                    return Err(anyhow::anyhow!(
+                        "`{}` does not exist (resolved under {}). If you haven't created it \
+                         yet, write it first with write_file; otherwise fix the path.",
+                        missing,
+                        cwd
+                    ));
+                }
+            }
+        }
+
         self.tool_registry
             .execute(tool_name, args)
             .await
@@ -1567,6 +1598,75 @@ mod tests {
         assert!(verifier_passed(VerifyKind::Check, "Checking foo\nFinished"));
         assert!(!verifier_passed(VerifyKind::Check, "Command exited with code 101:\nerror"));
         assert!(!verifier_passed(VerifyKind::Check, "Command timed out after 180s and was killed"));
+        // A harness error must not be mistaken for a passing check.
+        assert!(!verifier_passed(VerifyKind::Check, "Error: `app.py` does not exist"));
+    }
+
+    #[test]
+    fn looks_like_source_file_matches_scripts_only() {
+        use super::looks_like_source_file;
+        assert!(looks_like_source_file("app.py"));
+        assert!(looks_like_source_file("./x/run.SH")); // case-insensitive
+        assert!(!looks_like_source_file("pytest"));
+        assert!(!looks_like_source_file("-m"));
+        assert!(!looks_like_source_file("Makefile"));
+    }
+
+    #[test]
+    fn missing_script_target_flags_only_real_missing_scripts() {
+        use super::missing_script_target;
+        let dir = fresh_temp_dir("poka");
+        std::fs::write(dir.join("app.py"), "print(1)\n").unwrap();
+        let at = |cmd: &str| missing_script_target(cmd, &dir);
+
+        // Interpreter + a script that doesn't exist -> flagged.
+        assert_eq!(at("python3 ghost.py").as_deref(), Some("ghost.py"));
+        assert_eq!(at("node server.js").as_deref(), Some("server.js"));
+        assert_eq!(at("./run.sh").as_deref(), Some("./run.sh"));
+        // Interpreter given by absolute path still matches.
+        assert_eq!(at("/usr/bin/python3 ghost.py").as_deref(), Some("ghost.py"));
+
+        // The script exists -> not flagged (flags between interpreter and script ok).
+        assert!(at("python3 app.py").is_none());
+        assert!(at("python3 -u app.py").is_none());
+
+        // No file argument, a -m module, a subcommand, or a non-script -> never flagged.
+        for ok in [
+            "python3 -c \"print(1)\"",
+            "python3 -m pytest",
+            "cargo check",
+            "make",
+            "godot --headless --check-only",
+            "ls -la",
+        ] {
+            assert!(at(ok).is_none(), "{ok} should not be flagged");
+        }
+    }
+
+    #[tokio::test]
+    async fn smoke_run_on_missing_file_is_rejected_with_guidance() {
+        let dir = fresh_temp_dir("ghostrun");
+        let mut agent = scripted_agent(dir, vec![]);
+        let mut args = std::collections::HashMap::new();
+        args.insert("command".to_string(), json!("python3 ghost.py"));
+        let err = agent.invoke_tool("smoke_run", args).await.unwrap_err();
+        let msg = format!("{err}");
+        assert!(
+            msg.contains("ghost.py") && msg.contains("does not exist") && msg.contains("write_file"),
+            "got: {msg}"
+        );
+    }
+
+    #[tokio::test]
+    async fn bash_allows_an_existing_script() {
+        let dir = fresh_temp_dir("realrun");
+        std::fs::write(dir.join("ok.sh"), "echo hi\n").unwrap();
+        let mut agent = scripted_agent(dir, vec![]);
+        let mut args = std::collections::HashMap::new();
+        args.insert("command".to_string(), json!("sh -n ok.sh"));
+        // File exists -> precheck passes; `sh -n` runs and reports no problem.
+        let out = agent.invoke_tool("bash", args).await.unwrap();
+        assert!(!out.contains("does not exist"), "got: {out}");
     }
 
     #[test]
@@ -1829,7 +1929,11 @@ fn verifier_passed(kind: VerifyKind, result: &str) -> bool {
     match kind {
         VerifyKind::Run => result.starts_with("SMOKE OK"),
         VerifyKind::Check => {
-            !result.starts_with("Command exited with code") && !result.contains("timed out after")
+            !result.starts_with("Command exited with code")
+                && !result.contains("timed out after")
+                // A harness error (e.g. the poka-yoke precheck, a spawn failure)
+                // is surfaced as "Error: …" and must never count as a pass.
+                && !result.starts_with("Error")
         }
     }
 }
@@ -1837,6 +1941,51 @@ fn verifier_passed(kind: VerifyKind, result: &str) -> bool {
 /// Single-quote a string for safe interpolation into a `sh -c` command line.
 fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', r"'\''"))
+}
+
+/// Whether `tok` looks like a runnable script file (has a known script
+/// extension), used to avoid flagging subcommands/flags as missing files.
+fn looks_like_source_file(tok: &str) -> bool {
+    std::path::Path::new(tok)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| SCRIPT_EXTS.contains(&e.to_lowercase().as_str()))
+        .unwrap_or(false)
+}
+
+/// Poka-yoke: if `command` runs a script file that doesn't exist (resolved
+/// against `cwd`), return the token the model wrote so the caller can hand back
+/// a clear "write it first" error instead of opaque shell output. Deliberately
+/// narrow — only `interpreter script …` and a direct `./script` — to stay
+/// high-precision; anything ambiguous (subcommands, `-m module`, `&&` chains,
+/// commands that create their target) returns `None` and runs normally.
+fn missing_script_target(command: &str, cwd: &std::path::Path) -> Option<String> {
+    let tokens: Vec<&str> = command.split_whitespace().collect();
+    let first = *tokens.first()?;
+    let base = first.rsplit('/').next().unwrap_or(first);
+
+    let candidate = if SCRIPT_INTERPRETERS.contains(&base) {
+        // `interpreter [flags] script …` — the first non-flag argument.
+        *tokens[1..].iter().find(|t| !t.starts_with('-'))?
+    } else if looks_like_source_file(first) {
+        // A script executed directly, e.g. `./run.sh` or `/abs/app.py`.
+        first
+    } else {
+        return None;
+    };
+
+    // Only a token that actually looks like a script file is worth checking.
+    if !looks_like_source_file(candidate) {
+        return None;
+    }
+
+    let path = std::path::Path::new(candidate);
+    let resolved = if path.is_absolute() { path.to_path_buf() } else { cwd.join(path) };
+    if resolved.exists() {
+        None
+    } else {
+        Some(candidate.to_string())
+    }
 }
 
 /// Standard suffix marking an answer the harness could not verify, so the user
