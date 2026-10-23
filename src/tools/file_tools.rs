@@ -8,6 +8,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use super::{truncate_output, Tool};
+use crate::sandbox::confine;
 
 /// Default number of lines returned when no explicit limit is given, so a huge
 /// file doesn't blow the token budget. The model can request more via offset.
@@ -16,6 +17,24 @@ const DEFAULT_READ_LINES: usize = 2_000;
 /// Hard cap on characters returned from a read, regardless of line count
 /// (guards against files with very long lines).
 const MAX_FILE_OUTPUT_CHARS: usize = 16_000;
+
+fn is_secret_path(path: &str) -> bool {
+    let lower = path.to_lowercase();
+    if lower.contains("key.mistral")
+        || lower.contains("key.openrouter")
+        || lower.ends_with("/key")
+        || lower == "key"
+    {
+        return true;
+    }
+    if lower.contains(".env") && !lower.ends_with(".example") && !lower.contains(".sample") {
+        // Allow reading .env.example etc if explicitly named, but block actual .env
+        if lower.ends_with(".env") || lower.contains("/.env") {
+            return true;
+        }
+    }
+    false
+}
 
 /// Tool for reading files
 #[derive(Debug, Clone)]
@@ -53,6 +72,10 @@ impl Tool for ReadFileTool {
             .ok_or_else(|| anyhow::anyhow!("Missing required parameter: path"))?
             .as_str()
             .ok_or_else(|| anyhow::anyhow!("Parameter 'path' must be a string"))?;
+
+        if is_secret_path(path) {
+            anyhow::bail!("Access to secrets/keys is blocked");
+        }
 
         let offset: Option<usize> = args
             .get("offset")
@@ -108,6 +131,10 @@ impl Tool for WriteFileTool {
             .ok_or_else(|| anyhow::anyhow!("Missing required parameter: path"))?
             .as_str()
             .ok_or_else(|| anyhow::anyhow!("Parameter 'path' must be a string"))?;
+
+        if is_secret_path(path) {
+            anyhow::bail!("Access to secrets/keys is blocked");
+        }
 
         let content = args
             .get("content")

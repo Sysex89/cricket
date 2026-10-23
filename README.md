@@ -138,6 +138,7 @@ Options:
       --temperature <T>       Sampling temperature [default: 0.2]
       --max-iterations <N>    Max model<->tool round trips per turn [default: 10]
   -y, --yes                   Auto-approve destructive tool calls
+      --plan                  Start in read-only plan mode
       --no-stream             Disable streaming output
       --resume <SESSION_ID>   Resume a saved session by id
       --continue              Resume the most recently updated session
@@ -148,6 +149,8 @@ Options:
       --confine               Restrict all tool file access to the -p directory
       --no-shell              Disable the bash, smoke_run, and freeform git tools
       --reprompt              Sharpen a terse first request before acting on it
+      --no-verify             Disable the verify-before-done gate
+      --verify-cmd <CMD>      Override verify gate command (e.g. "make test")
       --list-tools            List available tools and exit
   -v, --verbose               Enable verbose logging
   -i, --interactive           Start in interactive mode (default)

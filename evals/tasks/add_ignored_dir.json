@@ -1,0 +1,14 @@
+{
+  "id": "add_ignored_dir",
+  "name": "Add .cargo to IGNORED_DIRS",
+  "prompt": "Add \".cargo\" to the IGNORED_DIRS array in src/tools/mod.rs.",
+  "setup": "",
+  "cleanup": "",
+  "graders": [
+    {
+      "type": "shell",
+      "cmd": "./evals/graders/has_pattern.sh src/tools/mod.rs '\"\\.cargo\"'"
+    }
+  ],
+  "timeout_seconds": 120
+}

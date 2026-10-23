@@ -1,10 +1,52 @@
-use anyhow::Result;
+use anyhow::{Context, Result};
 use async_trait::async_trait;
 use serde_json::{json, Value};
 use std::collections::HashMap;
+use std::process::Stdio;
+use std::time::Duration;
+use tokio::process::Command;
 
-use super::shell_tools::execute_command;
+use super::truncate_output;
 use super::Tool;
+
+/// Upper bound on characters of git output returned to the model.
+const MAX_GIT_OUTPUT_CHARS: usize = 12_000;
+
+/// Hard ceiling on a command's timeout in seconds.
+const MAX_TIMEOUT_SECS: u64 = 600;
+
+/// Allowlist of git subcommands that are permitted.
+const ALLOWED_GIT_SUBCOMMANDS: &[&str] = &[
+    "add",
+    "am",
+    "bisect",
+    "branch",
+    "checkout",
+    "cherry-pick",
+    "clean",
+    "clone",
+    "commit",
+    "diff",
+    "fetch",
+    "grep",
+    "log",
+    "ls-files",
+    "merge",
+    "mv",
+    "pull",
+    "push",
+    "rebase",
+    "reset",
+    "restore",
+    "rev-parse",
+    "rm",
+    "show",
+    "stash",
+    "status",
+    "switch",
+    "tag",
+    "worktree",
+];
 
 /// Tool for executing git commands
 #[derive(Debug, Clone)]
@@ -17,7 +59,11 @@ impl Tool for GitTool {
     }
 
     fn description(&self) -> &str {
-        "Execute git commands"
+        "Execute git commands (allowlisted, destructive operations require approval)"
+    }
+
+    fn is_destructive(&self) -> bool {
+        true
     }
 
     fn parameters(&self) -> &str {
@@ -57,10 +103,79 @@ impl Tool for GitTool {
     }
 }
 
-/// Execute a git command
+fn is_git_subcommand_allowed(cmd: &str) -> bool {
+    // cmd is the args after git, possibly with flags; first token is subcommand
+    let mut parts = cmd.split_whitespace();
+    let sub = match parts.next() {
+        Some(s) => s,
+        None => return false,
+    };
+    ALLOWED_GIT_SUBCOMMANDS.contains(&sub)
+}
+
+/// Execute a git command safely using Command::new without shell
 pub async fn execute_git_command(command: &str, timeout: u64, cwd: Option<&str>) -> Result<String> {
-    let full_command = format!("git {}", command);
-    execute_command(&full_command, timeout, cwd).await
+    if !is_git_subcommand_allowed(command) {
+        anyhow::bail!(
+            "Git subcommand not allowed by allowlist: {}",
+            command.split_whitespace().next().unwrap_or(command)
+        );
+    }
+
+    let timeout = timeout.clamp(1, MAX_TIMEOUT_SECS);
+
+    let mut cmd_args: Vec<String> = command
+        .split_whitespace()
+        .map(|s| s.to_string())
+        .collect();
+
+    let mut cmd = Command::new("git");
+    cmd.args(&cmd_args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    if let Some(dir) = cwd {
+        cmd.current_dir(dir);
+    }
+
+    let child = cmd
+        .spawn()
+        .with_context(|| format!("Failed to spawn git {}", command))?;
+
+    let output = match tokio::time::timeout(Duration::from_secs(timeout), child.wait_with_output()).await {
+        Ok(result) => result.with_context(|| format!("Failed to run git {}", command))?,
+        Err(_elapsed) => {
+            return Ok(format!(
+                "Command timed out after {}s and was killed: git {}\n\
+                 (Increase the timeout.)",
+                timeout, command
+            ));
+        }
+    };
+
+    let stdout_str = String::from_utf8_lossy(&output.stdout).to_string();
+    let stderr_str = String::from_utf8_lossy(&output.stderr).to_string();
+    let exit_code = output.status.code().unwrap_or(-1);
+
+    let mut combined = String::new();
+    if !stdout_str.is_empty() {
+        combined.push_str(&stdout_str);
+    }
+    if !stderr_str.is_empty() {
+        if !combined.is_empty() {
+            combined.push('\n');
+        }
+        combined.push_str(&stderr_str);
+    }
+
+    let combined = truncate_output(&combined, MAX_GIT_OUTPUT_CHARS);
+
+    if exit_code != 0 {
+        Ok(format!("Command exited with code {}:\n{}", exit_code, combined))
+    } else {
+        Ok(combined)
+    }
 }
 
 /// Specialized git commands as separate tools for easier usage

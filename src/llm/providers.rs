@@ -1,14 +1,16 @@
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use futures_util::StreamExt;
-use log::{debug, error};
+use log::{debug, error, warn};
 use reqwest::Client;
 use serde_json::{json, Value};
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::time::sleep;
 
 use crate::config::Config;
 use crate::Provider;
+use crate::obs;
 
 use super::{LLMRequest, LLMResponse, Message, TokenSink, ToolCall, ToolChoice, ToolSpec, Usage};
 
@@ -43,6 +45,46 @@ pub trait LLMProvider: Send + Sync {
 }
 
 /// Mistral AI provider
+
+fn is_retryable_status(status: reqwest::StatusCode) -> bool {
+    status == reqwest::StatusCode::TOO_MANY_REQUESTS
+        || status == reqwest::StatusCode::REQUEST_TIMEOUT
+        || status.as_u16() == 529
+        || status.is_server_error()
+}
+
+fn is_retryable_error(err: &anyhow::Error) -> bool {
+    let msg = err.to_string().to_lowercase();
+    msg.contains("timeout")
+        || msg.contains("connection")
+        || msg.contains("temporar")
+        || msg.contains("rate limit")
+        || msg.contains("too many")
+}
+
+async fn with_retry<F, Fut, T>(mut f: F, max_attempts: usize) -> Result<T>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T>>,
+{
+    let mut attempts = 0;
+    loop {
+        attempts += 1;
+        match f().await {
+            Ok(v) => return Ok(v),
+            Err(e) => {
+                if attempts >= max_attempts || !is_retryable_error(&e) {
+                    return Err(e);
+                }
+                let backoff = Duration::from_millis(250 * (1 << (attempts - 1)));
+                warn!("Retryable error (attempt {}/{}): {}. Retrying in {:?}", attempts, max_attempts, e, backoff);
+                sleep(backoff).await;
+            }
+        }
+    }
+}
+
+
 #[derive(Debug, Clone)]
 pub struct MistralProvider {
     client: Client,
@@ -53,43 +95,76 @@ pub struct MistralProvider {
 impl LLMProvider for MistralProvider {
     async fn chat(&self, request: LLMRequest) -> Result<LLMResponse> {
         let url = self.config.get_api_url();
-
-        // Mistral speaks the OpenAI-style chat/tools format.
         let payload = build_openai_payload(&request, false, "any");
 
         debug!("Sending request to Mistral API: {}", url);
 
-        let mut req_builder = self.client.post(&url);
-        for (key, value) in self.config.get_headers() {
-            req_builder = req_builder.header(key, value);
+        let client = self.client.clone();
+        let config = self.config.clone();
+        let url_clone = url.clone();
+        let payload_clone = payload.clone();
+        let req = request.clone();
+        let model_name = request.model.clone();
+        let timer = obs::Timer::start();
+
+        let res = with_retry(
+            move || {
+                let client = client.clone();
+                let config = config.clone();
+                let url = url_clone.clone();
+                let payload = payload_clone.clone();
+                let req = req.clone();
+                async move {
+                    let mut req_builder = client.post(&url);
+                    for (key, value) in config.get_headers() {
+                        req_builder = req_builder.header(key, value);
+                    }
+
+                    let response = req_builder
+                        .json(&payload)
+                        .timeout(Duration::from_secs(config.timeout))
+                        .send()
+                        .await
+                        .context("Failed to send request to Mistral API")?;
+
+                    let status = response.status();
+                    let body = response
+                        .text()
+                        .await
+                        .context("Failed to read response from Mistral API")?;
+
+                    if !status.is_success() {
+                        error!("Mistral API error: {} - {}", status, body);
+                        if is_retryable_status(status) {
+                            return Err(anyhow::anyhow!("API error: {} - {}", status, truncate_string(&body, 200)));
+                        }
+                        return Err(anyhow::anyhow!("API error: {} - {}", status, truncate_string(&body, 200)));
+                    }
+
+                    let json: Value = serde_json::from_str(&body)
+                        .context("Failed to parse Mistral API response")?;
+
+                    parse_mistral_response(&json, &req)
+                }
+            },
+            3,
+        )
+        .await;
+
+        match &res {
+            Ok(r) => {
+                if let Some(u) = &r.usage {
+                    obs::log_model_call(&model_name, Some(u.prompt_tokens), Some(u.completion_tokens), Some(u.total_tokens), timer.elapsed_ms(), true);
+                    obs::log_tokens(u.prompt_tokens, u.completion_tokens, u.total_tokens);
+                } else {
+                    obs::log_model_call(&model_name, None, None, None, timer.elapsed_ms(), true);
+                }
+            }
+            Err(_) => {
+                obs::log_model_call(&model_name, None, None, None, timer.elapsed_ms(), false);
+            }
         }
-
-        let response = req_builder
-            .json(&payload)
-            .timeout(Duration::from_secs(self.config.timeout))
-            .send()
-            .await
-            .context("Failed to send request to Mistral API")?;
-
-        let status = response.status();
-        let body = response
-            .text()
-            .await
-            .context("Failed to read response from Mistral API")?;
-
-        if !status.is_success() {
-            error!("Mistral API error: {} - {}", status, body);
-            return Err(anyhow::anyhow!(
-                "API error: {} - {}",
-                status,
-                truncate_string(&body, 200)
-            ));
-        }
-
-        let json: Value = serde_json::from_str(&body)
-            .context("Failed to parse Mistral API response")?;
-
-        parse_mistral_response(&json, &request)
+        res
     }
 
     async fn chat_stream(
@@ -135,42 +210,76 @@ pub struct OpenAIProvider {
 impl LLMProvider for OpenAIProvider {
     async fn chat(&self, request: LLMRequest) -> Result<LLMResponse> {
         let url = self.config.get_api_url();
-
         let payload = build_openai_payload(&request, false, "required");
 
         debug!("Sending request to OpenAI API: {}", url);
 
-        let mut req_builder = self.client.post(&url);
-        for (key, value) in self.config.get_headers() {
-            req_builder = req_builder.header(key, value);
+        let client = self.client.clone();
+        let config = self.config.clone();
+        let url_clone = url.clone();
+        let payload_clone = payload.clone();
+        let req = request.clone();
+        let model_name = request.model.clone();
+        let timer = obs::Timer::start();
+
+        let res = with_retry(
+            move || {
+                let client = client.clone();
+                let config = config.clone();
+                let url = url_clone.clone();
+                let payload = payload_clone.clone();
+                let req = req.clone();
+                async move {
+                    let mut req_builder = client.post(&url);
+                    for (key, value) in config.get_headers() {
+                        req_builder = req_builder.header(key, value);
+                    }
+
+                    let response = req_builder
+                        .json(&payload)
+                        .timeout(Duration::from_secs(config.timeout))
+                        .send()
+                        .await
+                        .context("Failed to send request to OpenAI API")?;
+
+                    let status = response.status();
+                    let body = response
+                        .text()
+                        .await
+                        .context("Failed to read response from OpenAI API")?;
+
+                    if !status.is_success() {
+                        error!("OpenAI API error: {} - {}", status, body);
+                        if is_retryable_status(status) {
+                            return Err(anyhow::anyhow!("API error: {} - {}", status, truncate_string(&body, 200)));
+                        }
+                        return Err(anyhow::anyhow!("API error: {} - {}", status, truncate_string(&body, 200)));
+                    }
+
+                    let json: Value = serde_json::from_str(&body)
+                        .context("Failed to parse OpenAI API response")?;
+
+                    parse_openai_response(&json, &req)
+                }
+            },
+            3,
+        )
+        .await;
+
+        match &res {
+            Ok(r) => {
+                if let Some(u) = &r.usage {
+                    obs::log_model_call(&model_name, Some(u.prompt_tokens), Some(u.completion_tokens), Some(u.total_tokens), timer.elapsed_ms(), true);
+                    obs::log_tokens(u.prompt_tokens, u.completion_tokens, u.total_tokens);
+                } else {
+                    obs::log_model_call(&model_name, None, None, None, timer.elapsed_ms(), true);
+                }
+            }
+            Err(_) => {
+                obs::log_model_call(&model_name, None, None, None, timer.elapsed_ms(), false);
+            }
         }
-
-        let response = req_builder
-            .json(&payload)
-            .timeout(Duration::from_secs(self.config.timeout))
-            .send()
-            .await
-            .context("Failed to send request to OpenAI API")?;
-
-        let status = response.status();
-        let body = response
-            .text()
-            .await
-            .context("Failed to read response from OpenAI API")?;
-
-        if !status.is_success() {
-            error!("OpenAI API error: {} - {}", status, body);
-            return Err(anyhow::anyhow!(
-                "API error: {} - {}",
-                status,
-                truncate_string(&body, 200)
-            ));
-        }
-
-        let json: Value = serde_json::from_str(&body)
-            .context("Failed to parse OpenAI API response")?;
-
-        parse_openai_response(&json, &request)
+        res
     }
 
     async fn chat_stream(
@@ -230,36 +339,71 @@ impl LLMProvider for OllamaProvider {
 
         debug!("Sending request to Ollama API: {}", url);
 
-        let mut req_builder = self.client.post(&url);
-        // Ollama doesn't typically need auth
-        req_builder = req_builder.header("Content-Type", "application/json");
+        let client = self.client.clone();
+        let config = self.config.clone();
+        let url_clone = url.clone();
+        let payload_clone = payload.clone();
+        let req = request.clone();
+        let model_name = request.model.clone();
+        let timer = obs::Timer::start();
 
-        let response = req_builder
-            .json(&payload)
-            .timeout(Duration::from_secs(self.config.timeout * 2)) // Ollama can be slower
-            .send()
-            .await
-            .context("Failed to send request to Ollama API")?;
+        let res = with_retry(
+            move || {
+                let client = client.clone();
+                let config = config.clone();
+                let url = url_clone.clone();
+                let payload = payload_clone.clone();
+                let req = req.clone();
+                async move {
+                    let mut req_builder = client.post(&url);
+                    // Ollama doesn't typically need auth
+                    req_builder = req_builder.header("Content-Type", "application/json");
 
-        let status = response.status();
-        let body = response
-            .text()
-            .await
-            .context("Failed to read response from Ollama API")?;
+                    let response = req_builder
+                        .json(&payload)
+                        .timeout(Duration::from_secs(config.timeout * 2)) // Ollama can be slower
+                        .send()
+                        .await
+                        .context("Failed to send request to Ollama API")?;
 
-        if !status.is_success() {
-            error!("Ollama API error: {} - {}", status, body);
-            return Err(anyhow::anyhow!(
-                "API error: {} - {}",
-                status,
-                truncate_string(&body, 200)
-            ));
+                    let status = response.status();
+                    let body = response
+                        .text()
+                        .await
+                        .context("Failed to read response from Ollama API")?;
+
+                    if !status.is_success() {
+                        error!("Ollama API error: {} - {}", status, body);
+                        if is_retryable_status(status) {
+                            return Err(anyhow::anyhow!("API error: {} - {}", status, truncate_string(&body, 200)));
+                        }
+                        return Err(anyhow::anyhow!("API error: {} - {}", status, truncate_string(&body, 200)));
+                    }
+
+                    let json: Value = serde_json::from_str(&body)
+                        .context("Failed to parse Ollama API response")?;
+
+                    parse_ollama_response(&json, &req)
+                }
+            },
+            3,
+        )
+        .await;
+
+        match &res {
+            Ok(r) => {
+                if let Some(u) = &r.usage {
+                    obs::log_model_call(&model_name, Some(u.prompt_tokens), Some(u.completion_tokens), Some(u.total_tokens), timer.elapsed_ms(), true);
+                    obs::log_tokens(u.prompt_tokens, u.completion_tokens, u.total_tokens);
+                } else {
+                    obs::log_model_call(&model_name, None, None, None, timer.elapsed_ms(), true);
+                }
+            }
+            Err(_) => {
+                obs::log_model_call(&model_name, None, None, None, timer.elapsed_ms(), false);
+            }
         }
-
-        let json: Value = serde_json::from_str(&body)
-            .context("Failed to parse Ollama API response")?;
-
-        parse_ollama_response(&json, &request)
+        res
     }
 
     async fn chat_stream(

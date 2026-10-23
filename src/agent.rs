@@ -7,6 +7,7 @@ use std::sync::Arc;
 use crate::config::Config;
 use crate::llm::providers::LLMProvider;
 use crate::llm::{Conversation, Message, RequestBuilder, StdoutSink, ToolCall, ToolChoice, Usage};
+use crate::obs;
 use crate::router::{ModelRouter, TaskKind};
 use crate::session::{self, Session};
 use crate::tools::parse_tool_call;
@@ -321,7 +322,7 @@ impl Agent {
         ADVERTISED_TOOLS
             .iter()
             .copied()
-            .filter(|t| self.allow_shell || (*t != "bash" && *t != "git" && *t != "smoke_run"))
+            .filter(|t| self.allow_shell || (*t != "bash" && *t != "git" && *t != "smoke_run" && !t.starts_with("git_")))
             // Only offer search_docs when there's actually something to search and
             // we can reach it: under --confine the docs live outside the root.
             .filter(|t| *t != "search_docs" || (!self.confine && docs_available()))
@@ -619,7 +620,14 @@ impl Agent {
         }
 
         info!("→ {}({})", call.name, compact_args(&args));
-        self.invoke_tool(&call.name, args).await
+        let timer = obs::Timer::start();
+        let res = self.invoke_tool(&call.name, args).await;
+        let dur = timer.elapsed_ms();
+        match &res {
+            Ok(_) => obs::log_tool_call(&call.name, dur, true, None),
+            Err(_) => obs::log_tool_call(&call.name, dur, false, None),
+        }
+        res
     }
 
     /// Resolve the working directory for a shell/git tool call, anchoring it to
@@ -828,16 +836,20 @@ impl Agent {
         ]
         .into_iter()
         .collect();
+        let timer = obs::Timer::start();
         let result = match self.invoke_tool(tool, args).await {
             Ok(text) => text,
             Err(e) => format!("Error: {}", e),
         };
+        let dur = timer.elapsed_ms();
         info!("verify-gate ran `{}`", command);
 
         if verifier_passed(kind, &result) {
             pending.clear();
+            obs::log_verification(&command, dur, true, true);
             return GateOutcome::Accept(None);
         }
+        obs::log_verification(&command, dur, true, false);
 
         // A missing interpreter/toolchain is an environment gap, not a code bug:
         // don't block a finish on it.
@@ -967,6 +979,7 @@ impl Agent {
         if !self.compact_enabled || self.conversation.estimated_tokens() < self.compact_threshold {
             return;
         }
+        let timer = obs::Timer::start();
 
         let messages = self.conversation.get_messages();
         let system: Vec<Message> = messages.iter().filter(|m| m.role == "system").cloned().collect();
@@ -1011,14 +1024,19 @@ impl Agent {
         }
 
         if older.len() < 2 {
+            obs::log_compaction(older.len(), timer.elapsed_ms(), false);
             return;
         }
 
         let summary = match self.summarize(older).await {
             Ok(s) if !s.trim().is_empty() => s,
-            Ok(_) => return,
+            Ok(_) => {
+                obs::log_compaction(older.len(), timer.elapsed_ms(), false);
+                return;
+            }
             Err(e) => {
                 log::warn!("Compaction skipped: {}", e);
+                obs::log_compaction(older.len(), timer.elapsed_ms(), false);
                 return;
             }
         };
@@ -1038,6 +1056,7 @@ impl Agent {
             older.len(),
             self.router.model_for(TaskKind::Light)
         );
+        obs::log_compaction(older.len(), timer.elapsed_ms(), true);
     }
 
     /// Rewrite a terse user request into a tighter, scope-preserving task

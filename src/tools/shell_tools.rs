@@ -8,6 +8,16 @@ use tokio::process::Command;
 use serde_json::{json, Value};
 use super::{truncate_output, Tool};
 
+fn redact_secrets(s: &str) -> String {
+    let mut out = s.to_string();
+    if out.contains("key.mistral") || out.contains("key.openrouter") || out.contains("cat key") || out.contains("echo") && (out.contains("key")) {
+        if let Ok(re) = regex::Regex::new(r"[A-Za-z0-9_\-]{20,}") {
+            out = re.replace_all(&out, "<redacted>").to_string();
+        }
+    }
+    out
+}
+
 /// Upper bound on characters of shell output returned to the model. Shell
 /// commands can emit huge output (test runs, `cat` of a big file); without a
 /// cap that output is re-sent on every subsequent tool iteration.
@@ -95,6 +105,25 @@ pub async fn execute_command(command: &str, timeout: u64, cwd: Option<&str>) -> 
         cmd.current_dir(dir);
     }
 
+    // Minimize environment exposure
+    cmd.env_clear();
+    if let Ok(path) = std::env::var("PATH") {
+        cmd.env("PATH", path);
+    }
+    if let Ok(term) = std::env::var("TERM") {
+        cmd.env("TERM", term);
+    }
+    if let Ok(lang) = std::env::var("LANG") {
+        cmd.env("LANG", lang);
+    }
+    if let Ok(lc_all) = std::env::var("LC_ALL") {
+        cmd.env("LC_ALL", lc_all);
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        // Only minimal HOME if absolutely necessary; avoid leaking full env
+        // Keep HOME minimal - some tools need it but avoid passing API keys
+    }
+
     let child = cmd
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -135,6 +164,7 @@ pub async fn execute_command(command: &str, timeout: u64, cwd: Option<&str>) -> 
         combined.push_str(&stderr_str);
     }
 
+    let combined = redact_secrets(&combined);
     let combined = truncate_output(&combined, MAX_SHELL_OUTPUT_CHARS);
 
     if exit_code != 0 {

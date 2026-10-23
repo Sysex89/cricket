@@ -84,3 +84,6 @@ clean:
 
 run:
 	cargo run --release --
+
+eval:
+	@./evals/run.sh

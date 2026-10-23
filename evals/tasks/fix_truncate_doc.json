@@ -1,0 +1,14 @@
+{
+  "id": "fix_truncate_doc",
+  "name": "Improve truncate_output docs",
+  "prompt": "Add a short doc comment above truncate_output explaining it keeps head and tail with ellipsis marker.",
+  "setup": "",
+  "cleanup": "",
+  "graders": [
+    {
+      "type": "shell",
+      "cmd": "./evals/graders/has_pattern.sh src/tools/mod.rs 'head and tail.*ellipsis'"
+    }
+  ],
+  "timeout_seconds": 120
+}

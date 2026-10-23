@@ -9,6 +9,7 @@ use std::path::PathBuf;
 mod agent;
 mod config;
 mod llm;
+mod obs;
 mod router;
 mod sandbox;
 mod session;
