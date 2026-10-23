@@ -29,10 +29,14 @@ impl Tool for SearchDocsTool {
 
     fn description(&self) -> &str {
         "Search the user's local library/API documentation (e.g. SDL, Godot) stored \
-         in ~/.cricket/docs. Use this FIRST for any question about a library, \
-         framework, API, or \"documentation\" — before searching the system, running \
-         a doc generator, or fetching the web. Keep the query a single short term (a \
-         function or class name like \"haptic\" or \"Sprite2D\"); matching is \
+         in ~/.cricket/docs. Use it FIRST whenever you touch a library, framework, or \
+         API: to answer a documentation question, to confirm a function/class \
+         signature or return value BEFORE writing code against it, and — especially — \
+         the moment a build error, a compiler warning, or unexpected runtime behavior \
+         mentions a library symbol, BEFORE guessing or blaming the environment (do not \
+         assume the library is mis-installed). Prefer this over searching the system, \
+         running a doc generator, or fetching the web. Keep the query a single short \
+         term (a function or class name like \"SDL_Init\" or \"Sprite2D\"); matching is \
          case-insensitive. Optionally narrow to a subfolder such as \"sdl3\" or \"godot4\" \
          — an approximate name is fine (\"godot4\" finds \"godot4.7\")."
     }

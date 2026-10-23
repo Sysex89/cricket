@@ -106,10 +106,15 @@ fn docs_hint_for(dir: &std::path::Path) -> Option<String> {
 
     Some(format!(
         "\n\nThe user vendors reference docs locally in {dir} (currently: {listing}). \
-         When a request mentions a library, framework, API, or \"documentation\" (e.g. \
-         SDL, Godot), use the search_docs tool FIRST to answer it. Do NOT search the \
-         system (no `find /usr`, no regenerating docs), do NOT fetch the web, and do \
-         NOT fall back on training knowledge until search_docs comes up empty.",
+         Reach for the search_docs tool whenever you work with a library, framework, or \
+         API (e.g. SDL, Godot): when a request mentions one or its \"documentation\", call \
+         search_docs FIRST; when you write code against one, confirm the exact signature \
+         and return value with search_docs instead of trusting memory; and when a compile \
+         error, a warning, or unexpected runtime behavior names a library symbol (e.g. \
+         SDL_Init), search_docs that symbol BEFORE guessing or assuming the environment is \
+         broken. Do NOT search the system (no `find /usr`), do NOT regenerate docs, do NOT \
+         fetch the web, and do NOT fall back on training knowledge until search_docs comes \
+         up empty.",
         dir = dir.display(),
         listing = listing,
     ))
@@ -972,14 +977,37 @@ impl Agent {
             return;
         }
 
-        let split = non_system.len() - self.keep_recent;
-        let older = &non_system[..split];
+        // Pin the original task. The first non-system message is the user's
+        // initial request; folding it into the summary lets a cheap light model
+        // mangle or drop it, and the agent loses the plot (observed in practice:
+        // after a burst of tool calls it summarized the task away and started
+        // asking the user what to do). Keep it verbatim and exclude it from the
+        // slice we summarize.
+        let pinned_task: Option<Message> =
+            non_system.first().filter(|m| m.role == "user").cloned();
+        let body = &non_system[if pinned_task.is_some() { 1 } else { 0 }..];
+
+        if body.len() <= self.keep_recent {
+            return;
+        }
+
+        let split = body.len() - self.keep_recent;
+        let older = &body[..split];
 
         // Keep the recent tail, but don't let it start with an orphaned tool
         // result (providers reject a tool message without its preceding call).
-        let mut recent = non_system[split..].to_vec();
+        let mut recent = body[split..].to_vec();
         while recent.first().map(|m| m.role == "tool").unwrap_or(false) {
             recent.remove(0);
+        }
+
+        // If the tail was nothing but orphaned tool results — e.g. a burst of
+        // parallel tool calls all landed past the split — stripping empties it.
+        // Compacting now would discard those just-arrived results wholesale and
+        // summarize the turn mid-flight, so skip this round; better to sit
+        // briefly over the threshold than to nuke the tail.
+        if recent.is_empty() {
+            return;
         }
 
         if older.len() < 2 {
@@ -996,6 +1024,9 @@ impl Agent {
         };
 
         let mut rebuilt = system;
+        if let Some(task) = pinned_task {
+            rebuilt.push(task);
+        }
         rebuilt.push(Message::new(
             "user",
             &format!("[Summary of earlier conversation]\n{}", summary),
@@ -1417,6 +1448,87 @@ mod tests {
         assert!(final_turn.len() < 20);
     }
 
+    #[tokio::test]
+    async fn compaction_skips_when_tail_is_all_tool_results() {
+        // A burst of parallel tool calls (e.g. ten search_docs at once) leaves the
+        // recent tail as nothing but tool results. Stripping orphaned tool results
+        // would empty it and summarize the turn mid-flight, losing the just-arrived
+        // observations. Guard: skip compaction and leave the conversation intact.
+        let mock = Arc::new(MockProvider {
+            responses: Mutex::new(VecDeque::from(vec![response("UNEXPECTED summary", vec![])])),
+            seen: Mutex::new(Vec::new()),
+        });
+        let mut agent = Agent::new(Config::default(), mock.clone()).unwrap();
+        agent.set_auto_save(false);
+
+        let big = "doc text ".repeat(400);
+        let calls: Vec<ToolCall> = (0..12)
+            .map(|i| ToolCall {
+                id: format!("c{i}"),
+                name: "search_docs".to_string(),
+                arguments: json!({ "query": format!("SDL_{i}") }),
+            })
+            .collect();
+        let mut seeded = vec![
+            Message::new("user", "TASK: build minesweeper in SDL3"),
+            Message::assistant_tool_calls("", calls),
+        ];
+        for i in 0..12 {
+            seeded.push(Message::tool_result(&format!("c{i}"), "search_docs", &big));
+        }
+        agent.conversation.set_messages(seeded.clone());
+        assert!(agent.conversation.estimated_tokens() >= 6000);
+
+        agent.maybe_compact().await;
+
+        // Nothing was summarized: the model was never called and history is intact.
+        assert!(
+            mock.seen.lock().unwrap().is_empty(),
+            "summarizer must not run when the tail is all tool results"
+        );
+        let after = agent.conversation.get_messages();
+        assert_eq!(after.len(), seeded.len(), "conversation should be untouched");
+        assert!(after.iter().any(|m| m.content == "TASK: build minesweeper in SDL3"));
+        assert!(
+            !after.iter().any(|m| m.content.contains("[Summary of earlier conversation]")),
+            "no summary should have been injected"
+        );
+    }
+
+    #[tokio::test]
+    async fn compaction_preserves_the_original_task_verbatim() {
+        // When compaction does run, the user's first request must survive verbatim
+        // rather than being folded into (and possibly mangled by) the summary.
+        let mock = Arc::new(MockProvider {
+            responses: Mutex::new(VecDeque::from(vec![response("SUMMARY of middle work", vec![])])),
+            seen: Mutex::new(Vec::new()),
+        });
+        let mut agent = Agent::new(Config::default(), mock.clone()).unwrap();
+        agent.set_auto_save(false);
+
+        let big = "x".repeat(2000);
+        let mut seeded = vec![Message::new("user", "ORIGINAL TASK: build minesweeper in SDL3")];
+        for i in 0..20 {
+            seeded.push(Message::new("assistant", &format!("reply {} {}", i, big)));
+            seeded.push(Message::new("user", &format!("follow up {}", i)));
+        }
+        agent.conversation.set_messages(seeded);
+        assert!(agent.conversation.estimated_tokens() >= 6000);
+
+        agent.maybe_compact().await;
+
+        let after = agent.conversation.get_messages();
+        let task_idx = after
+            .iter()
+            .position(|m| m.role == "user" && m.content == "ORIGINAL TASK: build minesweeper in SDL3")
+            .expect("pinned task must survive verbatim");
+        let sum_idx = after
+            .iter()
+            .position(|m| m.content.contains("[Summary of earlier conversation]"))
+            .expect("a summary should have been injected");
+        assert!(task_idx < sum_idx, "the task must come before the summary");
+    }
+
     #[test]
     fn docs_hint_is_none_when_dir_missing_or_empty() {
         // Missing directory: no hint.
@@ -1444,6 +1556,13 @@ mod tests {
         assert!(hint.contains("search_docs"), "hint should name the tool: {hint}");
         // ...and list actual contents so the model has a concrete target.
         assert!(hint.contains("deploy.md"), "hint should enumerate entries: {hint}");
+        // The hint must also steer the model to the docs while debugging — not just
+        // for "documentation" questions — since that's the trap observed in practice
+        // (chasing a phantom environment bug instead of grepping the docs).
+        assert!(
+            hint.contains("SDL_Init") && hint.contains("environment"),
+            "hint should cover the build/debug trigger: {hint}"
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 
