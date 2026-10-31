@@ -404,6 +404,18 @@ tuned around Mistral and other open-weights models.
 Point `--provider openai --api-url <url>` at any OpenAI-standard endpoint (e.g. a
 local vLLM/llama.cpp server or a hosted open-weights gateway) to use it.
 
+## Provider retries
+
+Non-streaming calls (including `--no-stream`) use typed failures to decide whether
+retrying can help. HTTP 408, 429, and server errors, plus connection failures and
+timeouts, receive up to three total attempts with the existing exponential delay.
+Other HTTP failures and malformed JSON responses are returned immediately,
+regardless of words such as "timeout" in the server's error message.
+
+HTTP status and retry headers are retained separately from redacted diagnostics.
+Retry-After scheduling, jitter, an overall retry deadline, and streaming retries
+remain future work.
+
 ## Architecture
 
 ```

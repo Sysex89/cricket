@@ -54,13 +54,39 @@ fn is_retryable_status(status: reqwest::StatusCode) -> bool {
         || status.is_server_error()
 }
 
+/// Diagnostics are sanitized before construction; raw reqwest errors are not
+/// retained as sources because their URL may contain credentials.
+#[derive(Debug, thiserror::Error)]
+enum ProviderFailure {
+    #[error("API error: {status} - {message}")]
+    Http {
+        status: reqwest::StatusCode,
+        // Preserve these for the next step's Retry-After scheduling policy.
+        #[allow(dead_code)]
+        retry_after: Option<String>,
+        #[allow(dead_code)]
+        retry_after_ms: Option<String>,
+        message: String,
+    },
+    #[error("{message}")]
+    Transport { kind: TransportKind, message: String },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TransportKind {
+    Timeout,
+    Connect,
+    Other,
+}
+
 fn is_retryable_error(err: &anyhow::Error) -> bool {
-    let msg = err.to_string().to_lowercase();
-    msg.contains("timeout")
-        || msg.contains("connection")
-        || msg.contains("temporar")
-        || msg.contains("rate limit")
-        || msg.contains("too many")
+    match err.downcast_ref::<ProviderFailure>() {
+        Some(ProviderFailure::Http { status, .. }) => is_retryable_status(*status),
+        Some(ProviderFailure::Transport { kind, .. }) => {
+            matches!(kind, TransportKind::Timeout | TransportKind::Connect)
+        }
+        None => false,
+    }
 }
 
 /// Reqwest errors can include the full request URL, which may contain userinfo
@@ -72,13 +98,56 @@ fn safe_transport_error(
     explicit_key: Option<&str>,
     context: &str,
 ) -> anyhow::Error {
+    let kind = if error.is_timeout() {
+        TransportKind::Timeout
+    } else if error.is_connect() {
+        TransportKind::Connect
+    } else {
+        TransportKind::Other
+    };
     let safe_endpoint = redact_url_for_debug(endpoint);
     let mut message = error.to_string();
     if let Some(url) = error.url() {
         message = message.replace(url.as_str(), &redact_url_for_debug(url.as_str()));
     }
     message = message.replace(endpoint, &safe_endpoint);
-    anyhow::anyhow!("{}: {}", context, redact(&message, explicit_key))
+    ProviderFailure::Transport {
+        kind,
+        message: format!("{}: {}", context, redact(&message, explicit_key)),
+    }.into()
+}
+
+async fn non_streaming_body(
+    response: reqwest::Response,
+    endpoint: &str,
+    explicit_key: Option<&str>,
+    provider: &str,
+) -> Result<String> {
+    let status = response.status();
+    let retry_header = |name: &str| response.headers().get(name)
+        .and_then(|value| value.to_str().ok()).map(|value| redact(value, explicit_key));
+    let retry_after = retry_header("retry-after");
+    let retry_after_ms = retry_header("retry-after-ms");
+    let body = match response.text().await {
+        Ok(body) => body,
+        Err(error) => {
+            let error = safe_transport_error(error, endpoint, explicit_key,
+                &format!("Failed to read response from {} API", provider));
+            if status.is_success() { return Err(error); }
+            // A failed error-body read must not turn a permanent HTTP status
+            // into a retryable transport failure.
+            error.to_string()
+        }
+    };
+    if !status.is_success() {
+        let safe_body = redact(&body, explicit_key);
+        error!("{} API error: {} - {}", provider, status, safe_body);
+        return Err(ProviderFailure::Http {
+            status, retry_after, retry_after_ms,
+            message: truncate_string(&safe_body, 200),
+        }.into());
+    }
+    Ok(body)
 }
 
 async fn with_retry<F, Fut, T>(mut f: F, max_attempts: usize) -> Result<T>
@@ -151,25 +220,9 @@ impl LLMProvider for MistralProvider {
                             "Failed to send request to Mistral API",
                         ))?;
 
-                    let status = response.status();
-                    let body = response
-                        .text()
-                        .await
-                        .map_err(|error| safe_transport_error(
-                            error,
-                            &url,
-                            config.api_key.as_deref(),
-                            "Failed to read response from Mistral API",
-                        ))?;
-
-                    if !status.is_success() {
-                        let safe_body = redact(&body, config.api_key.as_deref());
-                        error!("Mistral API error: {} - {}", status, safe_body);
-                        if is_retryable_status(status) {
-                            return Err(anyhow::anyhow!("API error: {} - {}", status, truncate_string(&safe_body, 200)));
-                        }
-                        return Err(anyhow::anyhow!("API error: {} - {}", status, truncate_string(&safe_body, 200)));
-                    }
+                    let body = non_streaming_body(
+                        response, &url, config.api_key.as_deref(), "Mistral",
+                    ).await?;
 
                     let json: Value = serde_json::from_str(&body)
                         .context("Failed to parse Mistral API response")?;
@@ -284,25 +337,9 @@ impl LLMProvider for OpenAIProvider {
                             "Failed to send request to OpenAI API",
                         ))?;
 
-                    let status = response.status();
-                    let body = response
-                        .text()
-                        .await
-                        .map_err(|error| safe_transport_error(
-                            error,
-                            &url,
-                            config.api_key.as_deref(),
-                            "Failed to read response from OpenAI API",
-                        ))?;
-
-                    if !status.is_success() {
-                        let safe_body = redact(&body, config.api_key.as_deref());
-                        error!("OpenAI API error: {} - {}", status, safe_body);
-                        if is_retryable_status(status) {
-                            return Err(anyhow::anyhow!("API error: {} - {}", status, truncate_string(&safe_body, 200)));
-                        }
-                        return Err(anyhow::anyhow!("API error: {} - {}", status, truncate_string(&safe_body, 200)));
-                    }
+                    let body = non_streaming_body(
+                        response, &url, config.api_key.as_deref(), "OpenAI",
+                    ).await?;
 
                     let json: Value = serde_json::from_str(&body)
                         .context("Failed to parse OpenAI API response")?;
@@ -426,25 +463,9 @@ impl LLMProvider for OllamaProvider {
                             "Failed to send request to Ollama API",
                         ))?;
 
-                    let status = response.status();
-                    let body = response
-                        .text()
-                        .await
-                        .map_err(|error| safe_transport_error(
-                            error,
-                            &url,
-                            config.api_key.as_deref(),
-                            "Failed to read response from Ollama API",
-                        ))?;
-
-                    if !status.is_success() {
-                        let safe_body = redact(&body, config.api_key.as_deref());
-                        error!("Ollama API error: {} - {}", status, safe_body);
-                        if is_retryable_status(status) {
-                            return Err(anyhow::anyhow!("API error: {} - {}", status, truncate_string(&safe_body, 200)));
-                        }
-                        return Err(anyhow::anyhow!("API error: {} - {}", status, truncate_string(&safe_body, 200)));
-                    }
+                    let body = non_streaming_body(
+                        response, &url, config.api_key.as_deref(), "Ollama",
+                    ).await?;
 
                     let json: Value = serde_json::from_str(&body)
                         .context("Failed to parse Ollama API response")?;
@@ -1259,6 +1280,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn retry_classification_uses_typed_metadata_through_context() {
+        for (status, retryable) in [(400, false), (401, false), (408, true), (429, true), (503, true), (529, true)] {
+            let error = anyhow::Error::new(ProviderFailure::Http {
+                status: reqwest::StatusCode::from_u16(status).unwrap(),
+                retry_after: None,
+                retry_after_ms: None,
+                message: "timeout connection temporary rate limit too many".into(),
+            }).context("provider failed");
+            assert_eq!(is_retryable_error(&error), retryable, "status {status}");
+        }
+        assert!(!is_retryable_error(&anyhow::anyhow!("timeout connection rate limit")));
+        for (kind, retryable) in [(TransportKind::Timeout, true), (TransportKind::Connect, true), (TransportKind::Other, false)] {
+            let error = anyhow::Error::new(ProviderFailure::Transport { kind, message: "unrelated text".into() });
+            assert_eq!(is_retryable_error(&error), retryable);
+        }
+    }
+
+    #[test]
     fn native_tool_calls_with_string_arguments() {
         let message = json!({
             "role": "assistant",
@@ -1528,6 +1567,110 @@ mod tests {
             c.api_key = Some("test-key".to_string());
             c.timeout = 10;
             c
+        }
+
+        fn success_body(provider: Provider) -> Value {
+            match provider {
+                Provider::Ollama => json!({
+                    "model":"mock", "message":{"role":"assistant","content":"recovered"}, "done":true,
+                }),
+                _ => json!({
+                    "model":"mock", "choices":[{"message":{"role":"assistant","content":"recovered"}, "finish_reason":"stop"}],
+                }),
+            }
+        }
+
+        #[tokio::test]
+        async fn non_streaming_transient_statuses_recover_for_every_provider() {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            for provider in [Provider::Mistral, Provider::Openai, Provider::Ollama] {
+                for status in [429, 503] {
+                    let server = MockServer::start().await;
+                    let count = Arc::new(AtomicUsize::new(0));
+                    let requests = count.clone();
+                    Mock::given(method("POST"))
+                        .respond_with(move |_: &wiremock::Request| {
+                            if requests.fetch_add(1, Ordering::SeqCst) == 0 {
+                                // No magic retry words: classification must use the status.
+                                ResponseTemplate::new(status).set_body_string("busy")
+                            } else {
+                                ResponseTemplate::new(200).set_body_json(success_body(provider))
+                            }
+                        }).expect(2).mount(&server).await;
+                    let client = create_provider(&cfg(&server.uri(), provider)).await.unwrap();
+                    assert_eq!(client.chat(LLMRequest::default()).await.unwrap().content, "recovered");
+                    assert_eq!(count.load(Ordering::SeqCst), 2);
+                }
+            }
+        }
+
+        #[tokio::test]
+        async fn non_streaming_permanent_statuses_never_retry_even_with_retry_words() {
+            for provider in [Provider::Mistral, Provider::Openai, Provider::Ollama] {
+                for status in [400, 401] {
+                    let server = MockServer::start().await;
+                    Mock::given(method("POST"))
+                        .respond_with(ResponseTemplate::new(status)
+                            .set_body_string("timeout connection temporarily rate limit too many: test-key"))
+                        .expect(1).mount(&server).await;
+                    let client = create_provider(&cfg(&server.uri(), provider)).await.unwrap();
+                    let error = client.chat(LLMRequest::default()).await.unwrap_err();
+                    assert!(!is_retryable_error(&error));
+                    assert!(error.to_string().contains(&status.to_string()));
+                    assert!(!format!("{error:#?}").contains("test-key"));
+                }
+            }
+        }
+
+        #[tokio::test]
+        async fn non_streaming_exhaustion_preserves_status_headers_and_redaction() {
+            for provider in [Provider::Mistral, Provider::Openai, Provider::Ollama] {
+                let server = MockServer::start().await;
+                Mock::given(method("POST"))
+                    .respond_with(ResponseTemplate::new(503)
+                        .insert_header("Retry-After", "2")
+                        .insert_header("retry-after-ms", "2000")
+                        .set_body_string("test-key unavailable"))
+                    .expect(3).mount(&server).await;
+                let client = create_provider(&cfg(&server.uri(), provider)).await.unwrap();
+                let error = client.chat(LLMRequest::default()).await.unwrap_err();
+                let Some(ProviderFailure::Http { status, retry_after, retry_after_ms, .. }) = error.downcast_ref() else {
+                    panic!("HTTP metadata was lost: {error}");
+                };
+                assert_eq!(*status, reqwest::StatusCode::SERVICE_UNAVAILABLE);
+                assert_eq!(retry_after.as_deref(), Some("2"));
+                assert_eq!(retry_after_ms.as_deref(), Some("2000"));
+                assert!(error.to_string().contains("<redacted>"));
+                assert!(!format!("{error:#?}").contains("test-key"));
+            }
+        }
+
+        #[tokio::test]
+        async fn malformed_success_response_is_not_retried() {
+            for provider in [Provider::Mistral, Provider::Openai, Provider::Ollama] {
+                let server = MockServer::start().await;
+                Mock::given(method("POST"))
+                    .respond_with(ResponseTemplate::new(200).set_body_string("timeout connection busy"))
+                    .expect(1).mount(&server).await;
+                let client = create_provider(&cfg(&server.uri(), provider)).await.unwrap();
+                let error = client.chat(LLMRequest::default()).await.unwrap_err();
+                assert!(!is_retryable_error(&error));
+            }
+        }
+
+        #[tokio::test]
+        async fn sanitized_transport_error_retains_timeout_category() {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_millis(100)))
+                .mount(&server).await;
+            let endpoint = format!("{}/?token=test-key", server.uri());
+            let raw_error = Client::new().post(&endpoint).timeout(Duration::from_millis(10))
+                .send().await.unwrap_err();
+            let error = safe_transport_error(raw_error, &endpoint, Some("test-key"), "request failed");
+            assert!(matches!(error.downcast_ref(), Some(ProviderFailure::Transport { kind: TransportKind::Timeout, .. })));
+            assert!(is_retryable_error(&error));
+            assert!(!format!("{error:#?}").contains("test-key"));
         }
 
         #[tokio::test]

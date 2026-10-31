@@ -33,12 +33,17 @@ Reviewed 2026-11-01. Status describes the compiled application, not proposed fea
    Validation: all 157 Rust tests, the build, and isolated CLI checks passed.
    Building now requires Rust 1.89 or newer.
 
-2. **Typed retries — open.** Preserve HTTP status, retry headers, and transport
-   categories separately from redacted diagnostic text. Share bounded exponential
-   backoff with jitter across providers and streaming request setup. Honor
-   Retry-After and an overall deadline. Retry transient failures; do not silently
-   replay streams after content has been emitted. Test transient recovery,
-   permanent errors, exhausted budgets, and interrupted streams with mock servers.
+2. **Typed retries — partial; classification completed 2026-11-01.**
+   Non-streaming Mistral, OpenAI-compatible, and Ollama calls now classify typed
+   HTTP/transport failures instead of diagnostic
+   substrings. HTTP status and retry headers survive redaction and context;
+   transient statuses, connect errors, and timeouts use the existing three-attempt
+   policy. Regression tests cover 429/503 recovery, immediate 400/401 failures,
+   attempt exhaustion, malformed successful responses, and credential redaction.
+   Validation: all 163 Rust tests and the build passed.
+   Remaining: honor Retry-After, add jitter and an overall deadline, and share the
+   policy with streaming request setup. Never silently replay streams after
+   content has been emitted. Test interrupted streams when adding that behavior.
 
 3. **Persistent verification state — open.** Store project identity, pending files,
    content hashes, and incomplete-scan state in sessions. Revalidate confinement
