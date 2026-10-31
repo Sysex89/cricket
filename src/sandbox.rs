@@ -33,10 +33,14 @@ fn normalize_lexical(path: &Path) -> PathBuf {
 /// (not-yet-existing) remainder. This means a symlink pointing outside the root
 /// is caught even when the final path component doesn't exist yet (e.g. the
 /// target of a `write_file` that creates a new file under a symlinked dir).
-fn resolve_existing_prefix(path: &Path) -> PathBuf {
+fn resolve_existing_prefix(path: &Path) -> Result<PathBuf> {
     let mut existing = path.to_path_buf();
     let mut tail: Vec<OsString> = Vec::new();
-    while !existing.exists() {
+    while match std::fs::symlink_metadata(&existing) {
+        Ok(_) => false,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+        Err(e) => return Err(e.into()),
+    } {
         match existing.file_name() {
             Some(name) => {
                 tail.push(name.to_os_string());
@@ -47,11 +51,12 @@ fn resolve_existing_prefix(path: &Path) -> PathBuf {
             None => break,
         }
     }
-    let mut resolved = std::fs::canonicalize(&existing).unwrap_or(existing);
+    // Fail closed for dangling symlinks and inaccessible prefixes.
+    let mut resolved = std::fs::canonicalize(&existing)?;
     for name in tail.iter().rev() {
         resolved.push(name);
     }
-    resolved
+    Ok(resolved)
 }
 
 /// Resolve `candidate` (possibly relative) against `root` and ensure it stays
@@ -65,7 +70,7 @@ pub fn confine(root: &Path, candidate: &Path) -> Result<PathBuf> {
     } else {
         root.join(candidate)
     };
-    let resolved = resolve_existing_prefix(&normalize_lexical(&absolute));
+    let resolved = resolve_existing_prefix(&normalize_lexical(&absolute))?;
 
     if resolved == root || resolved.starts_with(&root) {
         Ok(resolved)
@@ -151,5 +156,17 @@ mod tests {
         assert!(confine(&root, Path::new("escape/secret.txt")).is_err());
         std::fs::remove_dir_all(&root).ok();
         std::fs::remove_dir_all(&outside).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dangling_symlink_cannot_redirect_a_new_file() {
+        let root = temp_root("dangling");
+        let outside = temp_root("dangling-outside");
+        std::os::unix::fs::symlink(outside.join("not-created"), root.join("alias")).unwrap();
+        assert!(confine(&root, Path::new("alias")).is_err());
+        assert!(confine(&root, Path::new("alias/new.txt")).is_err());
+        std::fs::remove_dir_all(root).unwrap();
+        std::fs::remove_dir_all(outside).unwrap();
     }
 }

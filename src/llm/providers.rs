@@ -8,7 +8,8 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::sleep;
 
-use crate::config::Config;
+use crate::config::{redact_url_for_debug, Config};
+use crate::security::redact;
 use crate::Provider;
 use crate::obs;
 
@@ -62,6 +63,24 @@ fn is_retryable_error(err: &anyhow::Error) -> bool {
         || msg.contains("too many")
 }
 
+/// Reqwest errors can include the full request URL, which may contain userinfo
+/// or query credentials. Keep the useful error text while replacing the URL
+/// and any configured API key before it reaches logs or the agent.
+fn safe_transport_error(
+    error: reqwest::Error,
+    endpoint: &str,
+    explicit_key: Option<&str>,
+    context: &str,
+) -> anyhow::Error {
+    let safe_endpoint = redact_url_for_debug(endpoint);
+    let mut message = error.to_string();
+    if let Some(url) = error.url() {
+        message = message.replace(url.as_str(), &redact_url_for_debug(url.as_str()));
+    }
+    message = message.replace(endpoint, &safe_endpoint);
+    anyhow::anyhow!("{}: {}", context, redact(&message, explicit_key))
+}
+
 async fn with_retry<F, Fut, T>(mut f: F, max_attempts: usize) -> Result<T>
 where
     F: FnMut() -> Fut,
@@ -97,7 +116,7 @@ impl LLMProvider for MistralProvider {
         let url = self.config.get_api_url();
         let payload = build_openai_payload(&request, false, "any");
 
-        debug!("Sending request to Mistral API: {}", url);
+        debug!("Sending request to Mistral API: {}", redact_url_for_debug(&url));
 
         let client = self.client.clone();
         let config = self.config.clone();
@@ -125,20 +144,31 @@ impl LLMProvider for MistralProvider {
                         .timeout(Duration::from_secs(config.timeout))
                         .send()
                         .await
-                        .context("Failed to send request to Mistral API")?;
+                        .map_err(|error| safe_transport_error(
+                            error,
+                            &url,
+                            config.api_key.as_deref(),
+                            "Failed to send request to Mistral API",
+                        ))?;
 
                     let status = response.status();
                     let body = response
                         .text()
                         .await
-                        .context("Failed to read response from Mistral API")?;
+                        .map_err(|error| safe_transport_error(
+                            error,
+                            &url,
+                            config.api_key.as_deref(),
+                            "Failed to read response from Mistral API",
+                        ))?;
 
                     if !status.is_success() {
-                        error!("Mistral API error: {} - {}", status, body);
+                        let safe_body = redact(&body, config.api_key.as_deref());
+                        error!("Mistral API error: {} - {}", status, safe_body);
                         if is_retryable_status(status) {
-                            return Err(anyhow::anyhow!("API error: {} - {}", status, truncate_string(&body, 200)));
+                            return Err(anyhow::anyhow!("API error: {} - {}", status, truncate_string(&safe_body, 200)));
                         }
-                        return Err(anyhow::anyhow!("API error: {} - {}", status, truncate_string(&body, 200)));
+                        return Err(anyhow::anyhow!("API error: {} - {}", status, truncate_string(&safe_body, 200)));
                     }
 
                     let json: Value = serde_json::from_str(&body)
@@ -181,7 +211,14 @@ impl LLMProvider for MistralProvider {
         let req_builder = req_builder
             .json(&payload)
             .timeout(Duration::from_secs(self.config.timeout.saturating_mul(20)));
-        stream_openai_compatible(req_builder, sink, "Mistral").await
+        stream_openai_compatible(
+            req_builder,
+            sink,
+            "Mistral",
+            &url,
+            self.config.api_key.as_deref(),
+        )
+        .await
     }
 
     fn name(&self) -> &str {
@@ -212,7 +249,7 @@ impl LLMProvider for OpenAIProvider {
         let url = self.config.get_api_url();
         let payload = build_openai_payload(&request, false, "required");
 
-        debug!("Sending request to OpenAI API: {}", url);
+        debug!("Sending request to OpenAI API: {}", redact_url_for_debug(&url));
 
         let client = self.client.clone();
         let config = self.config.clone();
@@ -240,20 +277,31 @@ impl LLMProvider for OpenAIProvider {
                         .timeout(Duration::from_secs(config.timeout))
                         .send()
                         .await
-                        .context("Failed to send request to OpenAI API")?;
+                        .map_err(|error| safe_transport_error(
+                            error,
+                            &url,
+                            config.api_key.as_deref(),
+                            "Failed to send request to OpenAI API",
+                        ))?;
 
                     let status = response.status();
                     let body = response
                         .text()
                         .await
-                        .context("Failed to read response from OpenAI API")?;
+                        .map_err(|error| safe_transport_error(
+                            error,
+                            &url,
+                            config.api_key.as_deref(),
+                            "Failed to read response from OpenAI API",
+                        ))?;
 
                     if !status.is_success() {
-                        error!("OpenAI API error: {} - {}", status, body);
+                        let safe_body = redact(&body, config.api_key.as_deref());
+                        error!("OpenAI API error: {} - {}", status, safe_body);
                         if is_retryable_status(status) {
-                            return Err(anyhow::anyhow!("API error: {} - {}", status, truncate_string(&body, 200)));
+                            return Err(anyhow::anyhow!("API error: {} - {}", status, truncate_string(&safe_body, 200)));
                         }
-                        return Err(anyhow::anyhow!("API error: {} - {}", status, truncate_string(&body, 200)));
+                        return Err(anyhow::anyhow!("API error: {} - {}", status, truncate_string(&safe_body, 200)));
                     }
 
                     let json: Value = serde_json::from_str(&body)
@@ -296,7 +344,14 @@ impl LLMProvider for OpenAIProvider {
         let req_builder = req_builder
             .json(&payload)
             .timeout(Duration::from_secs(self.config.timeout.saturating_mul(20)));
-        stream_openai_compatible(req_builder, sink, "OpenAI").await
+        stream_openai_compatible(
+            req_builder,
+            sink,
+            "OpenAI",
+            &url,
+            self.config.api_key.as_deref(),
+        )
+        .await
     }
 
     fn name(&self) -> &str {
@@ -337,7 +392,7 @@ impl LLMProvider for OllamaProvider {
             payload["tools"] = tools_to_openai_json(&request.tools);
         }
 
-        debug!("Sending request to Ollama API: {}", url);
+        debug!("Sending request to Ollama API: {}", redact_url_for_debug(&url));
 
         let client = self.client.clone();
         let config = self.config.clone();
@@ -364,20 +419,31 @@ impl LLMProvider for OllamaProvider {
                         .timeout(Duration::from_secs(config.timeout * 2)) // Ollama can be slower
                         .send()
                         .await
-                        .context("Failed to send request to Ollama API")?;
+                        .map_err(|error| safe_transport_error(
+                            error,
+                            &url,
+                            config.api_key.as_deref(),
+                            "Failed to send request to Ollama API",
+                        ))?;
 
                     let status = response.status();
                     let body = response
                         .text()
                         .await
-                        .context("Failed to read response from Ollama API")?;
+                        .map_err(|error| safe_transport_error(
+                            error,
+                            &url,
+                            config.api_key.as_deref(),
+                            "Failed to read response from Ollama API",
+                        ))?;
 
                     if !status.is_success() {
-                        error!("Ollama API error: {} - {}", status, body);
+                        let safe_body = redact(&body, config.api_key.as_deref());
+                        error!("Ollama API error: {} - {}", status, safe_body);
                         if is_retryable_status(status) {
-                            return Err(anyhow::anyhow!("API error: {} - {}", status, truncate_string(&body, 200)));
+                            return Err(anyhow::anyhow!("API error: {} - {}", status, truncate_string(&safe_body, 200)));
                         }
-                        return Err(anyhow::anyhow!("API error: {} - {}", status, truncate_string(&body, 200)));
+                        return Err(anyhow::anyhow!("API error: {} - {}", status, truncate_string(&safe_body, 200)));
                     }
 
                     let json: Value = serde_json::from_str(&body)
@@ -431,7 +497,7 @@ impl LLMProvider for OllamaProvider {
             .header("Content-Type", "application/json")
             .json(&payload)
             .timeout(Duration::from_secs(self.config.timeout.saturating_mul(40)));
-        stream_ollama(req_builder, sink).await
+        stream_ollama(req_builder, sink, &url, self.config.api_key.as_deref()).await
     }
 
     fn name(&self) -> &str {
@@ -789,20 +855,30 @@ async fn stream_openai_compatible(
     req_builder: reqwest::RequestBuilder,
     sink: &mut (dyn TokenSink + Send),
     provider: &str,
+    endpoint: &str,
+    explicit_key: Option<&str>,
 ) -> Result<LLMResponse> {
     let response = req_builder
         .send()
         .await
-        .with_context(|| format!("Failed to send request to {} API", provider))?;
+        .map_err(|error| {
+            safe_transport_error(
+                error,
+                endpoint,
+                explicit_key,
+                &format!("Failed to send request to {} API", provider),
+            )
+        })?;
 
     let status = response.status();
     if !status.is_success() {
         let body = response.text().await.unwrap_or_default();
-        error!("{} API error: {} - {}", provider, status, body);
+        let safe_body = redact(&body, explicit_key);
+        error!("{} API error: {} - {}", provider, status, safe_body);
         return Err(anyhow::anyhow!(
             "API error: {} - {}",
             status,
-            truncate_string(&body, 200)
+            truncate_string(&safe_body, 200)
         ));
     }
 
@@ -815,7 +891,9 @@ async fn stream_openai_compatible(
     let mut tool_accum: Vec<ToolAccum> = Vec::new();
 
     while let Some(chunk) = stream.next().await {
-        let chunk = chunk.context("Error reading stream chunk")?;
+        let chunk = chunk.map_err(|error| {
+            safe_transport_error(error, endpoint, explicit_key, "Error reading stream chunk")
+        })?;
         buffer.push_str(&String::from_utf8_lossy(&chunk));
 
         while let Some(nl) = buffer.find('\n') {
@@ -877,20 +955,30 @@ async fn stream_openai_compatible(
 async fn stream_ollama(
     req_builder: reqwest::RequestBuilder,
     sink: &mut (dyn TokenSink + Send),
+    endpoint: &str,
+    explicit_key: Option<&str>,
 ) -> Result<LLMResponse> {
     let response = req_builder
         .send()
         .await
-        .context("Failed to send request to Ollama API")?;
+        .map_err(|error| {
+            safe_transport_error(
+                error,
+                endpoint,
+                explicit_key,
+                "Failed to send request to Ollama API",
+            )
+        })?;
 
     let status = response.status();
     if !status.is_success() {
         let body = response.text().await.unwrap_or_default();
-        error!("Ollama API error: {} - {}", status, body);
+        let safe_body = redact(&body, explicit_key);
+        error!("Ollama API error: {} - {}", status, safe_body);
         return Err(anyhow::anyhow!(
             "API error: {} - {}",
             status,
-            truncate_string(&body, 200)
+            truncate_string(&safe_body, 200)
         ));
     }
 
@@ -903,7 +991,9 @@ async fn stream_ollama(
     let mut tool_calls: Vec<ToolCall> = Vec::new();
 
     while let Some(chunk) = stream.next().await {
-        let chunk = chunk.context("Error reading stream chunk")?;
+        let chunk = chunk.map_err(|error| {
+            safe_transport_error(error, endpoint, explicit_key, "Error reading stream chunk")
+        })?;
         buffer.push_str(&String::from_utf8_lossy(&chunk));
 
         while let Some(nl) = buffer.find('\n') {
@@ -1491,7 +1581,7 @@ mod tests {
         async fn http_error_status_is_surfaced() {
             let server = MockServer::start().await;
             Mock::given(method("POST"))
-                .respond_with(ResponseTemplate::new(500).set_body_string("boom"))
+                .respond_with(ResponseTemplate::new(500).set_body_string("failure echoed test-key"))
                 .mount(&server)
                 .await;
 
@@ -1501,6 +1591,7 @@ mod tests {
             };
             let err = provider.chat(LLMRequest::default()).await.unwrap_err();
             assert!(err.to_string().contains("500"));
+            assert!(!err.to_string().contains("test-key"));
         }
 
         #[tokio::test]

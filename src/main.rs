@@ -12,6 +12,7 @@ mod llm;
 mod obs;
 mod router;
 mod sandbox;
+mod security;
 mod session;
 mod tools;
 
@@ -118,8 +119,8 @@ struct Args {
     #[arg(long)]
     confine: bool,
 
-    /// Disable the code-running tools (`bash`, `smoke_run`) and freeform `git`
-    /// entirely. Combine with --confine for exclusive access to a single dir.
+    /// Disable the code-running tools (`bash`, `smoke_run`) and all Git helpers
+    /// entirely. Combine with --confine to restrict built-in file tools to a single dir.
     #[arg(long)]
     no_shell: bool,
 
@@ -192,7 +193,7 @@ async fn main() -> Result<()> {
     }
 
     info!("Starting Cricket CLI Agent");
-    debug!("Args: {:?}", args);
+    debug!("Provider: {}, model: {}", args.provider, args.model);
 
     // Build configuration. Resolve the API key first: an explicit
     // --api-key/LLM_API_KEY wins, otherwise fall back to a `key.<provider>`
@@ -278,7 +279,7 @@ async fn main() -> Result<()> {
 
     // Handle single command mode
     if let Some(command) = args.command {
-        info!("Executing command: {}", command);
+        info!("Executing command: {}", security::redact(&command, config.api_key.as_deref()));
         let result = agent.execute_command(&command).await;
         match result {
             // Streamed answers are already on stdout and come back empty.
@@ -287,7 +288,10 @@ async fn main() -> Result<()> {
                     println!("{}", response);
                 }
             }
-            Err(e) => error!("Command failed: {}", e),
+            Err(e) => return Err(e.context("Command failed")),
+        }
+        if agent.last_turn_unverified() {
+            anyhow::bail!("Changes remain unverified");
         }
         return Ok(());
     }

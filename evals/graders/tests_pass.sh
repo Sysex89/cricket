@@ -1,14 +1,10 @@
-#!/bin/bash
-# Run cargo test quickly and report pass/fail
-if cargo test --quiet 2>&1 | tail -5 | grep -q "test result:"; then
-  if cargo test --quiet 2>&1 | grep -q "FAILED\|failed:"; then
-    echo '{"passed": false, "details": "tests failed"}'
-    exit 0
-  else
-    echo '{"passed": true, \"details\": "tests pass"}'
-    exit 0
-  fi
+#!/usr/bin/env bash
+set -o pipefail
+OUTPUT=$(cargo test --quiet 2>&1)
+STATUS=$?
+if [ "$STATUS" -eq 0 ] && grep -q 'test result: ok' <<<"$OUTPUT"; then
+  printf '%s\n' '{"passed": true, "details": "cargo test passed"}'
 else
-  echo '{"passed": false, "details": "could not determine"}'
-  exit 0
+  printf '%s\n' '{"passed": false, "details": "cargo test failed or produced no test result"}'
 fi
+exit 0

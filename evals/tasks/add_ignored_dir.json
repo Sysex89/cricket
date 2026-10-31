@@ -2,12 +2,16 @@
   "id": "add_ignored_dir",
   "name": "Add .cargo to IGNORED_DIRS",
   "prompt": "Add \".cargo\" to the IGNORED_DIRS array in src/tools/mod.rs.",
-  "setup": "",
+  "setup": "python3 evals/setup/reset_task.py add_ignored_dir",
   "cleanup": "",
   "graders": [
     {
       "type": "shell",
       "cmd": "./evals/graders/has_pattern.sh src/tools/mod.rs '\"\\.cargo\"'"
+    },
+    {
+      "type": "shell",
+      "cmd": "./evals/graders/tests_pass.sh"
     }
   ],
   "timeout_seconds": 120

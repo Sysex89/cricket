@@ -86,4 +86,5 @@ run:
 	cargo run --release --
 
 eval:
+	@python3 -m unittest evals.test_runner
 	@./evals/run.sh

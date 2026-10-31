@@ -104,6 +104,9 @@ pub async fn grep_search(
     exclude_pattern: Option<&str>,
 ) -> Result<String> {
     let search_path = Path::new(path);
+    if crate::security::is_secret_path(search_path) {
+        anyhow::bail!("Access to secrets/keys is blocked");
+    }
 
     if !search_path.exists() {
         return Err(anyhow::anyhow!("Path not found: {}", path));
@@ -243,6 +246,10 @@ fn collect_files(
     for entry in entries {
         let entry = entry?;
         let path = entry.path();
+        // Never follow recursive symlinks: they can escape the root or cycle.
+        if entry.file_type()?.is_symlink() || crate::security::is_secret_path(&path) {
+            continue;
+        }
 
         // Skip hidden files/directories and well-known build/dependency dirs.
         if let Some(name_os) = path.file_name() {

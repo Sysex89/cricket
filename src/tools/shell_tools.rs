@@ -4,19 +4,10 @@ use std::collections::HashMap;
 use std::process::Stdio;
 use std::time::Duration;
 use tokio::process::Command;
+use crate::security::{configure_child, redact};
 
 use serde_json::{json, Value};
 use super::{truncate_output, Tool};
-
-fn redact_secrets(s: &str) -> String {
-    let mut out = s.to_string();
-    if out.contains("key.mistral") || out.contains("key.openrouter") || out.contains("cat key") || out.contains("echo") && (out.contains("key")) {
-        if let Ok(re) = regex::Regex::new(r"[A-Za-z0-9_\-]{20,}") {
-            out = re.replace_all(&out, "<redacted>").to_string();
-        }
-    }
-    out
-}
 
 /// Upper bound on characters of shell output returned to the model. Shell
 /// commands can emit huge output (test runs, `cat` of a big file); without a
@@ -105,31 +96,14 @@ pub async fn execute_command(command: &str, timeout: u64, cwd: Option<&str>) -> 
         cmd.current_dir(dir);
     }
 
-    // Minimize environment exposure
-    cmd.env_clear();
-    if let Ok(path) = std::env::var("PATH") {
-        cmd.env("PATH", path);
-    }
-    if let Ok(term) = std::env::var("TERM") {
-        cmd.env("TERM", term);
-    }
-    if let Ok(lang) = std::env::var("LANG") {
-        cmd.env("LANG", lang);
-    }
-    if let Ok(lc_all) = std::env::var("LC_ALL") {
-        cmd.env("LC_ALL", lc_all);
-    }
-    if let Ok(home) = std::env::var("HOME") {
-        // Only minimal HOME if absolutely necessary; avoid leaking full env
-        // Keep HOME minimal - some tools need it but avoid passing API keys
-    }
+    configure_child(&mut cmd);
 
     let child = cmd
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true)
         .spawn()
-        .with_context(|| format!("Failed to spawn command: {}", command))?;
+        .with_context(|| format!("Failed to spawn command: {}", redact(command, None)))?;
 
     let output = match tokio::time::timeout(
         Duration::from_secs(timeout),
@@ -138,13 +112,14 @@ pub async fn execute_command(command: &str, timeout: u64, cwd: Option<&str>) -> 
     .await
     {
         // Completed within the timeout.
-        Ok(result) => result.with_context(|| format!("Failed to run command: {}", command))?,
+        Ok(result) => result
+            .with_context(|| format!("Failed to run command: {}", redact(command, None)))?,
         // Timed out: the dropped future kills the child via kill_on_drop.
         Err(_elapsed) => {
             return Ok(format!(
                 "Command timed out after {}s and was killed: {}\n\
                  (Increase the timeout, or run long-lived processes in the background.)",
-                timeout, command
+                timeout, redact(command, None)
             ));
         }
     };
@@ -164,7 +139,7 @@ pub async fn execute_command(command: &str, timeout: u64, cwd: Option<&str>) -> 
         combined.push_str(&stderr_str);
     }
 
-    let combined = redact_secrets(&combined);
+    let combined = redact(&combined, None);
     let combined = truncate_output(&combined, MAX_SHELL_OUTPUT_CHARS);
 
     if exit_code != 0 {
@@ -259,17 +234,19 @@ pub async fn smoke_run(command: &str, timeout: u64, cwd: Option<&str>) -> Result
     if let Some(dir) = cwd {
         cmd.current_dir(dir);
     }
+    configure_child(&mut cmd);
 
     let child = cmd
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true)
         .spawn()
-        .with_context(|| format!("Failed to spawn command: {}", command))?;
+        .with_context(|| format!("Failed to spawn command: {}", redact(command, None)))?;
 
     match tokio::time::timeout(Duration::from_secs(timeout), child.wait_with_output()).await {
         Ok(result) => {
-            let output = result.with_context(|| format!("Failed to run command: {}", command))?;
+            let output = result
+                .with_context(|| format!("Failed to run command: {}", redact(command, None)))?;
             let stdout_str = String::from_utf8_lossy(&output.stdout);
             let stderr_str = String::from_utf8_lossy(&output.stderr);
             let mut combined = String::new();
@@ -282,26 +259,27 @@ pub async fn smoke_run(command: &str, timeout: u64, cwd: Option<&str>) -> Result
                 }
                 combined.push_str(&stderr_str);
             }
+            let combined = redact(&combined, None);
             let combined = truncate_output(&combined, MAX_SHELL_OUTPUT_CHARS);
             let exit_code = output.status.code().unwrap_or(-1);
 
             if exit_code == 0 {
-                Ok(format!("SMOKE OK: `{}` exited 0.\n{}", command, combined))
+                Ok(redact(&format!("SMOKE OK: `{}` exited 0.\n{}", command, combined), None))
             } else {
-                Ok(format!(
+                Ok(redact(&format!(
                     "SMOKE FAILED: `{}` crashed at runtime with exit code {} \
                      (it may still compile). Output:\n{}",
                     command, exit_code, combined
-                ))
+                ), None))
             }
         }
         // Still running when the grace period elapsed: it started without
         // crashing. kill_on_drop reaps it as the child handle is dropped.
-        Err(_elapsed) => Ok(format!(
+        Err(_elapsed) => Ok(redact(&format!(
             "SMOKE OK: `{}` was still running after {}s with no early crash, \
              and was then stopped.",
             command, timeout
-        )),
+        ), None)),
     }
 }
 

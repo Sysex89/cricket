@@ -103,34 +103,113 @@ impl Tool for GitTool {
     }
 }
 
-fn is_git_subcommand_allowed(cmd: &str) -> bool {
-    // cmd is the args after git, possibly with flags; first token is subcommand
-    let mut parts = cmd.split_whitespace();
-    let sub = match parts.next() {
-        Some(s) => s,
-        None => return false,
-    };
-    ALLOWED_GIT_SUBCOMMANDS.contains(&sub)
+/// Parse shell-style quoting for a command string without invoking a shell.
+/// Single and double quotes group text; backslashes follow shell word parsing
+/// rules. This intentionally supports only word parsing, not
+/// shell expansion, redirection, substitutions, or operators.
+fn parse_git_words(command: &str) -> Result<Vec<String>> {
+    #[derive(Clone, Copy, PartialEq)]
+    enum Quote { None, Single, Double }
+
+    let mut words = Vec::new();
+    let mut word = String::new();
+    let mut quote = Quote::None;
+    let mut escaped = false;
+    let mut started = false;
+
+    for ch in command.chars() {
+        if escaped {
+            if quote == Quote::Double && !matches!(ch, '"' | '\\' | '$' | '`' | '\n') {
+                word.push('\\');
+            }
+            if ch != '\n' {
+                word.push(ch);
+            }
+            escaped = false;
+            started = true;
+            continue;
+        }
+        match quote {
+            Quote::Single => {
+                if ch == '\'' { quote = Quote::None; } else { word.push(ch); }
+                started = true;
+            }
+            Quote::Double => {
+                if ch == '"' { quote = Quote::None; }
+                else if ch == '\\' { escaped = true; }
+                else { word.push(ch); }
+                started = true;
+            }
+            Quote::None => match ch {
+                '\'' => { quote = Quote::Single; started = true; }
+                '"' => { quote = Quote::Double; started = true; }
+                '\\' => { escaped = true; started = true; }
+                c if c.is_whitespace() => {
+                    if started { words.push(std::mem::take(&mut word)); started = false; }
+                }
+                _ => { word.push(ch); started = true; }
+            },
+        }
+    }
+
+    if escaped {
+        anyhow::bail!("Git command ends with an incomplete escape");
+    }
+    if quote != Quote::None {
+        anyhow::bail!("Git command contains an unterminated quote");
+    }
+    if started { words.push(word); }
+    Ok(words)
 }
 
-/// Execute a git command safely using Command::new without shell
+/// Keep read-only diff output inside this process. Git can otherwise invoke
+/// configured external diff and text conversion programs.
+fn harden_read_only_args(args: &[String]) -> Result<Vec<String>> {
+    let Some(subcommand) = args.first().map(String::as_str) else {
+        return Ok(Vec::new());
+    };
+    if !matches!(subcommand, "diff" | "log" | "show") {
+        return Ok(args.to_vec());
+    }
+
+    let options_end = args.iter().position(|arg| arg == "--").unwrap_or(args.len());
+    if args[1..options_end]
+        .iter()
+        .any(|arg| matches!(arg.as_str(), "--ext-diff" | "--textconv"))
+    {
+        anyhow::bail!("External diff and textconv options are disabled for read-only Git commands");
+    }
+
+    let mut hardened = Vec::with_capacity(args.len() + 2);
+    hardened.push(args[0].clone());
+    hardened.push("--no-ext-diff".to_string());
+    hardened.push("--no-textconv".to_string());
+    hardened.extend(args[1..].iter().cloned());
+    Ok(hardened)
+}
+
+/// Execute a git command safely using Command::new without shell.
 pub async fn execute_git_command(command: &str, timeout: u64, cwd: Option<&str>) -> Result<String> {
-    if !is_git_subcommand_allowed(command) {
+    let args = parse_git_words(command)?;
+    execute_git_args(&args, command, timeout, cwd).await
+}
+
+/// Execute already separated git arguments, keeping helper values as single
+/// argv entries even when they contain spaces, quotes, or option-like text.
+async fn execute_git_args(args: &[String], display_command: &str, timeout: u64, cwd: Option<&str>) -> Result<String> {
+    if args.is_empty() || !ALLOWED_GIT_SUBCOMMANDS.contains(&args[0].as_str()) {
         anyhow::bail!(
             "Git subcommand not allowed by allowlist: {}",
-            command.split_whitespace().next().unwrap_or(command)
+            args.first().map(String::as_str).unwrap_or(display_command)
         );
     }
 
+    let args = harden_read_only_args(args)?;
+
     let timeout = timeout.clamp(1, MAX_TIMEOUT_SECS);
 
-    let mut cmd_args: Vec<String> = command
-        .split_whitespace()
-        .map(|s| s.to_string())
-        .collect();
-
     let mut cmd = Command::new("git");
-    cmd.args(&cmd_args)
+    cmd.args(&args)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
@@ -138,19 +217,20 @@ pub async fn execute_git_command(command: &str, timeout: u64, cwd: Option<&str>)
     if let Some(dir) = cwd {
         cmd.current_dir(dir);
     }
+    crate::security::configure_child(&mut cmd);
 
     let child = cmd
         .spawn()
-        .with_context(|| format!("Failed to spawn git {}", command))?;
+        .with_context(|| format!("Failed to spawn git {}", display_command))?;
 
     let output = match tokio::time::timeout(Duration::from_secs(timeout), child.wait_with_output()).await {
-        Ok(result) => result.with_context(|| format!("Failed to run git {}", command))?,
+        Ok(result) => result.with_context(|| format!("Failed to run git {}", display_command))?,
         Err(_elapsed) => {
-            return Ok(format!(
+            anyhow::bail!(
                 "Command timed out after {}s and was killed: git {}\n\
                  (Increase the timeout.)",
-                timeout, command
-            ));
+                timeout, display_command
+            );
         }
     };
 
@@ -172,10 +252,9 @@ pub async fn execute_git_command(command: &str, timeout: u64, cwd: Option<&str>)
     let combined = truncate_output(&combined, MAX_GIT_OUTPUT_CHARS);
 
     if exit_code != 0 {
-        Ok(format!("Command exited with code {}:\n{}", exit_code, combined))
-    } else {
-        Ok(combined)
+        anyhow::bail!("Git command exited with code {}: {}", exit_code, combined);
     }
+    Ok(combined)
 }
 
 /// Specialized git commands as separate tools for easier usage
@@ -259,13 +338,9 @@ impl Tool for GitDiffTool {
             .and_then(|v| v.as_str())
             .map(|s| s.to_string());
 
-        let command = if range.is_empty() {
-            "diff".to_string()
-        } else {
-            format!("diff {}", range)
-        };
-
-        execute_git_command(&command, 30, cwd.as_deref()).await
+        let mut command = vec!["diff".to_string()];
+        if !range.is_empty() { command.push(range); }
+        execute_git_args(&command, "diff", 30, cwd.as_deref()).await
     }
 }
 
@@ -316,14 +391,9 @@ impl Tool for GitLogTool {
             .and_then(|v| v.as_str())
             .map(|s| s.to_string());
 
-        let format = if oneline {
-            "--oneline".to_string()
-        } else {
-            String::new()
-        };
-
-        let command = format!("log -n {} {}", max_count, format);
-        execute_git_command(&command, 30, cwd.as_deref()).await
+        let mut command = vec!["log".to_string(), "-n".to_string(), max_count];
+        if oneline { command.push("--oneline".to_string()); }
+        execute_git_args(&command, "log", 30, cwd.as_deref()).await
     }
 }
 
@@ -384,22 +454,14 @@ impl Tool for GitCommitTool {
             .and_then(|v| v.as_str())
             .map(|s| s.to_string());
 
-        let mut command = if amend {
-            "commit --amend".to_string()
-        } else {
-            "commit".to_string()
-        };
-
+        let mut command = vec!["commit".to_string()];
+        if amend { command.push("--amend".to_string()); }
         if all {
-            command.push_str(" -a");
+            command.push("-a".to_string());
         }
-
-        // Escape message for shell
-        // Note: This is a simple escape, in production use proper shell escaping
-        let escaped_message = message.replace('"', "\\\"").replace('$', "\\$");
-        command.push_str(&format!(" -m \"{}\"", escaped_message));
-
-        execute_git_command(&command, 30, cwd.as_deref()).await
+        command.push("-m".to_string());
+        command.push(message.to_string());
+        execute_git_args(&command, "commit", 30, cwd.as_deref()).await
     }
 }
 
@@ -422,14 +484,14 @@ impl Tool for GitAddTool {
     }
 
     fn parameters(&self) -> &str {
-        r#"{"files": "string (required) - Files to stage (space-separated or use '.' for all)", "all": "boolean (optional, default: false) - Stage all changes", "cwd": "string (optional) - Working directory"}"#
+        r#"{"files": "string (required) - Files to stage (space-separated; quote paths with spaces, or use '.' for all)", "all": "boolean (optional, default: false) - Stage all changes", "cwd": "string (optional) - Working directory"}"#
     }
 
     fn input_schema(&self) -> Value {
         json!({
             "type": "object",
             "properties": {
-                "files": {"type": "string", "description": "Files to stage (space-separated or use '.' for all)"},
+                "files": {"type": "string", "description": "Files to stage (space-separated; quote paths with spaces, or use '.' for all)"},
                 "all": {"type": "boolean", "description": "Stage all changes"},
                 "cwd": {"type": "string", "description": "Working directory"}
             },
@@ -449,17 +511,19 @@ impl Tool for GitAddTool {
             .map(|s| s.to_string());
 
         let command = if all {
-            "add -A".to_string()
+            vec!["add".to_string(), "-A".to_string()]
         } else {
             let files = args
                 .get("files")
                 .ok_or_else(|| anyhow::anyhow!("Missing required parameter: files"))?
                 .as_str()
                 .ok_or_else(|| anyhow::anyhow!("Parameter 'files' must be a string"))?;
-            format!("add {}", files)
+            let mut command = vec!["add".to_string()];
+            command.extend(parse_git_words(files)?);
+            command
         };
 
-        execute_git_command(&command, 30, cwd.as_deref()).await
+        execute_git_args(&command, "add", 30, cwd.as_deref()).await
     }
 }
 
@@ -515,6 +579,69 @@ mod tests {
         assert!(out.contains("staged.txt"));
         assert!(out.to_lowercase().contains("changes to be committed"));
 
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn git_command_words_preserve_quotes_spaces_and_options() {
+        let args = parse_git_words("log -n 3 --format='%(subject)' -- 'path with spaces.txt'").unwrap();
+        assert_eq!(args, ["log", "-n", "3", "--format=%(subject)", "--", "path with spaces.txt"]);
+        assert_eq!(parse_git_words(r#"show "a\\b \"quoted\"""#).unwrap(), ["show", "a\\b \"quoted\""]);
+        assert_eq!(parse_git_words(r#"show "ordinary\q""#).unwrap(), ["show", "ordinary\\q"]);
+        assert!(parse_git_words("log 'unfinished").is_err());
+        assert!(parse_git_words("log trailing\\").is_err());
+    }
+
+    #[test]
+    fn read_only_git_commands_disable_external_diff_and_textconv() {
+        let args = ["diff", "HEAD", "--", "--ext-diff"].map(str::to_string);
+        assert_eq!(
+            harden_read_only_args(&args).unwrap(),
+            ["diff", "--no-ext-diff", "--no-textconv", "HEAD", "--", "--ext-diff"]
+        );
+        assert!(harden_read_only_args(&["show".into(), "--ext-diff".into()]).is_err());
+        assert!(harden_read_only_args(&["log".into(), "--textconv".into()]).is_err());
+        assert_eq!(harden_read_only_args(&["status".into()]).unwrap(), ["status"]);
+    }
+
+    #[tokio::test]
+    async fn git_add_and_commit_preserve_spaces_quotes_and_option_like_message() {
+        let dir = temp_repo();
+        Command::new("git").args(["config", "user.name", "Test User"]).current_dir(&dir).output().unwrap();
+        Command::new("git").args(["config", "user.email", "test@example.invalid"]).current_dir(&dir).output().unwrap();
+        let filename = "a file's $name.txt";
+        std::fs::write(dir.join(filename), "contents").unwrap();
+
+        let mut add_args = HashMap::new();
+        add_args.insert("files".to_string(), Value::String("\"a file's $name.txt\"".to_string()));
+        add_args.insert("cwd".to_string(), Value::String(dir.to_string_lossy().into_owned()));
+        GitAddTool.execute(add_args).await.unwrap();
+
+        let message = "- preserve spaces, 'single' and \"double\" quotes $ literally";
+        let mut commit_args = HashMap::new();
+        commit_args.insert("message".to_string(), Value::String(message.to_string()));
+        commit_args.insert("cwd".to_string(), Value::String(dir.to_string_lossy().into_owned()));
+        GitCommitTool.execute(commit_args).await.unwrap();
+
+        let output = Command::new("git").args(["log", "-1", "--format=%s"]).current_dir(&dir).output().unwrap();
+        assert!(output.status.success());
+        assert_eq!(String::from_utf8_lossy(&output.stdout).trim_end(), message);
+
+        let log = execute_git_command("log --oneline", 30, dir.to_str()).await.unwrap();
+        assert!(log.contains(message));
+        let show = execute_git_command("show HEAD", 30, dir.to_str()).await.unwrap();
+        assert!(show.contains(filename));
+        let mut diff_args = HashMap::new();
+        diff_args.insert("cwd".to_string(), Value::String(dir.to_string_lossy().into_owned()));
+        GitDiffTool.execute(diff_args).await.unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn git_nonzero_exit_is_an_error() {
+        let dir = temp_repo();
+        let error = execute_git_command("show missing-revision", 30, dir.to_str()).await.unwrap_err();
+        assert!(error.to_string().contains("exited with code"));
         std::fs::remove_dir_all(&dir).ok();
     }
 }

@@ -139,6 +139,7 @@ const VERIFIABLE_EXTS: &[&str] = &[
     "rs", // cargo
     "c", "cc", "cpp", "cxx", "h", "hpp", // make
     "gd", // godot
+    "ts", "tsx", "jsx", "mjs", "cjs", "go", "rb", "php", "lua", "java", "kt", "swift",
 ];
 
 /// Interpreters whose first non-flag argument is the script to run, used by the
@@ -202,6 +203,9 @@ pub struct Agent {
     verify_cmd: Option<String>,
     /// Routes tasks to models (main vs. light)
     router: ModelRouter,
+    pending_verify: Vec<std::path::PathBuf>,
+    last_turn_unverified: bool,
+    verification_scan_failed: bool,
 }
 
 impl Agent {
@@ -240,7 +244,14 @@ impl Agent {
             max_verify_retries: 2,
             verify_cmd: None,
             router,
+            pending_verify: Vec::new(),
+            last_turn_unverified: false,
+            verification_scan_failed: false,
         })
+    }
+
+    pub fn last_turn_unverified(&self) -> bool {
+        self.last_turn_unverified
     }
 
     /// Get the agent's configuration
@@ -386,17 +397,42 @@ impl Agent {
     pub async fn execute_command(&mut self, input: &str) -> Result<String> {
         if let Some((tool_name, args)) = parse_tool_call(input) {
             if self.tool_registry.get(&tool_name).is_some() {
-                debug!("Direct tool call: {} with args {:?}", tool_name, args);
+                debug!("Direct tool call: {}", tool_name);
                 if self.plan_mode && self.tool_registry.is_destructive(&tool_name) {
-                    return Ok(format!(
+                    return Err(anyhow::anyhow!(
                         "Blocked: '{}' is not allowed in plan mode (read-only).",
                         tool_name
                     ));
                 }
                 if self.tool_registry.is_destructive(&tool_name) && !self.approve(&tool_name, &args) {
-                    return Ok(format!("Skipped: user declined to run {}.", tool_name));
+                    return Err(anyhow::anyhow!("Skipped: user declined to run {}.", tool_name));
                 }
-                return self.invoke_tool(&tool_name, args).await;
+                self.last_turn_unverified = false;
+                let watch = self.verify_enabled && self.gate_active()
+                    && (tool_name == "bash" || tool_name == "smoke_run" || tool_name.starts_with("git"));
+                let before = if watch { self.snapshot_for_verification() } else { None };
+                let call = ToolCall { id: "direct".into(), name: tool_name.clone(),
+                    arguments: serde_json::to_value(&args)? };
+                let result = self.invoke_tool(&tool_name, args).await;
+                let mut pending = self.pending_verify.clone();
+                if let Some(before) = before {
+                    if let Some(after) = self.snapshot_for_verification() {
+                        reconcile_snapshot(&before, &after, &mut pending);
+                    }
+                }
+                if let Ok(text) = &result { self.update_verify_state(&call, text, &mut pending); }
+                self.pending_verify = pending.clone();
+                let text = result?;
+                let outcome = self.run_verify_gate(&mut pending, &mut 1, &mut None).await;
+                self.pending_verify = pending;
+                return match outcome {
+                    GateOutcome::Accept(None) => Ok(text),
+                    GateOutcome::Accept(Some(note)) => {
+                        self.last_turn_unverified = true;
+                        Ok(format!("{}\n\n{}", text, note))
+                    }
+                    GateOutcome::Retry(note) => Err(anyhow::anyhow!("{}", note)),
+                };
             }
         }
 
@@ -459,7 +495,8 @@ impl Agent {
         // Verify-gate state for this turn: runnable files written that no
         // deterministic check has passed yet, the gate's remaining retry budget,
         // and the last check failure (kept so an exhausted gate can say why).
-        let mut pending_verify: Vec<std::path::PathBuf> = Vec::new();
+        self.last_turn_unverified = false;
+        let mut pending_verify = self.pending_verify.clone();
         let mut verify_budget = self.max_verify_retries;
         let mut last_verify_failure: Option<String> = None;
 
@@ -483,7 +520,7 @@ impl Agent {
             // A forced turn's text is pre-tool chatter (often the very hedge we
             // are suppressing), not the answer — don't stream it. The real answer
             // streams on a later, unforced turn.
-            let stream_now = self.stream && !force_tool;
+            let stream_now = self.stream && !force_tool && pending_verify.is_empty();
 
             let request = RequestBuilder::new()
                 .with_model(self.router.model_for(TaskKind::Reasoning))
@@ -527,6 +564,7 @@ impl Agent {
                     // A deterministic check failed: record the premature answer,
                     // feed the raw failure back, and loop so the model fixes it.
                     GateOutcome::Retry(observation) => {
+                        self.pending_verify = pending_verify.clone();
                         if stream_now && !response.content.trim().is_empty() {
                             println!();
                         }
@@ -537,6 +575,8 @@ impl Agent {
                     // Accept the finish, appending an honest "unverified" note
                     // when we couldn't actually run the check.
                     GateOutcome::Accept(note) => {
+                        self.pending_verify = pending_verify.clone();
+                        self.last_turn_unverified = note.is_some();
                         let answer = match &note {
                             Some(n) => format!("{}\n\n{}", response.content.trim_end(), n),
                             None => response.content.clone(),
@@ -575,17 +615,26 @@ impl Agent {
             // Execute each requested call and feed results back. Tool errors are
             // returned to the model so it can recover rather than aborting.
             for call in response.tool_calls.clone() {
+                let watch = self.verify_enabled && self.gate_active()
+                    && (call.name == "bash" || call.name == "smoke_run" || call.name.starts_with("git"));
+                let before = if watch { self.snapshot_for_verification() } else { None };
                 let result_text = match self.run_tool_call(&call).await {
                     Ok(text) => text,
-                    Err(e) => format!("Error: {}", e),
+                    Err(e) => format!("Error: {:#}", e),
                 };
                 self.update_verify_state(&call, &result_text, &mut pending_verify);
+                if let Some(before) = before {
+                    if let Some(after) = self.snapshot_for_verification() {
+                        reconcile_snapshot(&before, &after, &mut pending_verify);
+                    }
+                }
+                self.pending_verify = pending_verify.clone();
                 self.conversation
                     .push(Message::tool_result(&call.id, &call.name, &result_text));
             }
         }
 
-        Ok(format!(
+        Err(anyhow::anyhow!(
             "Stopped after {} tool iterations without a final answer.",
             self.max_iterations
         ))
@@ -608,7 +657,7 @@ impl Agent {
             .unwrap_or_default();
 
         if self.plan_mode && self.tool_registry.is_destructive(&call.name) {
-            return Ok(format!(
+            return Err(anyhow::anyhow!(
                 "Blocked: '{}' modifies the system and is not allowed in plan mode. \
                  Investigate with read-only tools and present a plan instead.",
                 call.name
@@ -616,10 +665,10 @@ impl Agent {
         }
 
         if self.tool_registry.is_destructive(&call.name) && !self.approve(&call.name, &args) {
-            return Ok(format!("User declined to run {}.", call.name));
+            return Err(anyhow::anyhow!("User declined to run {}.", call.name));
         }
 
-        info!("→ {}({})", call.name, compact_args(&args));
+        info!("→ {}({})", call.name, crate::security::redact(&compact_args(&args), self.config.api_key.as_deref()));
         let timer = obs::Timer::start();
         let res = self.invoke_tool(&call.name, args).await;
         let dur = timer.elapsed_ms();
@@ -673,29 +722,34 @@ impl Agent {
     /// verify-gate tracks and runs files by an unambiguous absolute path.
     fn resolve_under_root(&self, path: &str) -> std::path::PathBuf {
         let p = std::path::PathBuf::from(path);
-        if p.is_absolute() {
-            p
-        } else {
-            self.config.abs_codebase_path().join(p)
+        let absolute = if p.is_absolute() { p } else { self.config.abs_codebase_path().join(p) };
+        std::fs::canonicalize(&absolute).unwrap_or(absolute)
+    }
+
+    fn snapshot_for_verification(&mut self) -> Option<HashMap<std::path::PathBuf, u64>> {
+        match source_snapshot(&self.config.abs_codebase_path()) {
+            Ok(snapshot) => Some(snapshot),
+            Err(_) => {
+                self.verification_scan_failed = true;
+                None
+            }
         }
     }
 
     /// Update the per-turn verify state from a just-executed tool call.
     ///
-    /// The one rule that keeps this robust: the *only* thing that clears the
-    /// pending set is a passing deterministic run (`SMOKE OK`) — never the
-    /// model's prose, and never a guess about what a `bash` call "meant". A
-    /// successful write/edit of a checkable file adds it; deleting it removes it.
+    /// Successful writes/edits add files; successful deletions remove them.
+    /// Only the harness credits verification, with explicit file coverage.
     fn update_verify_state(
         &self,
         call: &ToolCall,
         result: &str,
         pending: &mut Vec<std::path::PathBuf>,
     ) {
-        // A passing smoke run/compile — whoever launched it — is ground truth
-        // that the code runs; stop tracking.
-        if result.starts_with("SMOKE OK") {
-            pending.clear();
+        // Only the harness can credit verification coverage. Arbitrary tool
+        // output (including SMOKE OK) cannot verify unrelated changes.
+        if result.starts_with("Error") || result.starts_with("Blocked:")
+            || result.starts_with("User declined") || result.starts_with("Skipped:") {
             return;
         }
 
@@ -765,14 +819,16 @@ impl Agent {
 
         // 2. Project entrypoint, gated on the matching manifest being present.
         let root = self.config.abs_codebase_path();
-        let has = |exts: &[&str]| pending.iter().any(|p| path_has_ext(p, exts));
-        if has(&["rs"]) && root.join("Cargo.toml").exists() {
+        let has = |exts: &[&str]| pending.iter().any(|p|
+            path_has_ext(p, exts) && crate::sandbox::confine(&root, p).is_ok());
+        let changed = |name: &str| pending.contains(&root.join(name));
+        if (has(&["rs"]) || changed("Cargo.toml") || changed("Cargo.lock")) && root.join("Cargo.toml").exists() {
             return Some(("cargo check".to_string(), 180, VerifyKind::Check));
         }
-        if has(&["gd"]) && root.join("project.godot").exists() {
+        if (has(&["gd"]) || changed("project.godot")) && root.join("project.godot").exists() {
             return Some(("godot --headless --check-only".to_string(), 60, VerifyKind::Check));
         }
-        if has(&["c", "cc", "cpp", "cxx", "h", "hpp"]) && root.join("Makefile").exists() {
+        if (has(&["c", "cc", "cpp", "cxx", "h", "hpp"]) || changed("Makefile")) && root.join("Makefile").exists() {
             return Some(("make".to_string(), 180, VerifyKind::Check));
         }
 
@@ -797,6 +853,9 @@ impl Agent {
         last_failure: &mut Option<String>,
     ) -> GateOutcome {
         // Nothing runnable was written, or the gate is off: accept cleanly.
+        if self.verify_enabled && self.verification_scan_failed {
+            return GateOutcome::Accept(Some(unverified_note("source changes could not be fully inspected")));
+        }
         if pending.is_empty() || !self.verify_enabled {
             return GateOutcome::Accept(None);
         }
@@ -816,56 +875,62 @@ impl Agent {
             ))));
         }
 
-        let Some((command, timeout, kind)) = self.choose_verifier(pending) else {
-            return GateOutcome::Accept(Some(unverified_note(
-                "no automatic checker is wired up for these files",
-            )));
-        };
-
-        // Run the verifier ourselves. `invoke_tool` anchors its cwd to the root.
-        // A "run" verifier executes the program (still-running = clean start, so
-        // smoke_run); a "check" must terminate, so a hang/timeout is a failure
-        // (bash, where the exit code is authoritative).
-        let tool = match kind {
-            VerifyKind::Run => "smoke_run",
-            VerifyKind::Check => "bash",
-        };
-        let args: HashMap<String, Value> = [
-            ("command".to_string(), Value::String(command.clone())),
-            ("timeout".to_string(), Value::Number(timeout.into())),
-        ]
-        .into_iter()
-        .collect();
-        let timer = obs::Timer::start();
-        let result = match self.invoke_tool(tool, args).await {
-            Ok(text) => text,
-            Err(e) => format!("Error: {}", e),
-        };
-        let dur = timer.elapsed_ms();
-        info!("verify-gate ran `{}`", command);
-
-        if verifier_passed(kind, &result) {
-            pending.clear();
-            obs::log_verification(&command, dur, true, true);
-            return GateOutcome::Accept(None);
+        loop {
+            let Some((command, timeout, kind)) = self.choose_verifier(pending) else {
+                return GateOutcome::Accept(Some(unverified_note(
+                    "no automatic checker is wired up for the remaining files",
+                )));
+            };
+            // A project check covers only its language; a per-file command covers
+            // only that file. An explicit project-wide override covers all files.
+            let covered: Vec<_> = pending.iter().filter(|path| {
+                self.choose_verifier(&[(*path).clone()])
+                    .is_some_and(|(cmd, _, k)| cmd == command && k == kind)
+            }).cloned().collect();
+            let tool = match kind { VerifyKind::Run => "smoke_run", VerifyKind::Check => "bash" };
+            let args = [
+                ("command".to_string(), Value::String(command.clone())),
+                ("timeout".to_string(), Value::Number(timeout.into())),
+            ].into_iter().collect();
+            let timer = obs::Timer::start();
+            let before = match source_snapshot(&self.config.abs_codebase_path()) {
+                Ok(snapshot) => snapshot,
+                Err(_) => return GateOutcome::Accept(Some(unverified_note("source files could not be inspected"))),
+            };
+            let mut result = match self.invoke_tool(tool, args).await {
+                Ok(text) => text,
+                Err(e) => format!("Error: {:#}", e),
+            };
+            match source_snapshot(&self.config.abs_codebase_path()) {
+                Ok(after) if after != before => {
+                    reconcile_snapshot(&before, &after, pending);
+                    result = "Error: the verifier changed source files; rerun against the final contents".into();
+                }
+                Err(_) => result = "Error: source files could not be inspected after verification".into(),
+                _ => {}
+            }
+            let dur = timer.elapsed_ms();
+            let safe_command = crate::security::redact(&command, self.config.api_key.as_deref());
+            info!("verify-gate ran `{}`", safe_command);
+            if verifier_passed(kind, &result) {
+                pending.retain(|path| !covered.contains(path));
+                obs::log_verification(&safe_command, dur, true, true);
+                if pending.is_empty() { return GateOutcome::Accept(None); }
+                continue;
+            }
+            obs::log_verification(&safe_command, dur, true, false);
+            if verifier_unavailable(&result) {
+                return GateOutcome::Accept(Some(unverified_note(
+                    "the checker tool was not available to run",
+                )));
+            }
+            *budget -= 1;
+            *last_failure = Some(result.clone());
+            return GateOutcome::Retry(format!(
+                "[verify] Changes remain unverified. I ran `{}` and it failed:\n\n{}\n\nFix the problem above, then finish.",
+                crate::security::redact(&command, self.config.api_key.as_deref()), result
+            ));
         }
-        obs::log_verification(&command, dur, true, false);
-
-        // A missing interpreter/toolchain is an environment gap, not a code bug:
-        // don't block a finish on it.
-        if verifier_unavailable(&result) {
-            return GateOutcome::Accept(Some(unverified_note(
-                "the checker tool was not available to run",
-            )));
-        }
-
-        *budget -= 1;
-        *last_failure = Some(result.clone());
-        GateOutcome::Retry(format!(
-            "[verify] You wrote code but did not run it. Before finishing I ran \
-             `{}` to check it, and it failed:\n\n{}\n\nFix the problem above, then finish.",
-            command, result
-        ))
     }
 
     /// Normalize paths, enforce confinement, and execute a tool.
@@ -876,7 +941,7 @@ impl Agent {
     ) -> Result<String> {
         // Block the shell / freeform git when they are disabled. Returned as an
         // error so the model sees it and can pick another approach.
-        if !self.allow_shell && (tool_name == "bash" || tool_name == "git" || tool_name == "smoke_run")
+        if !self.allow_shell && (tool_name == "bash" || tool_name.starts_with("git") || tool_name == "smoke_run")
         {
             return Err(anyhow::anyhow!(
                 "'{}' is disabled in this session (--no-shell)",
@@ -884,6 +949,9 @@ impl Agent {
             ));
         }
 
+        if self.confine && tool_name == "search_docs" {
+            anyhow::bail!("search_docs is disabled under --confine");
+        }
         let mut args = args;
         let root = self.config.codebase_path.clone();
 
@@ -934,10 +1002,20 @@ impl Agent {
             }
         }
 
-        self.tool_registry
-            .execute(tool_name, args)
-            .await
-            .context(format!("Failed to execute tool: {}", tool_name))
+        let result = self.tool_registry.execute(tool_name, args).await;
+        match result {
+            Ok(text) => {
+                let text = crate::security::redact(&text, self.config.api_key.as_deref());
+                if (tool_name == "bash" || tool_name == "smoke_run")
+                    && (text.starts_with("Command exited with code")
+                        || text.starts_with("Command timed out") || text.starts_with("SMOKE FAILED")) {
+                    anyhow::bail!("{}", text);
+                }
+                Ok(text)
+            }
+            Err(e) => Err(anyhow::anyhow!("{}", crate::security::redact(
+                &format!("{:#}", e), self.config.api_key.as_deref()))),
+        }
     }
 
     /// Prompt the user to approve a destructive tool call.
@@ -948,7 +1026,7 @@ impl Agent {
 
         use std::io::{self, Write};
         println!("\n⚠  Cricket wants to run a potentially destructive operation:");
-        println!("   {}({})", name, compact_args(args));
+        println!("   {}({})", name, crate::security::redact(&compact_args(args), self.config.api_key.as_deref()));
         print!("   Proceed? [y/N] ");
         let _ = io::stdout().flush();
 
@@ -1143,16 +1221,56 @@ impl Agent {
     }
 }
 
+/// Snapshot runnable source contents around commands, including untracked files.
+/// Skip symlinks, secrets, VCS metadata, and dependency/build directories.
+fn source_snapshot(root: &std::path::Path) -> Result<HashMap<std::path::PathBuf, u64>> {
+    use std::hash::{Hash, Hasher};
+    fn visit(dir: &std::path::Path, out: &mut HashMap<std::path::PathBuf, u64>) -> Result<()> {
+        for entry in std::fs::read_dir(dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            let kind = entry.file_type()?;
+            if kind.is_symlink() || crate::security::is_secret_path(&path) { continue; }
+            if kind.is_dir() {
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                if name == ".git" || crate::tools::is_ignored_dir(&name) { continue; }
+                visit(&path, out)?;
+            } else if kind.is_file() && is_verifiable_path(&path) {
+                let mut hash = std::collections::hash_map::DefaultHasher::new();
+                std::fs::read(&path)?.hash(&mut hash);
+                out.insert(path, hash.finish());
+            }
+        }
+        Ok(())
+    }
+    let mut out = HashMap::new();
+    visit(root, &mut out)?;
+    Ok(out)
+}
+
+fn reconcile_snapshot(
+    before: &HashMap<std::path::PathBuf, u64>,
+    after: &HashMap<std::path::PathBuf, u64>,
+    pending: &mut Vec<std::path::PathBuf>,
+) {
+    pending.retain(|path| !before.contains_key(path) || after.contains_key(path));
+    let mut changed: Vec<_> = after.iter().filter(|(path, hash)| before.get(*path) != Some(*hash))
+        .map(|(path, _)| path.clone()).collect();
+    changed.sort();
+    for path in changed { if !pending.contains(&path) { pending.push(path); } }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::Agent;
+    use super::{Agent, GateOutcome};
     use crate::config::Config;
     use crate::llm::providers::LLMProvider;
     use crate::llm::{LLMRequest, LLMResponse, Message, ToolCall};
     use anyhow::Result;
     use async_trait::async_trait;
     use serde_json::json;
-    use std::collections::VecDeque;
+    use std::collections::{HashMap, VecDeque};
     use std::sync::{Arc, Mutex};
 
     /// A provider that replays a scripted queue of responses and records the
@@ -1342,7 +1460,7 @@ mod tests {
         agent.set_auto_save(false);
         agent.set_max_iterations(3);
 
-        let result = agent.run_turn("loop forever").await.unwrap();
+        let result = agent.run_turn("loop forever").await.unwrap_err().to_string();
         assert!(result.contains("Stopped after 3 tool iterations"));
     }
 
@@ -1634,7 +1752,7 @@ mod tests {
         for ok in ["/x/foo.py", "/x/FOO.PY", "/x/a.rs", "/x/b.c", "/x/c.sh", "/x/scene.gd"] {
             assert!(is_verifiable_path(std::path::Path::new(ok)), "{ok} should track");
         }
-        for no in ["/x/readme.md", "/x/data.txt", "/x/Makefile", "/x/notes"] {
+        for no in ["/x/readme.md", "/x/data.txt", "/x/notes"] {
             assert!(!is_verifiable_path(std::path::Path::new(no)), "{no} should not track");
         }
     }
@@ -1690,21 +1808,21 @@ mod tests {
         let dir = fresh_temp_dir("cargo");
         std::fs::write(dir.join("Cargo.toml"), "[package]").unwrap();
         let agent = agent_rooted_at(dir, false);
-        let (cmd, _t, kind) = agent.choose_verifier(&[pb("/p/src/lib.rs")]).unwrap();
+        let (cmd, _t, kind) = agent.choose_verifier(&[agent.config.abs_codebase_path().join("src/lib.rs")]).unwrap();
         assert_eq!((cmd.as_str(), kind), ("cargo check", VerifyKind::Check));
 
         // Makefile + a C source.
         let dir = fresh_temp_dir("make");
         std::fs::write(dir.join("Makefile"), "all:\n\tcc main.c").unwrap();
         let agent = agent_rooted_at(dir, false);
-        let (cmd, _t, _k) = agent.choose_verifier(&[pb("/p/main.c")]).unwrap();
+        let (cmd, _t, _k) = agent.choose_verifier(&[agent.config.abs_codebase_path().join("main.c")]).unwrap();
         assert_eq!(cmd, "make");
 
         // Godot project + a script.
         let dir = fresh_temp_dir("godot");
         std::fs::write(dir.join("project.godot"), "[application]").unwrap();
         let agent = agent_rooted_at(dir, false);
-        let (cmd, _t, _k) = agent.choose_verifier(&[pb("/p/player.gd")]).unwrap();
+        let (cmd, _t, _k) = agent.choose_verifier(&[agent.config.abs_codebase_path().join("player.gd")]).unwrap();
         assert!(cmd.starts_with("godot ") && cmd.contains("--check-only"), "got: {cmd}");
     }
 
@@ -1715,12 +1833,12 @@ mod tests {
         let mut agent = agent_rooted_at(dir, false);
 
         // Project beats per-file: a .rs (cargo) wins over a .py in the same turn.
-        let (cmd, _t, _k) = agent.choose_verifier(&[pb("/p/a.py"), pb("/p/b.rs")]).unwrap();
+        let (cmd, _t, _k) = agent.choose_verifier(&[pb("/p/a.py"), agent.config.abs_codebase_path().join("b.rs")]).unwrap();
         assert_eq!(cmd, "cargo check");
 
         // Override beats the project entrypoint.
         agent.set_verify_cmd(Some("just check".to_string()));
-        let (cmd, _t, _k) = agent.choose_verifier(&[pb("/p/b.rs")]).unwrap();
+        let (cmd, _t, _k) = agent.choose_verifier(&[agent.config.abs_codebase_path().join("b.rs")]).unwrap();
         assert_eq!(cmd, "just check");
     }
 
@@ -1826,7 +1944,7 @@ mod tests {
     }
 
     #[test]
-    fn update_verify_state_tracks_python_and_clears_on_smoke_ok() {
+    fn update_verify_state_does_not_credit_arbitrary_smoke_output() {
         let dir = fresh_temp_dir("vstate");
         let agent = agent_rooted_at(dir.clone(), false);
         let root = std::fs::canonicalize(&dir).unwrap();
@@ -1848,14 +1966,14 @@ mod tests {
         agent.update_verify_state(&write_call("3", "README.md", "x"), "Wrote", &mut pending);
         assert_eq!(pending.len(), 1);
 
-        // A passing smoke run is ground truth — it clears the pending set.
+        // A smoke run does not establish coverage; the harness verifies changes.
         let smoke = ToolCall {
             id: "4".into(),
             name: "smoke_run".into(),
             arguments: json!({ "command": "python3 main.py" }),
         };
         agent.update_verify_state(&smoke, "SMOKE OK: `python3 main.py` exited 0.", &mut pending);
-        assert!(pending.is_empty());
+        assert_eq!(pending, vec![root.join("main.py")]);
     }
 
     #[test]
@@ -2008,6 +2126,123 @@ mod tests {
         let result = agent.run_turn("write app.py").await.unwrap();
         assert_eq!(result, "shipped");
     }
+
+    #[tokio::test]
+    async fn disabled_tools_are_blocked_at_dispatch() {
+        let dir = fresh_temp_dir("dispatch-policy");
+        let mut agent = scripted_agent(dir, vec![]);
+        agent.set_allow_shell(false);
+        agent.set_confine(true);
+        for name in ["bash", "smoke_run", "git", "git_status", "git_diff", "git_log", "git_add", "git_commit", "search_docs"] {
+            let err = agent.invoke_tool(name, HashMap::new()).await.unwrap_err();
+            assert!(err.to_string().contains("disabled"), "{name}: {err}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn recursive_tools_do_not_follow_symlinks_or_read_credentials() {
+        use std::os::unix::fs::symlink;
+        let dir = fresh_temp_dir("recursive-policy");
+        let outside = fresh_temp_dir("recursive-outside");
+        std::fs::write(outside.join("outside.txt"), "OUTSIDE_MARKER").unwrap();
+        std::fs::write(dir.join("key.openai"), "SECRET_MARKER").unwrap();
+        std::fs::write(dir.join("safe.txt"), "SAFE_MARKER").unwrap();
+        symlink(&outside, dir.join("escape")).unwrap();
+        symlink(&dir, dir.join("cycle")).unwrap();
+        symlink(dir.join("key.openai"), dir.join("alias.txt")).unwrap();
+        let mut agent = scripted_agent(dir, vec![]);
+        agent.set_confine(true);
+        agent.set_allow_shell(false);
+        let out = agent.execute_command("grep(path='.', pattern='MARKER')").await.unwrap();
+        assert!(out.contains("SAFE_MARKER"));
+        assert!(!out.contains("SECRET_MARKER"));
+        assert!(!out.contains("OUTSIDE_MARKER"));
+        let out = agent.execute_command("list_files(path='.', recursive=true)").await.unwrap();
+        assert!(!out.contains("outside.txt"));
+        assert!(agent.execute_command("read_file(path='escape/outside.txt')").await.is_err());
+        assert!(agent.execute_command("read_file(path='alias.txt')").await.is_err());
+        assert!(agent.execute_command("grep(path='key.openai', pattern='MARKER')").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn denied_writes_and_deletes_do_not_change_verification_state() {
+        let dir = fresh_temp_dir("denied-accounting");
+        let agent = agent_rooted_at(dir.clone(), false);
+        let mut pending = vec![dir.join("existing.py")];
+        agent.update_verify_state(&write_call("1", "new.py", "x"), "Error: declined", &mut pending);
+        let delete = ToolCall { id: "2".into(), name: "delete_file".into(), arguments: json!({"path":"existing.py"}) };
+        agent.update_verify_state(&delete, "Error: denied", &mut pending);
+        assert_eq!(pending, vec![dir.join("existing.py")]);
+    }
+
+    #[tokio::test]
+    async fn verification_checks_every_file_and_retains_failed_coverage() {
+        let dir = fresh_temp_dir("verify-multiple");
+        std::fs::write(dir.join("bad.sh"), "if true\n").unwrap();
+        std::fs::write(dir.join("good.sh"), "echo ok\n").unwrap();
+        let mut agent = scripted_agent(dir.clone(), vec![]);
+        let mut pending = vec![dir.join("bad.sh"), dir.join("good.sh")];
+        let mut budget = 2;
+        let result = agent.run_verify_gate(&mut pending, &mut budget, &mut None).await;
+        assert!(matches!(result, GateOutcome::Retry(_)));
+        assert_eq!(pending, vec![dir.join("bad.sh")]);
+        std::fs::write(dir.join("bad.sh"), "echo fixed\n").unwrap();
+        assert!(matches!(agent.run_verify_gate(&mut pending, &mut budget, &mut None).await, GateOutcome::Accept(None)));
+        assert!(pending.is_empty());
+    }
+
+    #[tokio::test]
+    async fn shell_writes_are_verified_even_when_the_command_fails() {
+        let dir = fresh_temp_dir("shell-accounting");
+        let mut agent = scripted_agent(dir.clone(), vec![
+            response("", vec![ToolCall { id: "1".into(), name: "bash".into(), arguments: json!({"command":"printf 'if true\\n' > broken.sh; exit 1"}) }]),
+            response("done", vec![]),
+            response("fixed", vec![write_call("2", "broken.sh", "echo fixed\n")]),
+            response("verified", vec![]),
+        ]);
+        assert_eq!(agent.run_turn("write a script").await.unwrap(), "verified");
+        assert!(agent.conversation.get_messages().iter().any(|m| m.content.contains("[verify]")));
+        assert!(agent.pending_verify.is_empty());
+    }
+
+    #[tokio::test]
+    async fn explicit_commands_propagate_failures_and_verify_edits() {
+        let dir = fresh_temp_dir("direct-failures");
+        let mut agent = scripted_agent(dir, vec![]);
+        assert!(agent.execute_command("read_file(path='missing.txt')").await.is_err());
+        assert!(agent.execute_command("bash(command='exit 7')").await.is_err());
+        assert!(agent.execute_command("bash(command=\"printf 'if true\\n' > broken.sh\")").await.is_err());
+        assert_eq!(agent.pending_verify.len(), 1);
+    }
+
+    #[test]
+    fn project_checks_do_not_cover_external_sources() {
+        let dir = fresh_temp_dir("external-coverage");
+        std::fs::write(dir.join("Cargo.toml"), "[package]").unwrap();
+        let agent = agent_rooted_at(dir.clone(), false);
+        assert!(agent.choose_verifier(&[pb("/outside/external.rs")]).is_none());
+        assert_eq!(agent.choose_verifier(&[dir.join("Cargo.toml")]).unwrap().0, "cargo check");
+    }
+
+    #[tokio::test]
+    async fn verifier_cannot_credit_source_it_changed() {
+        let dir = fresh_temp_dir("mutating-verifier");
+        std::fs::write(dir.join("run.sh"), "echo ok\n").unwrap();
+        let mut agent = scripted_agent(dir.clone(), vec![]);
+        agent.set_verify_cmd(Some("printf 'if true\\n' > run.sh".into()));
+        let mut pending = vec![dir.join("run.sh")];
+        assert!(matches!(agent.run_verify_gate(&mut pending, &mut 1, &mut None).await, GateOutcome::Retry(_)));
+        assert_eq!(pending, vec![dir.join("run.sh")]);
+    }
+
+    #[tokio::test]
+    async fn incomplete_source_scan_never_accepts_a_clean_finish() {
+        let dir = fresh_temp_dir("incomplete-scan");
+        let mut agent = scripted_agent(dir, vec![]);
+        agent.verification_scan_failed = true;
+        assert!(matches!(agent.run_verify_gate(&mut vec![], &mut 1, &mut None).await, GateOutcome::Accept(Some(_))));
+    }
 }
 
 /// Result of the verify-gate when the model tries to finish a turn.
@@ -2044,7 +2279,8 @@ fn path_has_ext(p: &std::path::Path, exts: &[&str]) -> bool {
 
 /// Whether a written/edited file is one the verify-gate tracks.
 fn is_verifiable_path(path: &std::path::Path) -> bool {
-    path_has_ext(path, VERIFIABLE_EXTS)
+    path_has_ext(path, VERIFIABLE_EXTS) || matches!(path.file_name().and_then(|n| n.to_str()),
+        Some("Cargo.toml" | "Cargo.lock" | "Makefile" | "project.godot" | "package.json"))
 }
 
 /// A file-level checker for a single source file, or `None` if its language has
@@ -2055,7 +2291,7 @@ fn per_file_verifier(p: &std::path::Path) -> Option<(String, u64, VerifyKind)> {
     match ext_of(p).as_deref()? {
         "py" => Some((format!("python3 {}", q), 10, VerifyKind::Run)),
         "sh" => Some((format!("sh -n {}", q), 10, VerifyKind::Check)),
-        "js" => Some((format!("node --check {}", q), 10, VerifyKind::Check)),
+        "js" | "mjs" | "cjs" => Some((format!("node --check {}", q), 10, VerifyKind::Check)),
         _ => None,
     }
 }

@@ -2,3 +2,9 @@ target
 key
 key.mistral
 key.openrouter
+
+# Provider credentials and local evaluation artifacts
+key.*
+evals/results/
+evals/transcripts/
+__pycache__/

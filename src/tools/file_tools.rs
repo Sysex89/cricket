@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use super::{truncate_output, Tool};
-use crate::sandbox::confine;
+use crate::security::is_secret_path;
 
 /// Default number of lines returned when no explicit limit is given, so a huge
 /// file doesn't blow the token budget. The model can request more via offset.
@@ -17,24 +17,6 @@ const DEFAULT_READ_LINES: usize = 2_000;
 /// Hard cap on characters returned from a read, regardless of line count
 /// (guards against files with very long lines).
 const MAX_FILE_OUTPUT_CHARS: usize = 16_000;
-
-fn is_secret_path(path: &str) -> bool {
-    let lower = path.to_lowercase();
-    if lower.contains("key.mistral")
-        || lower.contains("key.openrouter")
-        || lower.ends_with("/key")
-        || lower == "key"
-    {
-        return true;
-    }
-    if lower.contains(".env") && !lower.ends_with(".example") && !lower.contains(".sample") {
-        // Allow reading .env.example etc if explicitly named, but block actual .env
-        if lower.ends_with(".env") || lower.contains("/.env") {
-            return true;
-        }
-    }
-    false
-}
 
 /// Tool for reading files
 #[derive(Debug, Clone)]
@@ -73,7 +55,7 @@ impl Tool for ReadFileTool {
             .as_str()
             .ok_or_else(|| anyhow::anyhow!("Parameter 'path' must be a string"))?;
 
-        if is_secret_path(path) {
+        if is_secret_path(std::path::Path::new(path)) {
             anyhow::bail!("Access to secrets/keys is blocked");
         }
 
@@ -132,7 +114,7 @@ impl Tool for WriteFileTool {
             .as_str()
             .ok_or_else(|| anyhow::anyhow!("Parameter 'path' must be a string"))?;
 
-        if is_secret_path(path) {
+        if is_secret_path(std::path::Path::new(path)) {
             anyhow::bail!("Access to secrets/keys is blocked");
         }
 
@@ -313,6 +295,9 @@ impl Tool for DeleteFileTool {
 /// Read a file with optional offset and limit
 pub async fn read_file(path: &str, offset: usize, limit: Option<usize>) -> Result<String> {
     let path = PathBuf::from(path);
+    if is_secret_path(&path) {
+        anyhow::bail!("Access to secrets/keys is blocked");
+    }
 
     if !path.exists() {
         return Err(anyhow::anyhow!("File not found: {}", path.display()));
@@ -371,6 +356,9 @@ pub async fn read_file(path: &str, offset: usize, limit: Option<usize>) -> Resul
 /// Write content to a file
 pub async fn write_file(path: &str, content: &str, overwrite: bool) -> Result<String> {
     let path = PathBuf::from(path);
+    if is_secret_path(&path) {
+        anyhow::bail!("Access to secrets/keys is blocked");
+    }
 
     // Check if file exists and overwrite is false
     if path.exists() && !overwrite {
@@ -406,6 +394,9 @@ pub async fn edit_file(
     replace_all: bool,
 ) -> Result<String> {
     let path = PathBuf::from(path);
+    if is_secret_path(&path) {
+        anyhow::bail!("Access to secrets/keys is blocked");
+    }
 
     if !path.exists() {
         return Err(anyhow::anyhow!("File not found: {}", path.display()));
@@ -465,6 +456,9 @@ pub async fn edit_file(
 /// List files in a directory
 pub async fn list_files(path: &str, recursive: bool, pattern: Option<&str>) -> Result<String> {
     let path = PathBuf::from(path);
+    if is_secret_path(&path) {
+        anyhow::bail!("Access to secrets/keys is blocked");
+    }
 
     if !path.exists() {
         return Err(anyhow::anyhow!("Directory not found: {}", path.display()));
@@ -528,6 +522,10 @@ fn list_files_recursive(
         let path = entry.path();
         let name_os = entry.file_name();
         let name = name_os.to_string_lossy();
+        if entry.file_type()?.is_symlink() {
+            output.push_str(&format!("{}{} (symlink, not expanded)\n", "  ".repeat(depth), name));
+            continue;
+        }
 
         // Filter by pattern if provided
         if let Some(p) = pattern {
@@ -561,6 +559,9 @@ fn list_files_recursive(
 /// Delete a file
 pub async fn delete_file(path: &str) -> Result<String> {
     let path = PathBuf::from(path);
+    if is_secret_path(&path) {
+        anyhow::bail!("Access to secrets/keys is blocked");
+    }
 
     if !path.exists() {
         return Err(anyhow::anyhow!("File not found: {}", path.display()));

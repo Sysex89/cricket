@@ -147,7 +147,7 @@ Options:
       --no-compact            Disable automatic conversation compaction
       --no-force-first-tool   Don't force a tool call on the first turn
       --confine               Restrict all tool file access to the -p directory
-      --no-shell              Disable the bash, smoke_run, and freeform git tools
+      --no-shell              Disable bash, smoke_run, and all git tools
       --reprompt              Sharpen a terse first request before acting on it
       --no-verify             Disable the verify-before-done gate
       --verify-cmd <CMD>      Override verify gate command (e.g. "make test")
@@ -266,10 +266,14 @@ ln -s "$(pwd)/scripts/cricket-run" ~/.local/bin/cricket-run
 With `--confine`, every path a tool touches is resolved against the `-p`
 directory and **rejected if it escapes** — whether via an absolute path, `..`, or
 a symlink pointing out of the tree. `bash` and `git` also run with their working
-directory inside it. This is an in-process guard, so an arbitrary shell can still
-*read* outside the folder; for true exclusive access, add **`--no-shell`**, which
-removes the `bash` and freeform `git` tools entirely. The wrapper applies
-`--confine` by default; append `--no-shell` for a full lockdown.
+directory inside it. Recursive searches and listings do not follow symlinks. `search_docs` is blocked
+under confinement, including explicit calls. Add **`--no-shell`** to block
+`bash`, `smoke_run`, and every Git helper at execution time.
+
+These are in-process guards, not an OS sandbox. When enabled, shell commands and
+Git can access files outside their working directory. Use an OS sandbox for
+untrusted repositories or concurrent hostile filesystem changes. The wrapper
+applies `--confine` by default.
 
 ## Sessions
 
@@ -320,8 +324,40 @@ prompt for confirmation before running:
    Proceed? [y/N]
 ```
 
-Pass `-y`/`--yes` to auto-approve (useful for non-interactive runs). Read-only
-tools (`read_file`, `list_files`, `grep`, and `git` queries) never prompt.
+Pass `-y`/`--yes` to auto-approve (useful for non-interactive runs). Read-only tools (`read_file`, `list_files`, `grep`, and specialized Git queries)
+never prompt. Freeform `git` always requires approval; arguments are parsed
+without a shell, and specialized Git helpers preserve spaces and quotes.
+
+File tools block `key`, `key.*`, and real `.env` variants (including symlink
+aliases). Recursive search skips these files. Child processes inherit an
+allowlist of environment variables rather than API credentials; ordinary build
+settings such as `HOME`, `PATH`, `CARGO_HOME`, and `RUSTUP_HOME` remain available.
+Known API key values are redacted from tool results and diagnostics. This does
+not prevent approved code from reading credentials from disk.
+
+Single-command mode exits nonzero on execution errors, denied operations,
+iteration exhaustion, or a final answer with unverified changes.
+
+## Verification accounting
+
+The harness tracks successful source edits and detects source-content changes
+inside the project around shell/Git calls, even when those calls fail. An
+arbitrary successful `smoke_run` does not clear this state. Before finishing,
+the harness checks each pending file with a matching project or file checker;
+only covered files are cleared. Unverified files remain pending across turns
+in the running process. Direct `tool(...)` commands use the same gate.
+
+`--verify-cmd`, `CRICKET_VERIFY`, or `.cricket/verify` provides a project-wide
+check. Otherwise Rust uses `cargo check`, C/C++ uses `make`, Godot uses its
+checker, Python runs briefly, and shell/JavaScript receive syntax checks.
+These defaults are not substitutes for a test suite; use `--verify-cmd 'cargo test'`
+when that is the intended acceptance check. Unsupported source types are marked
+unverified. A failed checker gets a bounded repair opportunity. Final answer
+streaming is deferred while changes are pending.
+
+Shell-change detection covers known source extensions and build manifests inside the project,
+excluding symlinks and dependency/build directories. It does not detect arbitrary
+external writes. Pending verification state is not restored from saved sessions.
 
 ## Tools Reference
 

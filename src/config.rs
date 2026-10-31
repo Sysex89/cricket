@@ -57,7 +57,7 @@ fn resolve_api_key_in(
 }
 
 /// Configuration for the Cricket agent
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Config {
     /// Path to the codebase directory
     pub codebase_path: PathBuf,
@@ -83,6 +83,57 @@ pub struct Config {
     pub stream: bool,
     /// Additional headers for API requests
     pub extra_headers: Vec<(String, String)>,
+}
+
+impl fmt::Debug for Config {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut debug = f.debug_struct("Config");
+        debug
+            .field("codebase_path", &self.codebase_path)
+            .field("provider", &self.provider)
+            .field("model", &self.model)
+            .field("light_model", &self.light_model)
+            .field("api_key", &self.api_key.as_ref().map(|_| "<redacted>"))
+            .field(
+                "api_url",
+                &self.api_url.as_deref().map(redact_url_for_debug),
+            )
+            .field("max_tokens", &self.max_tokens)
+            .field("temperature", &self.temperature)
+            .field("timeout", &self.timeout)
+            .field("stream", &self.stream)
+            .field(
+                "extra_headers",
+                &self
+                    .extra_headers
+                    .iter()
+                    .map(|(name, _)| (name, "<redacted>"))
+                    .collect::<Vec<_>>(),
+            );
+        debug.finish()
+    }
+}
+
+/// Keep the endpoint useful in diagnostics while removing URL userinfo and
+/// query parameters, which are common places to put credentials.
+pub(crate) fn redact_url_for_debug(url: &str) -> String {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return "<redacted>".to_string();
+    };
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    let suffix = &rest[authority_end..];
+    let host = authority.rsplit_once('@').map_or(authority, |(_, host)| host);
+    let safe_suffix = suffix.split(['?', '#']).next().unwrap_or("");
+    let has_query_or_fragment = suffix.contains('?') || suffix.contains('#');
+    format!(
+        "{}://{}{}{}{}",
+        scheme,
+        if authority.contains('@') { "<redacted>@" } else { "" },
+        host,
+        safe_suffix,
+        if has_query_or_fragment { "?<redacted>" } else { "" }
+    )
 }
 
 impl Default for Config {
@@ -493,6 +544,24 @@ mod tests {
             .find(|(k, _)| k == "Authorization")
             .map(|(_, v)| v.as_str());
         assert_eq!(auth, Some("Bearer abc"));
+    }
+
+    #[test]
+    fn debug_redacts_api_key_and_extra_header_values() {
+        let config = Config {
+            api_key: Some("dummy-config-key".to_string()),
+            api_url: Some("https://user:dummy-password@example.test/v1?token=dummy-query".to_string()),
+            extra_headers: vec![("X-Custom".to_string(), "dummy-header-value".to_string())],
+            ..Default::default()
+        };
+        let debug = format!("{config:?}");
+        assert!(debug.contains("<redacted>"));
+        assert!(debug.contains("X-Custom"));
+        assert!(!debug.contains("dummy-config-key"));
+        assert!(!debug.contains("dummy-header-value"));
+        assert!(!debug.contains("dummy-password"));
+        assert!(!debug.contains("dummy-query"));
+        assert!(debug.contains("example.test/v1"));
     }
 
     #[test]
