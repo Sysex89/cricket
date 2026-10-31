@@ -2,6 +2,7 @@
 name = "cricket"
 version = "0.1.0"
 edition = "2021"
+rust-version = "1.89"
 authors = ["Cricket Agent"]
 description = "A CLI coding agent for codebase operations"
 license = "MIT"
@@ -46,6 +47,10 @@ rustyline = "13.0"
 
 # For finding home directory
 dirs = "4.0"
+
+# Session IDs from OS randomness and atomic same-directory saves
+getrandom = "0.2"
+tempfile = "3"
 
 [dev-dependencies]
 # For testing

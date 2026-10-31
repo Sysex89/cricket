@@ -1,14 +1,128 @@
-P0 — before any autonomous use
-1. Close the git shell hole. Use Command::new(git).args([...]) instead of sh -c git ...; allowlist git subcommands; mark freeform git destructive; block every git* tool under --no-shell and plan mode.
-2. Add a real sandbox mode. bubblewrap/Landlock/container, project-only mount, network egress policy, no home directory. Make safe mode the default for untrusted repos.
-3. Isolate secrets. Inject credentials at the tool boundary; do not expose key files or the full environment to read_file/bash; redact tool output.
-4. Add retries/backoff and rate-limit handling. Distinguish retryable provider errors from permanent ones.
-P1 — quality loop
-5. Build an agent eval suite and CI. 20–50 tasks, deterministic graders, transcript review, cost/latency, run on every model/prompt change. Start with your own repo and a small Terminal-Bench-style set.
-6. Wire context at scale. Revive the RAG code or add a tree-sitter repo map; add progressive disclosure (nested AGENTS.md, skills); use real tokenizer/usage data for compaction.
-7. Add observability. JSONL or OpenTelemetry-style spans for model calls, tool calls, compaction, verification, tokens, and latency; make runs replayable.
-8. Expand verification. Post-edit lint/typecheck, full test suite option, multi-language checkers, test-generation/self-review pass.
-P2 — long-running and ecosystem
- 9. Persistent goal/plan state, checkpoint/undo, background sessions, parallel read-only tool calls.
-10. MCP client with allowlist/schema pinning, plus a skills/hooks mechanism.
-11. Diff preview in approvals, JSON output, dependency updates, remove dead modules, sync README.
+# Cricket roadmap
+
+Reviewed 2026-11-01. Status describes the compiled application, not proposed features.
+
+## Completed foundations
+
+- Git commands use argv without a shell, an allowlist, and destructive-operation
+  approvals. `--no-shell` blocks all Git helpers; plan mode permits specialized
+  read-only queries.
+- Recursive file tools skip symlinks; confinement and disabled-tool rules are
+  enforced at dispatch.
+- Credential-file guards, known-key redaction, and child environment filtering
+  close the reproduced leaks. Approved code can still read host credentials.
+- Verification tracks covered source files and project manifests, including changes
+  made by shell/Git commands inside the project. Arbitrary smoke output cannot
+  clear pending changes.
+- Evals use disposable task copies, setup/reset, strict JSON grading, protected
+  graders, transcripts, timeout cleanup, and failure exit statuses.
+- README and AGENTS.md reflect the compiled code. The previously named dormant
+  RAG/harness modules are absent; do not plan around reviving them.
+
+## Near-term reliability
+
+1. **Reliable session storage — completed 2026-11-01.** Sessions now use
+   OS-random 128-bit IDs, atomic same-directory replacement, synchronized file
+   contents (and directory entries on Unix), and a writer-lifetime session lock.
+   Legacy timestamp IDs remain supported. Invalid IDs, mismatched file identities,
+   and concurrent writers are rejected. Resume/save failures propagate instead of
+   silently starting fresh or dropping writes. Locks release on normal exit and
+   process termination; new session files have private permissions on Unix.
+   Regression tests cover rapid/concurrent creation, partial-write failures,
+   concurrent readers, legacy updates, and cross-process locking/release.
+   Validation: all 157 Rust tests, the build, and isolated CLI checks passed.
+   Building now requires Rust 1.89 or newer.
+
+2. **Typed retries — open.** Preserve HTTP status, retry headers, and transport
+   categories separately from redacted diagnostic text. Share bounded exponential
+   backoff with jitter across providers and streaming request setup. Honor
+   Retry-After and an overall deadline. Retry transient failures; do not silently
+   replay streams after content has been emitted. Test transient recovery,
+   permanent errors, exhausted budgets, and interrupted streams with mock servers.
+
+3. **Persistent verification state — open.** Store project identity, pending files,
+   content hashes, and incomplete-scan state in sessions. Revalidate confinement
+   and contents on resume. Never restore a stale success over changed code. Use
+   `.cricket/verify` with `cargo test` for Cricket; keep generic autodetection
+   conservative. Track external shell-write limitations explicitly. Defer automatic
+   test generation/self-review until evals demonstrate a benefit.
+
+4. **Offline CI — open.** Run the Rust suite and offline eval-runner regressions
+   on each change. Add checks incrementally, cleaning existing warnings before
+   adopting warnings-as-errors. Keep paid provider evals separate initially.
+
+## Measurement and classifier evaluation
+
+5. **Finish existing observability — partial.** JSONL logging exists. Cover
+   streaming model calls and direct tool calls consistently; add session, turn,
+   request, and attempt IDs plus retry, usage, latency, and verification events.
+   Make log failures nonfatal. Begin with transcript inspection; distinguish that
+   from deterministic replay. Defer OpenTelemetry until a consumer needs it.
+
+6. **Representative agent benchmark — partial.** Three tasks exist. Grow to
+   roughly 15–20 tasks covering investigation, bug fixes, multiple-file edits,
+   verification recovery, and blocked actions. Prefer behavioral checks; keep
+   pattern checks supplementary. Establish a budgeted live baseline, repeat runs,
+   and record success rate, latency, tokens, and cost. Pin model/prompt versions.
+
+7. **Jev classifier — research only.** Keep original integration notes and
+   synthetic examples in `docs/reference/typesafe-jev/`; link official docs rather
+   than redistributing them. Define one narrow routing task and a labeled dataset
+   with held-out and ambiguous examples. Evaluate alongside current behavior
+   before changing routing. Measure accuracy, coverage, latency, cost, and fallback
+   behavior. Classification must never override deterministic tool permissions.
+   Add dedicated credential handling/redaction if a client is implemented.
+
+## Boundary before unattended or untrusted execution
+
+8. **OS sandbox — open.** Prototype one Linux backend with explicit filesystem,
+   subprocess, and network policy. Expose the project and required toolchains,
+   provide isolated temporary/home directories, and omit host credentials. Fail
+   closed when requested sandboxing is unavailable. Validate build compatibility
+   and escape cases before recommending it for untrusted repositories. Existing
+   `--confine --no-shell` remains an in-process guard, not an OS sandbox.
+
+9. **Complete secret isolation — partial; depends on sandboxing.** Keep provider
+   credentials in the host/client boundary and out of executed code. Extend
+   redaction when providers are added. Do not substitute ever-larger filename
+   heuristics for filesystem isolation.
+
+## Focused product improvements
+
+10. **Context scaling — partial.** Root instructions, grep, and compaction exist.
+    Measure context-related failures first. Improve token budgeting using provider
+    usage and conservative estimates, then add nested project instructions with
+    defined precedence and size limits. Add a compact symbol/repository map only
+    if measurements justify it. Defer embeddings and a full RAG subsystem.
+
+11. **Diff previews and structured CLI output — open.** Show prospective changes
+    before destructive file approvals. Add machine-readable results with stable
+    status/error fields for automation. Audit actual unused code and dependencies
+    as routine maintenance; do not perform unrelated broad upgrades.
+
+12. **Structured goals and plans — open.** Persist task state separately from
+    conversation summaries after session/verification persistence is reliable.
+
+13. **Checkpoint/undo — open.** Record session-owned changes and preserve edits
+    that existed before the session. Avoid implementing undo through destructive
+    repository resets.
+
+14. **Parallel read-only tools — deferred.** Establish a strict safe-tool set,
+    bounded concurrency, stable result ordering, and approval/state semantics.
+    Keep writes sequential until there is a demonstrated need otherwise.
+
+15. **Background execution — deferred.** Depends on reliable storage, cancellation,
+    resource ownership, and usable progress reporting.
+
+16. **MCP, skills, and hooks — deferred and separate features.** Start with a
+    concrete integration requirement. MCP tools need the same approval,
+    confinement, timeout, credential, and logging boundaries as built-ins;
+    explicitly approve servers/tool definitions and detect schema changes.
+    Treat executable hooks separately from instruction-only skills.
+
+## Suggested delivery order
+
+Session storage → typed retries → persistent verification → offline CI → complete
+telemetry → live benchmark and Jev evaluation. Build the OS sandbox before
+expanding unattended/untrusted execution. Diff previews and structured output
+precede background sessions and ecosystem expansion.

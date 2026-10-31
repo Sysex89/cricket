@@ -267,14 +267,11 @@ async fn main() -> Result<()> {
         .clone()
         .or_else(|| if args.continue_last { session::latest_session_id() } else { None });
     if let Some(id) = resume_id {
-        match session::Session::load(&id) {
-            Ok(loaded) => {
-                let count = loaded.messages.len();
-                agent.resume(loaded);
-                info!("Resumed session {} ({} messages)", id, count);
-            }
-            Err(e) => error!("Could not resume session {}: {}", id, e),
-        }
+        let loaded = session::Session::load(&id)
+            .with_context(|| format!("Could not resume session {}", id))?;
+        let count = loaded.messages.len();
+        agent.resume(loaded);
+        info!("Resumed session {} ({} messages)", id, count);
     }
 
     // Handle single command mode
@@ -375,7 +372,7 @@ async fn run_interactive_mode(agent: &mut Agent) -> Result<()> {
                         continue;
                     }
                     "new" => {
-                        agent.new_session();
+                        agent.new_session()?;
                         println!("Started new session {}", agent.session_id());
                         continue;
                     }

@@ -214,7 +214,7 @@ impl Agent {
         let mut tool_registry = ToolRegistry::new();
         Self::register_default_tools(&mut tool_registry);
 
-        let session = Session::new(&config.model);
+        let session = Session::new(&config.model)?;
         let router = ModelRouter::new(
             config.provider,
             config.model.clone(),
@@ -357,9 +357,11 @@ impl Agent {
     }
 
     /// Start a fresh session, clearing history.
-    pub fn new_session(&mut self) {
+    pub fn new_session(&mut self) -> Result<()> {
+        let session = Session::new(&self.config.model)?;
         self.conversation.clear();
-        self.session = Session::new(&self.config.model);
+        self.session = session;
+        Ok(())
     }
 
     /// Force-save the current session regardless of the auto-save setting.
@@ -374,15 +376,14 @@ impl Agent {
         self.session.updated_at = session::now_secs();
     }
 
-    /// Persist after a turn if auto-save is on (failures are logged, not fatal).
-    fn persist(&mut self) {
+    /// Persist after a turn if auto-save is on; surface storage failures.
+    fn persist(&mut self) -> Result<()> {
         if !self.auto_save {
-            return;
+            return Ok(());
         }
         self.sync_session();
-        if let Err(e) = self.session.save() {
-            log::warn!("Failed to save session: {}", e);
-        }
+        self.session.save().context("Failed to auto-save session")?;
+        Ok(())
     }
 
     /// List all available tools
@@ -442,8 +443,12 @@ impl Agent {
     /// Run one user turn and persist the session afterward.
     pub async fn run_turn(&mut self, input: &str) -> Result<String> {
         let result = self.run_turn_inner(input).await;
-        self.persist();
-        result
+        match (result, self.persist()) {
+            (Ok(answer), Ok(())) => Ok(answer),
+            (Err(error), Ok(())) => Err(error),
+            (Ok(_), Err(error)) => Err(error),
+            (Err(error), Err(save_error)) => Err(error.context(format!("{:#}", save_error))),
+        }
     }
 
     /// Run one user turn through the agent loop: call the model, execute any
@@ -2242,6 +2247,16 @@ mod tests {
         let mut agent = scripted_agent(dir, vec![]);
         agent.verification_scan_failed = true;
         assert!(matches!(agent.run_verify_gate(&mut vec![], &mut 1, &mut None).await, GateOutcome::Accept(Some(_))));
+    }
+
+    #[tokio::test]
+    async fn autosave_failure_is_reported_without_discarding_conversation() {
+        let mut agent = scripted_agent(fresh_temp_dir("save-failure"), vec![response("answer", vec![])]);
+        agent.set_auto_save(true);
+        agent.session.id = "../invalid".into();
+        let error = agent.run_turn("question").await.unwrap_err();
+        assert!(format!("{error:#}").contains("Failed to auto-save session"));
+        assert!(agent.conversation.get_messages().iter().any(|m| m.content == "answer"));
     }
 }
 

@@ -53,6 +53,8 @@ agentic loop. Binary crate only — `src/main.rs` is the entrypoint.
   checker). `--no-verify` disables it; `--no-shell`/plan mode also turn it off.
 - `search_docs` is blocked under confinement and otherwise only advertised when `~/.cricket/docs` is non-empty.
 - Sessions live under `~/.cricket/sessions`; `CRICKET_HOME` overrides the base.
+  IDs use OS randomness; saves are atomic, with a lifetime writer lock. Legacy
+  timestamp IDs still load. Save/resume errors propagate. Rust 1.89+ is required.
 - Project instructions are loaded from `CRICKET.md`, then `AGENTS.md`, then
   `.cricket.md` (first found, 8k-char cap). This file is therefore injected
   into Cricket's own prompt when working here — keep it short.

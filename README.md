@@ -280,6 +280,18 @@ applies `--confine` by default.
 Conversations are saved as JSON under `~/.cricket/sessions/` (or
 `$CRICKET_HOME/sessions/`) and auto-saved after each turn.
 
+New sessions use 128-bit OS-random IDs; older timestamp IDs remain readable.
+Saves write and synchronize a temporary file beside the session, then atomically
+replace the JSON. On Unix, the directory entry is synchronized too. New session
+files have private permissions on Unix.
+
+A process holds an exclusive session lock from resume or first save until the
+session is dropped, replaced with `new`, or the process exits. A second writer
+gets an error; listing sessions remains available. The small `.lock` files stay
+on disk intentionally and are not themselves evidence of an active session.
+Storage and resume failures are reported; a failed resume does not start a fresh
+session silently. Session locking requires Rust 1.89 or newer to build.
+
 ```bash
 cricket --list-sessions          # see saved sessions
 cricket --continue               # resume the most recent one

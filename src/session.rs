@@ -1,7 +1,8 @@
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use std::fs;
-use std::path::PathBuf;
+use std::fs::{self, File, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::llm::Message;
@@ -38,7 +39,7 @@ pub(crate) fn docs_dir() -> PathBuf {
 
 /// A saved conversation that can be resumed later. The base system prompt is
 /// not stored (it is rebuilt per request), only the actual exchange.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct Session {
     pub id: String,
     pub created_at: u64,
@@ -46,44 +47,166 @@ pub struct Session {
     #[serde(default)]
     pub model: String,
     pub messages: Vec<Message>,
+    #[serde(skip)]
+    storage: Option<SessionStorage>,
+}
+
+/// The lock uses a separate, stable inode: replacing the JSON must not
+/// release ownership. Keep the lock file on disk after closing it.
+#[derive(Debug)]
+struct SessionStorage {
+    id: String,
+    dir: PathBuf,
+    _lock: File,
+}
+
+fn validate_id(id: &str) -> Result<()> {
+    anyhow::ensure!(
+        !id.is_empty()
+            && id.len() <= 128
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'),
+        "Invalid session ID"
+    );
+    Ok(())
+}
+
+impl SessionStorage {
+    fn acquire(dir: &Path, id: &str) -> Result<Self> {
+        validate_id(id)?;
+        fs::create_dir_all(dir)
+            .with_context(|| format!("Failed to create sessions directory: {}", dir.display()))?;
+        let lock_path = dir.join(format!("{}.lock", id));
+        anyhow::ensure!(
+            !lock_path.is_symlink(),
+            "Session lock must not be a symlink"
+        );
+        let mut options = OpenOptions::new();
+        options.read(true).write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let lock = options
+            .open(&lock_path)
+            .context("Failed to open session lock")?;
+        lock.try_lock().map_err(|e| match e {
+            std::fs::TryLockError::WouldBlock => {
+                anyhow::anyhow!("Session '{}' is already in use by another writer", id)
+            }
+            std::fs::TryLockError::Error(e) => anyhow::anyhow!(e).context("Failed to lock session"),
+        })?;
+        Ok(Self {
+            id: id.to_owned(),
+            dir: dir.to_path_buf(),
+            _lock: lock,
+        })
+    }
+}
+
+/// Write a complete replacement beside the destination, then publish it in one
+/// rename. Failed serialization/writes leave the previous JSON untouched.
+fn atomic_write(path: &Path, write: impl FnOnce(&mut File) -> Result<()>) -> Result<()> {
+    let dir = path.parent().context("Session path has no parent")?;
+    let mut temp = tempfile::Builder::new()
+        .prefix(".session-")
+        .suffix(".tmp")
+        .tempfile_in(dir)?;
+    write(temp.as_file_mut())?;
+    temp.as_file()
+        .sync_all()
+        .context("Failed to sync session contents")?;
+    temp.persist(path)
+        .map_err(|e| e.error)
+        .context("Failed to replace session file")?;
+    // Persisting a file does not itself synchronize the directory entry.
+    #[cfg(unix)]
+    File::open(dir)?
+        .sync_all()
+        .context("Failed to sync sessions directory")?;
+    Ok(())
 }
 
 impl Session {
-    /// Create a fresh, empty session with a timestamp-based id.
-    pub fn new(model: &str) -> Self {
+    /// Random 128-bit IDs do not depend on clock resolution or process IDs.
+    pub fn new(model: &str) -> Result<Self> {
+        let mut random = [0u8; 16];
+        getrandom::getrandom(&mut random)
+            .map_err(|e| anyhow::anyhow!("Failed to generate session ID: {}", e))?;
         let now = now_secs();
-        Session {
-            id: now.to_string(),
+        Ok(Session {
+            id: random.iter().map(|byte| format!("{:02x}", byte)).collect(),
             created_at: now,
             updated_at: now,
             model: model.to_string(),
             messages: Vec::new(),
-        }
+            storage: None,
+        })
     }
 
     pub fn path(&self) -> PathBuf {
-        sessions_dir().join(format!("{}.json", self.id))
+        let dir = self
+            .storage
+            .as_ref()
+            .map(|s| s.dir.clone())
+            .unwrap_or_else(sessions_dir);
+        dir.join(format!("{}.json", self.id))
     }
 
-    /// Persist the session to disk, creating the sessions directory if needed.
-    pub fn save(&self) -> Result<PathBuf> {
-        let dir = sessions_dir();
-        fs::create_dir_all(&dir)
-            .with_context(|| format!("Failed to create sessions directory: {}", dir.display()))?;
+    pub fn save(&mut self) -> Result<PathBuf> {
+        let dir = self
+            .storage
+            .as_ref()
+            .map(|s| s.dir.clone())
+            .unwrap_or_else(sessions_dir);
+        self.save_in(&dir)
+    }
+
+    fn save_in(&mut self, dir: &Path) -> Result<PathBuf> {
+        validate_id(&self.id)?;
+        if self.storage.is_none() {
+            let storage = SessionStorage::acquire(dir, &self.id)?;
+            anyhow::ensure!(
+                !dir.join(format!("{}.json", self.id)).try_exists()?,
+                "Session already exists; load it before updating it"
+            );
+            self.storage = Some(storage);
+        }
+        let storage = self.storage.as_ref().unwrap();
+        anyhow::ensure!(
+            storage.id == self.id && storage.dir == dir,
+            "Session identity or storage directory changed"
+        );
         let path = self.path();
-        let json = serde_json::to_string_pretty(self).context("Failed to serialize session")?;
-        fs::write(&path, json)
-            .with_context(|| format!("Failed to write session: {}", path.display()))?;
+        anyhow::ensure!(!path.is_symlink(), "Session file must not be a symlink");
+        atomic_write(&path, |file| {
+            serde_json::to_writer_pretty(&mut *file, &self)
+                .context("Failed to serialize session")?;
+            file.write_all(b"\n")?;
+            Ok(())
+        })
+        .with_context(|| format!("Failed to save session: {}", path.display()))?;
         Ok(path)
     }
 
-    /// Load a session by id.
     pub fn load(id: &str) -> Result<Session> {
-        let path = sessions_dir().join(format!("{}.json", id));
+        Self::load_in(&sessions_dir(), id)
+    }
+
+    fn load_in(dir: &Path, id: &str) -> Result<Session> {
+        validate_id(id)?;
+        let storage = SessionStorage::acquire(dir, id)?;
+        let path = dir.join(format!("{}.json", id));
+        anyhow::ensure!(!path.is_symlink(), "Session file must not be a symlink");
         let data = fs::read_to_string(&path)
             .with_context(|| format!("Failed to read session: {}", path.display()))?;
-        serde_json::from_str(&data)
-            .with_context(|| format!("Failed to parse session: {}", path.display()))
+        let mut session: Session = serde_json::from_str(&data)
+            .with_context(|| format!("Failed to parse session: {}", path.display()))?;
+        anyhow::ensure!(session.id == id, "Session ID does not match its filename");
+        session.storage = Some(storage);
+        Ok(session)
     }
 }
 
@@ -97,15 +220,18 @@ pub struct SessionMeta {
 
 /// List saved sessions, most recently updated first.
 pub fn list_sessions() -> Result<Vec<SessionMeta>> {
-    let dir = sessions_dir();
+    list_sessions_in(&sessions_dir())
+}
+
+fn list_sessions_in(dir: &Path) -> Result<Vec<SessionMeta>> {
     let mut out = Vec::new();
     if !dir.exists() {
-        return Ok(out);
+        return Ok(Vec::new());
     }
 
     for entry in fs::read_dir(&dir)? {
         let path = entry?.path();
-        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+        if path.is_symlink() || path.extension().and_then(|e| e.to_str()) != Some("json") {
             continue;
         }
         let Ok(data) = fs::read_to_string(&path) else {
@@ -114,22 +240,44 @@ pub fn list_sessions() -> Result<Vec<SessionMeta>> {
         let Ok(session) = serde_json::from_str::<Session>(&data) else {
             continue;
         };
+        if validate_id(&session.id).is_err()
+            || path.file_stem().and_then(|s| s.to_str()) != Some(&session.id)
+        {
+            continue;
+        }
         let preview = session
             .messages
             .iter()
             .find(|m| m.role == "user")
-            .map(|m| m.content.chars().take(60).collect::<String>().replace('\n', " "))
+            .map(|m| {
+                m.content
+                    .chars()
+                    .take(60)
+                    .collect::<String>()
+                    .replace('\n', " ")
+            })
             .unwrap_or_default();
-        out.push(SessionMeta {
-            id: session.id,
-            updated_at: session.updated_at,
-            message_count: session.messages.len(),
-            preview,
-        });
+        let modified = fs::metadata(&path).and_then(|m| m.modified()).ok();
+        out.push((
+            modified,
+            SessionMeta {
+                id: session.id,
+                updated_at: session.updated_at,
+                message_count: session.messages.len(),
+                preview,
+            },
+        ));
     }
 
-    out.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
-    Ok(out)
+    // Legacy timestamps have second resolution. Use file modification time to
+    // distinguish saves within that second, then ID for a deterministic tie.
+    out.sort_by(|(am, a), (bm, b)| {
+        b.updated_at
+            .cmp(&a.updated_at)
+            .then_with(|| bm.cmp(am))
+            .then_with(|| b.id.cmp(&a.id))
+    });
+    Ok(out.into_iter().map(|(_, session)| session).collect())
 }
 
 /// Id of the most recently updated session, if any.
@@ -148,8 +296,10 @@ mod tests {
 
     #[test]
     fn session_round_trips_through_json() {
-        let mut session = Session::new("mistral-small-latest");
-        session.messages.push(Message::new("user", "read Cargo.toml"));
+        let mut session = Session::new("mistral-small-latest").unwrap();
+        session
+            .messages
+            .push(Message::new("user", "read Cargo.toml"));
         session.messages.push(Message::assistant_tool_calls(
             "",
             vec![ToolCall {
@@ -158,9 +308,11 @@ mod tests {
                 arguments: json!({ "path": "Cargo.toml" }),
             }],
         ));
-        session
-            .messages
-            .push(Message::tool_result("call00001", "read_file", "[package]..."));
+        session.messages.push(Message::tool_result(
+            "call00001",
+            "read_file",
+            "[package]...",
+        ));
 
         let serialized = serde_json::to_string_pretty(&session).unwrap();
         let restored: Session = serde_json::from_str(&serialized).unwrap();
@@ -169,27 +321,300 @@ mod tests {
         assert_eq!(restored.model, "mistral-small-latest");
         assert_eq!(restored.messages.len(), 3);
         assert_eq!(restored.messages[1].tool_calls[0].name, "read_file");
-        assert_eq!(restored.messages[2].tool_call_id.as_deref(), Some("call00001"));
+        assert_eq!(
+            restored.messages[2].tool_call_id.as_deref(),
+            Some("call00001")
+        );
     }
 
     #[test]
-    fn save_and_load_via_cricket_home() {
-        let tmp = std::env::temp_dir().join(format!("cricket-test-{}", now_secs()));
-        std::env::set_var("CRICKET_HOME", &tmp);
-
-        let mut session = Session::new("test-model");
+    fn save_load_and_list_without_global_environment_changes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut session = Session::new("test-model").unwrap();
         session.messages.push(Message::new("user", "hello"));
-        let path = session.save().unwrap();
+        let id = session.id.clone();
+        let path = session.save_in(tmp.path()).unwrap();
         assert!(path.exists());
-
-        let loaded = Session::load(&session.id).unwrap();
-        assert_eq!(loaded.messages.len(), 1);
+        assert!(list_sessions_in(tmp.path())
+            .unwrap()
+            .iter()
+            .any(|m| m.id == id));
+        drop(session);
+        let mut loaded = Session::load_in(tmp.path(), &id).unwrap();
         assert_eq!(loaded.messages[0].content, "hello");
+        loaded.messages.push(Message::new("assistant", "world"));
+        loaded.save_in(tmp.path()).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Session>(&fs::read(path).unwrap())
+                .unwrap()
+                .messages
+                .len(),
+            2
+        );
+    }
 
-        let listed = list_sessions().unwrap();
-        assert!(listed.iter().any(|m| m.id == session.id));
+    #[test]
+    fn rapid_concurrent_creation_uses_unique_ids() {
+        let workers: Vec<_> = (0..8)
+            .map(|_| {
+                std::thread::spawn(|| {
+                    (0..256)
+                        .map(|_| Session::new("test").unwrap().id)
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        let ids: Vec<_> = workers
+            .into_iter()
+            .flat_map(|w| w.join().unwrap())
+            .collect();
+        assert!(ids
+            .iter()
+            .all(|id| id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit())));
+        assert_eq!(
+            ids.iter().collect::<std::collections::HashSet<_>>().len(),
+            ids.len()
+        );
+    }
 
-        std::env::remove_var("CRICKET_HOME");
-        let _ = std::fs::remove_dir_all(&tmp);
+    #[test]
+    fn legacy_sessions_load_and_update_without_migration() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("1718531200.json");
+        fs::write(&path, r#"{"id":"1718531200","created_at":1718531200,"updated_at":1718531200,"messages":[{"role":"user","content":"legacy task"}]}"#).unwrap();
+        let mut session = Session::load_in(dir.path(), "1718531200").unwrap();
+        assert_eq!(session.model, "");
+        assert_eq!(session.messages[0].content, "legacy task");
+        session
+            .messages
+            .push(Message::new("assistant", "continued"));
+        session.save_in(dir.path()).unwrap();
+        drop(session);
+        assert_eq!(
+            Session::load_in(dir.path(), "1718531200")
+                .unwrap()
+                .messages
+                .len(),
+            2
+        );
+    }
+
+    #[test]
+    fn failed_partial_write_preserves_previous_file_and_cleans_temp() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = Session::new("test").unwrap();
+        let path = session.save_in(dir.path()).unwrap();
+        let before = fs::read(&path).unwrap();
+        let error = atomic_write(&path, |file| {
+            file.write_all(b"{partial")?;
+            anyhow::bail!("injected write failure")
+        })
+        .unwrap_err();
+        assert!(error.to_string().contains("injected"));
+        assert_eq!(fs::read(path).unwrap(), before);
+        assert!(!fs::read_dir(dir.path()).unwrap().any(|e| e
+            .unwrap()
+            .path()
+            .extension()
+            .is_some_and(|ext| ext == "tmp")));
+    }
+
+    #[test]
+    fn replacement_failure_does_not_remove_existing_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("occupied.json");
+        fs::create_dir(&target).unwrap();
+        fs::write(target.join("marker"), "intact").unwrap();
+        assert!(atomic_write(&target, |file| {
+            file.write_all(b"{}").map_err(Into::into)
+        })
+        .is_err());
+        assert_eq!(fs::read_to_string(target.join("marker")).unwrap(), "intact");
+    }
+
+    #[test]
+    fn readers_see_only_complete_sessions_during_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = Session::new("test").unwrap();
+        session.messages.push(Message::new("user", "initial"));
+        let path = session.save_in(dir.path()).unwrap();
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let ready = barrier.clone();
+        let reader = std::thread::spawn(move || {
+            ready.wait();
+            for _ in 0..200 {
+                let bytes = fs::read(&path).unwrap();
+                let read: Session = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(read.messages.len(), 1);
+            }
+        });
+        barrier.wait();
+        for n in 0..30 {
+            session.messages[0].content = format!("{}:{}", n, "x".repeat(32_768));
+            session.save_in(dir.path()).unwrap();
+        }
+        reader.join().unwrap();
+    }
+
+    #[test]
+    fn invalid_or_mismatched_ids_and_corrupt_files_are_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        for id in ["", "../escape", "/tmp/escape", "a/b", "a\\b", ".", ".."] {
+            assert!(Session::load_in(dir.path(), id).is_err());
+        }
+        let mut session = Session::new("test").unwrap();
+        session.id = "../escape".into();
+        assert!(session.save_in(dir.path()).is_err());
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+        fs::write(dir.path().join("bad.json"), "{partial").unwrap();
+        assert!(Session::load_in(dir.path(), "bad").is_err());
+        session.id = "different".into();
+        fs::write(
+            dir.path().join("mismatch.json"),
+            serde_json::to_vec(&session).unwrap(),
+        )
+        .unwrap();
+        assert!(Session::load_in(dir.path(), "mismatch").is_err());
+        assert!(list_sessions_in(dir.path()).unwrap().is_empty());
+    }
+
+    #[test]
+    fn new_session_cannot_overwrite_an_existing_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut original = Session::new("original").unwrap();
+        let path = original.save_in(dir.path()).unwrap();
+        let mut collision = Session::new("collision").unwrap();
+        collision.id = original.id.clone();
+        drop(original);
+        assert!(collision.save_in(dir.path()).is_err());
+        assert_eq!(
+            Session::load_in(dir.path(), &collision.id).unwrap().model,
+            "original"
+        );
+        assert!(path.exists());
+    }
+
+    #[test]
+    fn session_lock_probe_subprocess() {
+        let Some(dir) = std::env::var_os("CRICKET_SESSION_PROBE_DIR") else {
+            return;
+        };
+        let id = std::env::var("CRICKET_SESSION_PROBE_ID").unwrap();
+        let result = Session::load_in(Path::new(&dir), &id);
+        if std::env::var("CRICKET_SESSION_PROBE_BLOCKED").unwrap() == "yes" {
+            assert!(result.unwrap_err().to_string().contains("already in use"));
+        } else {
+            let session = result.unwrap();
+            assert_eq!(session.id, id);
+            if std::env::var("CRICKET_SESSION_PROBE_HOLD").as_deref() == Ok("yes") {
+                fs::write(Path::new(&dir).join("ready"), "ready").unwrap();
+                std::thread::sleep(std::time::Duration::from_secs(30));
+            }
+        }
+    }
+
+    #[test]
+    fn session_lock_excludes_other_processes_and_releases_on_drop() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = Session::new("test").unwrap();
+        session.save_in(dir.path()).unwrap();
+        let id = session.id.clone();
+        let probe = |blocked: &str| {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "session::tests::session_lock_probe_subprocess",
+                    "--nocapture",
+                ])
+                .env("CRICKET_SESSION_PROBE_DIR", dir.path())
+                .env("CRICKET_SESSION_PROBE_ID", &id)
+                .env("CRICKET_SESSION_PROBE_BLOCKED", blocked)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        probe("yes");
+        // Replacing JSON must not release the stable lock.
+        session.save_in(dir.path()).unwrap();
+        probe("yes");
+        drop(session);
+        probe("no");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saved_sessions_and_locks_have_private_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = Session::new("test").unwrap();
+        let path = session.save_in(dir.path()).unwrap();
+        assert_eq!(
+            fs::metadata(path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(
+            fs::metadata(dir.path().join(format!("{}.lock", session.id)))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+    }
+
+    #[test]
+    fn process_termination_releases_session_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = Session::new("test").unwrap();
+        session.save_in(dir.path()).unwrap();
+        let id = session.id.clone();
+        drop(session);
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "session::tests::session_lock_probe_subprocess"])
+            .env("CRICKET_SESSION_PROBE_DIR", dir.path())
+            .env("CRICKET_SESSION_PROBE_ID", &id)
+            .env("CRICKET_SESSION_PROBE_BLOCKED", "no")
+            .env("CRICKET_SESSION_PROBE_HOLD", "yes")
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while !dir.path().join("ready").exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let ready = dir.path().join("ready").exists();
+        let blocked = Session::load_in(dir.path(), &id).is_err();
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(ready, "child did not acquire session lock");
+        assert!(blocked);
+        assert!(Session::load_in(dir.path(), &id).is_ok());
+    }
+
+    #[test]
+    fn listing_orders_same_second_saves_by_modification_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut first = Session::new("first").unwrap();
+        let mut second = Session::new("second").unwrap();
+        first.updated_at = 1;
+        second.updated_at = 1;
+        for (session, seconds) in [(&mut first, 1), (&mut second, 2)] {
+            let path = session.save_in(dir.path()).unwrap();
+            File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_times(
+                    fs::FileTimes::new()
+                        .set_modified(UNIX_EPOCH + std::time::Duration::from_secs(seconds)),
+                )
+                .unwrap();
+        }
+        assert_eq!(list_sessions_in(dir.path()).unwrap()[0].id, second.id);
     }
 }
