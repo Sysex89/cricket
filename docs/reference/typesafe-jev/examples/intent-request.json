@@ -1,0 +1,18 @@
+{
+  "model": "jev-1.14.0",
+  "state": {
+    "request": "Explain how this repository loads project instructions."
+  },
+  "questions": {
+    "intent": {
+      "type": "choice",
+      "instructions": "Classify the primary intent of the user request for a coding agent. Select the closest described category.",
+      "criteria": {
+        "investigate": "Understand or explain existing code without requesting changes.",
+        "modify": "Implement a feature, fix, refactor, or other code change.",
+        "verify": "Run or investigate build, test, lint, or runtime checks.",
+        "other": "The request does not clearly fit the other categories."
+      }
+    }
+  }
+}

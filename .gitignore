@@ -8,3 +8,6 @@ key.*
 evals/results/
 evals/transcripts/
 __pycache__/
+
+# Local TypeSafe reference downloads; no redistribution license established
+/docs/reference/typesafe-jev/upstream/

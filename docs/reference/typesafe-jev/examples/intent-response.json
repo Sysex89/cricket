@@ -1,0 +1,20 @@
+{
+  "model": "jev-1.14.0",
+  "answers": {
+    "intent": {
+      "type": "choice",
+      "choice": "investigate",
+      "confidence": 0.8,
+      "probabilities": {
+        "investigate": 0.85,
+        "modify": 0.05,
+        "verify": 0.05,
+        "other": 0.05
+      }
+    }
+  },
+  "usage": {
+    "input_tokens": 150,
+    "output_tokens": 30
+  }
+}
