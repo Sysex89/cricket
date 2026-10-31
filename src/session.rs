@@ -65,9 +65,9 @@ impl From<VerificationVersion> for u32 {
     }
 }
 
-/// Storage contract only: the agent does not yet populate or restore this.
-/// Saved paths and fingerprints are untrusted metadata until checked against
-/// the current workspace. There are deliberately no defaults for missing fields.
+/// Persistent verification bookkeeping, maintained by the agent. Saved paths
+/// and fingerprints must be checked against the current workspace on resume.
+/// There are deliberately no defaults for missing fields.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VerificationState {
     pub version: VerificationVersion,
@@ -76,7 +76,6 @@ pub struct VerificationState {
     /// Paths relative to project_root that still require a covering check.
     pub pending_files: Vec<PathBuf>,
     /// Project-relative source paths mapped to stable SHA-256 hex digests.
-    /// Hash generation and validation belong to the later agent integration.
     pub source_hashes: BTreeMap<PathBuf, String>,
     /// True when the source snapshot could not be collected completely.
     pub scan_incomplete: bool,

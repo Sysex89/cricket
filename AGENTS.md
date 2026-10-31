@@ -47,7 +47,9 @@ agentic loop. Binary crate only — `src/main.rs` is the entrypoint.
   usually unavailable, so they are denied unless `-y/--yes` is passed.
 - The verify-before-done gate (on by default) blocks a final answer after source edits
   until checks cover all pending files. Shell/Git source changes inside the root
-  are tracked too. Arbitrary smoke output cannot clear pending files.
+  are tracked too. Pending checks and SHA-256 snapshots survive session resume;
+  saved roots/paths are validated and external source changes invalidate coverage.
+  Arbitrary smoke output cannot clear pending files.
   Command precedence: `--verify-cmd` > `CRICKET_VERIFY` > `.cricket/verify` >
   auto-detection (`cargo check` with `Cargo.toml`, `make`, Godot, per-file
   checker). `--no-verify` disables it; `--no-shell`/plan mode also turn it off.

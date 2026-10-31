@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
 use log::{debug, info};
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use crate::config::Config;
@@ -9,7 +9,7 @@ use crate::llm::providers::LLMProvider;
 use crate::llm::{Conversation, Message, RequestBuilder, StdoutSink, ToolCall, ToolChoice, Usage};
 use crate::obs;
 use crate::router::{ModelRouter, TaskKind};
-use crate::session::{self, Session};
+use crate::session::{self, Session, VerificationState, VerificationVersion};
 use crate::tools::parse_tool_call;
 use crate::tools::ToolRegistry;
 
@@ -203,18 +203,19 @@ pub struct Agent {
     verify_cmd: Option<String>,
     /// Routes tasks to models (main vs. light)
     router: ModelRouter,
-    pending_verify: Vec<std::path::PathBuf>,
     last_turn_unverified: bool,
-    verification_scan_failed: bool,
 }
 
 impl Agent {
     /// Create a new agent
-    pub fn new(config: Config, llm_provider: Arc<dyn LLMProvider>) -> Result<Self> {
+    pub fn new(mut config: Config, llm_provider: Arc<dyn LLMProvider>) -> Result<Self> {
+        config.codebase_path = std::fs::canonicalize(&config.codebase_path)
+            .context("Cannot resolve project root")?;
         let mut tool_registry = ToolRegistry::new();
         Self::register_default_tools(&mut tool_registry);
 
-        let session = Session::new(&config.model)?;
+        let mut session = Session::new(&config.model)?;
+        session.verification = Some(initial_verification(&config.codebase_path));
         let router = ModelRouter::new(
             config.provider,
             config.model.clone(),
@@ -244,9 +245,7 @@ impl Agent {
             max_verify_retries: 2,
             verify_cmd: None,
             router,
-            pending_verify: Vec::new(),
             last_turn_unverified: false,
-            verification_scan_failed: false,
         })
     }
 
@@ -350,22 +349,87 @@ impl Agent {
         &self.session.id
     }
 
-    /// Resume a previously saved session, loading its messages.
-    pub fn resume(&mut self, session: Session) {
+    /// Restore only metadata belonging to this workspace. No saved commands are
+    /// executed; the current configuration still selects the verifier.
+    pub fn resume(&mut self, mut session: Session) -> Result<()> {
+        let root = self.config.abs_codebase_path();
+        if let Some(state) = &session.verification {
+            anyhow::ensure!(state.project_root == root, "Session belongs to a different project root");
+            for path in state.pending_files.iter().chain(state.source_hashes.keys()) {
+                validate_verification_path(&root, path)?;
+            }
+            for hash in state.source_hashes.values() {
+                anyhow::ensure!(hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+                    "Invalid saved SHA-256 fingerprint");
+            }
+        } else {
+            // Legacy sessions did not record a baseline: require fresh coverage
+            // of the current runnable sources rather than inferring success.
+            let mut state = initial_verification(&root);
+            state.pending_files = state.source_hashes.keys().cloned().collect();
+            session.verification = Some(state);
+        }
         self.conversation.set_messages(session.messages.clone());
         self.session = session;
+        self.last_turn_unverified = false;
+        self.refresh_verification();
+        Ok(())
     }
 
-    /// Start a fresh session, clearing history.
+    /// New conversation, same workspace obligations: do not erase pending work.
     pub fn new_session(&mut self) -> Result<()> {
-        let session = Session::new(&self.config.model)?;
+        self.refresh_verification();
+        let mut session = Session::new(&self.config.model)?;
+        session.verification = self.session.verification.clone();
         self.conversation.clear();
         self.session = session;
         Ok(())
     }
 
+    fn pending_verification(&self) -> Vec<std::path::PathBuf> {
+        let state = self.session.verification.as_ref().expect("agent verification initialized");
+        state.pending_files.iter().map(|p| state.project_root.join(p)).collect()
+    }
+
+    fn set_pending_verification(&mut self, pending: &[std::path::PathBuf]) {
+        let state = self.session.verification.as_mut().expect("agent verification initialized");
+        let mut relative = Vec::new();
+        for path in pending {
+            match path.strip_prefix(&state.project_root) {
+                Ok(path) if validate_verification_path(&state.project_root, path).is_ok() => relative.push(path.to_path_buf()),
+                // External writes are outside this persistent workspace record.
+                _ => state.scan_incomplete = true,
+            }
+        }
+        relative.sort();
+        relative.dedup();
+        state.pending_files = relative;
+    }
+
+    /// Reconcile a fresh snapshot without dropping deletions or prior failures.
+    /// The stored snapshot is a baseline, not a claim that all its files passed.
+    fn refresh_verification(&mut self) {
+        let root = self.config.abs_codebase_path();
+        match source_snapshot(&root) {
+            Ok(snapshot) => {
+                let state = self.session.verification.as_mut().expect("agent verification initialized");
+                let current = relative_snapshot(&root, snapshot);
+                for path in current.keys().chain(state.source_hashes.keys()) {
+                    if current.get(path) != state.source_hashes.get(path) && !state.pending_files.contains(path) {
+                        state.pending_files.push(path.clone());
+                    }
+                }
+                state.source_hashes = current;
+                state.pending_files.sort();
+                state.pending_files.dedup();
+            }
+            Err(_) => self.session.verification.as_mut().unwrap().scan_incomplete = true,
+        }
+    }
+
     /// Force-save the current session regardless of the auto-save setting.
     pub fn save_session(&mut self) -> Result<std::path::PathBuf> {
+        self.refresh_verification();
         self.sync_session();
         self.session.save()
     }
@@ -396,53 +460,60 @@ impl Agent {
     /// Execute a command. An explicit `tool(args)` call is run directly as a
     /// convenience; anything else is handed to the agent loop.
     pub async fn execute_command(&mut self, input: &str) -> Result<String> {
-        if let Some((tool_name, args)) = parse_tool_call(input) {
-            if self.tool_registry.get(&tool_name).is_some() {
-                debug!("Direct tool call: {}", tool_name);
-                if self.plan_mode && self.tool_registry.is_destructive(&tool_name) {
-                    return Err(anyhow::anyhow!(
-                        "Blocked: '{}' is not allowed in plan mode (read-only).",
-                        tool_name
-                    ));
-                }
-                if self.tool_registry.is_destructive(&tool_name) && !self.approve(&tool_name, &args) {
-                    return Err(anyhow::anyhow!("Skipped: user declined to run {}.", tool_name));
-                }
-                self.last_turn_unverified = false;
-                let watch = self.verify_enabled && self.gate_active()
-                    && (tool_name == "bash" || tool_name == "smoke_run" || tool_name.starts_with("git"));
-                let before = if watch { self.snapshot_for_verification() } else { None };
-                let call = ToolCall { id: "direct".into(), name: tool_name.clone(),
-                    arguments: serde_json::to_value(&args)? };
-                let result = self.invoke_tool(&tool_name, args).await;
-                let mut pending = self.pending_verify.clone();
-                if let Some(before) = before {
-                    if let Some(after) = self.snapshot_for_verification() {
-                        reconcile_snapshot(&before, &after, &mut pending);
-                    }
-                }
-                if let Ok(text) = &result { self.update_verify_state(&call, text, &mut pending); }
-                self.pending_verify = pending.clone();
-                let text = result?;
-                let outcome = self.run_verify_gate(&mut pending, &mut 1, &mut None).await;
-                self.pending_verify = pending;
-                return match outcome {
-                    GateOutcome::Accept(None) => Ok(text),
-                    GateOutcome::Accept(Some(note)) => {
-                        self.last_turn_unverified = true;
-                        Ok(format!("{}\n\n{}", text, note))
-                    }
-                    GateOutcome::Retry(note) => Err(anyhow::anyhow!("{}", note)),
-                };
-            }
+        let Some((tool_name, args)) = parse_tool_call(input) else {
+            return self.run_turn(input).await;
+        };
+        if self.tool_registry.get(&tool_name).is_none() {
+            return self.run_turn(input).await;
         }
-
-        self.run_turn(input).await
+        self.refresh_verification();
+        let result = self.execute_direct_call(tool_name, args).await;
+        self.finish_turn(result)
     }
+
+    async fn execute_direct_call(&mut self, tool_name: String, args: HashMap<String, Value>) -> Result<String> {
+        debug!("Direct tool call: {}", tool_name);
+        if self.plan_mode && self.tool_registry.is_destructive(&tool_name) {
+            return Err(anyhow::anyhow!(
+                "Blocked: '{}' is not allowed in plan mode (read-only).",
+                tool_name
+            ));
+        }
+        if self.tool_registry.is_destructive(&tool_name) && !self.approve(&tool_name, &args) {
+            return Err(anyhow::anyhow!("Skipped: user declined to run {}.", tool_name));
+        }
+        self.last_turn_unverified = false;
+        let call = ToolCall { id: "direct".into(), name: tool_name.clone(),
+            arguments: serde_json::to_value(&args)? };
+        let result = self.invoke_tool(&tool_name, args).await;
+        self.refresh_verification();
+        let mut pending = self.pending_verification();
+        if let Ok(text) = &result {
+            if call.name != "delete_file" { self.update_verify_state(&call, text, &mut pending); }
+        }
+        self.set_pending_verification(&pending);
+        let text = result?;
+        let outcome = self.run_verify_gate(&mut pending, &mut 1, &mut None).await;
+        self.set_pending_verification(&pending);
+        return match outcome {
+            GateOutcome::Accept(None) => Ok(text),
+            GateOutcome::Accept(Some(note)) => {
+                self.last_turn_unverified = true;
+                Ok(format!("{}\n\n{}", text, note))
+            }
+            GateOutcome::Retry(note) => Err(anyhow::anyhow!("{}", note)),
+        };
+    }
+
 
     /// Run one user turn and persist the session afterward.
     pub async fn run_turn(&mut self, input: &str) -> Result<String> {
+        self.refresh_verification();
         let result = self.run_turn_inner(input).await;
+        self.finish_turn(result)
+    }
+
+    fn finish_turn(&mut self, result: Result<String>) -> Result<String> {
         match (result, self.persist()) {
             (Ok(answer), Ok(())) => Ok(answer),
             (Err(error), Ok(())) => Err(error),
@@ -501,7 +572,7 @@ impl Agent {
         // deterministic check has passed yet, the gate's remaining retry budget,
         // and the last check failure (kept so an exhausted gate can say why).
         self.last_turn_unverified = false;
-        let mut pending_verify = self.pending_verify.clone();
+        let mut pending_verify = self.pending_verification();
         let mut verify_budget = self.max_verify_retries;
         let mut last_verify_failure: Option<String> = None;
 
@@ -525,7 +596,8 @@ impl Agent {
             // A forced turn's text is pre-tool chatter (often the very hedge we
             // are suppressing), not the answer — don't stream it. The real answer
             // streams on a later, unforced turn.
-            let stream_now = self.stream && !force_tool && pending_verify.is_empty();
+            let stream_now = self.stream && !force_tool && pending_verify.is_empty()
+                && !self.session.verification.as_ref().unwrap().scan_incomplete;
 
             let request = RequestBuilder::new()
                 .with_model(self.router.model_for(TaskKind::Reasoning))
@@ -569,7 +641,7 @@ impl Agent {
                     // A deterministic check failed: record the premature answer,
                     // feed the raw failure back, and loop so the model fixes it.
                     GateOutcome::Retry(observation) => {
-                        self.pending_verify = pending_verify.clone();
+                        self.set_pending_verification(&pending_verify);
                         if stream_now && !response.content.trim().is_empty() {
                             println!();
                         }
@@ -580,7 +652,7 @@ impl Agent {
                     // Accept the finish, appending an honest "unverified" note
                     // when we couldn't actually run the check.
                     GateOutcome::Accept(note) => {
-                        self.pending_verify = pending_verify.clone();
+                        self.set_pending_verification(&pending_verify);
                         self.last_turn_unverified = note.is_some();
                         let answer = match &note {
                             Some(n) => format!("{}\n\n{}", response.content.trim_end(), n),
@@ -620,20 +692,14 @@ impl Agent {
             // Execute each requested call and feed results back. Tool errors are
             // returned to the model so it can recover rather than aborting.
             for call in response.tool_calls.clone() {
-                let watch = self.verify_enabled && self.gate_active()
-                    && (call.name == "bash" || call.name == "smoke_run" || call.name.starts_with("git"));
-                let before = if watch { self.snapshot_for_verification() } else { None };
                 let result_text = match self.run_tool_call(&call).await {
                     Ok(text) => text,
                     Err(e) => format!("Error: {:#}", e),
                 };
-                self.update_verify_state(&call, &result_text, &mut pending_verify);
-                if let Some(before) = before {
-                    if let Some(after) = self.snapshot_for_verification() {
-                        reconcile_snapshot(&before, &after, &mut pending_verify);
-                    }
-                }
-                self.pending_verify = pending_verify.clone();
+                self.refresh_verification();
+                pending_verify = self.pending_verification();
+                if call.name != "delete_file" { self.update_verify_state(&call, &result_text, &mut pending_verify); }
+                self.set_pending_verification(&pending_verify);
                 self.conversation
                     .push(Message::tool_result(&call.id, &call.name, &result_text));
             }
@@ -731,19 +797,9 @@ impl Agent {
         std::fs::canonicalize(&absolute).unwrap_or(absolute)
     }
 
-    fn snapshot_for_verification(&mut self) -> Option<HashMap<std::path::PathBuf, u64>> {
-        match source_snapshot(&self.config.abs_codebase_path()) {
-            Ok(snapshot) => Some(snapshot),
-            Err(_) => {
-                self.verification_scan_failed = true;
-                None
-            }
-        }
-    }
-
     /// Update the per-turn verify state from a just-executed tool call.
     ///
-    /// Successful writes/edits add files; successful deletions remove them.
+    /// Successful writes/edits add files; the snapshot also tracks deletions.
     /// Only the harness credits verification, with explicit file coverage.
     fn update_verify_state(
         &self,
@@ -770,12 +826,6 @@ impl Agent {
                     if is_verifiable_path(&abs) && !pending.contains(&abs) {
                         pending.push(abs);
                     }
-                }
-            }
-            "delete_file" => {
-                if let Some(p) = path_arg {
-                    let abs = self.resolve_under_root(p);
-                    pending.retain(|x| x != &abs);
                 }
             }
             _ => {}
@@ -857,8 +907,11 @@ impl Agent {
         budget: &mut usize,
         last_failure: &mut Option<String>,
     ) -> GateOutcome {
+        self.set_pending_verification(pending);
+        self.refresh_verification();
+        *pending = self.pending_verification();
         // Nothing runnable was written, or the gate is off: accept cleanly.
-        if self.verify_enabled && self.verification_scan_failed {
+        if self.verify_enabled && self.session.verification.as_ref().unwrap().scan_incomplete {
             return GateOutcome::Accept(Some(unverified_note("source changes could not be fully inspected")));
         }
         if pending.is_empty() || !self.verify_enabled {
@@ -908,10 +961,14 @@ impl Agent {
             };
             match source_snapshot(&self.config.abs_codebase_path()) {
                 Ok(after) if after != before => {
-                    reconcile_snapshot(&before, &after, pending);
+                    self.refresh_verification();
+                    *pending = self.pending_verification();
                     result = "Error: the verifier changed source files; rerun against the final contents".into();
                 }
-                Err(_) => result = "Error: source files could not be inspected after verification".into(),
+                Err(_) => {
+                    self.session.verification.as_mut().unwrap().scan_incomplete = true;
+                    result = "Error: source files could not be inspected after verification".into();
+                }
                 _ => {}
             }
             let dur = timer.elapsed_ms();
@@ -919,6 +976,7 @@ impl Agent {
             info!("verify-gate ran `{}`", safe_command);
             if verifier_passed(kind, &result) {
                 pending.retain(|path| !covered.contains(path));
+                self.set_pending_verification(pending);
                 obs::log_verification(&safe_command, dur, true, true);
                 if pending.is_empty() { return GateOutcome::Accept(None); }
                 continue;
@@ -1228,9 +1286,9 @@ impl Agent {
 
 /// Snapshot runnable source contents around commands, including untracked files.
 /// Skip symlinks, secrets, VCS metadata, and dependency/build directories.
-fn source_snapshot(root: &std::path::Path) -> Result<HashMap<std::path::PathBuf, u64>> {
-    use std::hash::{Hash, Hasher};
-    fn visit(dir: &std::path::Path, out: &mut HashMap<std::path::PathBuf, u64>) -> Result<()> {
+fn source_snapshot(root: &std::path::Path) -> Result<HashMap<std::path::PathBuf, String>> {
+    use sha2::{Digest, Sha256};
+    fn visit(dir: &std::path::Path, out: &mut HashMap<std::path::PathBuf, String>) -> Result<()> {
         for entry in std::fs::read_dir(dir)? {
             let entry = entry?;
             let path = entry.path();
@@ -1242,9 +1300,8 @@ fn source_snapshot(root: &std::path::Path) -> Result<HashMap<std::path::PathBuf,
                 if name == ".git" || crate::tools::is_ignored_dir(&name) { continue; }
                 visit(&path, out)?;
             } else if kind.is_file() && is_verifiable_path(&path) {
-                let mut hash = std::collections::hash_map::DefaultHasher::new();
-                std::fs::read(&path)?.hash(&mut hash);
-                out.insert(path, hash.finish());
+                let digest = Sha256::digest(std::fs::read(&path)?);
+                out.insert(path, format!("{:x}", digest));
             }
         }
         Ok(())
@@ -1254,16 +1311,32 @@ fn source_snapshot(root: &std::path::Path) -> Result<HashMap<std::path::PathBuf,
     Ok(out)
 }
 
-fn reconcile_snapshot(
-    before: &HashMap<std::path::PathBuf, u64>,
-    after: &HashMap<std::path::PathBuf, u64>,
-    pending: &mut Vec<std::path::PathBuf>,
-) {
-    pending.retain(|path| !before.contains_key(path) || after.contains_key(path));
-    let mut changed: Vec<_> = after.iter().filter(|(path, hash)| before.get(*path) != Some(*hash))
-        .map(|(path, _)| path.clone()).collect();
-    changed.sort();
-    for path in changed { if !pending.contains(&path) { pending.push(path); } }
+fn relative_snapshot(root: &std::path::Path, snapshot: HashMap<std::path::PathBuf, String>) -> BTreeMap<std::path::PathBuf, String> {
+    snapshot.into_iter().map(|(path, hash)| (path.strip_prefix(root).expect("snapshot under root").to_path_buf(), hash)).collect()
+}
+
+fn initial_verification(root: &std::path::Path) -> VerificationState {
+    let snapshot = source_snapshot(root);
+    let incomplete = snapshot.is_err();
+    VerificationState {
+        version: VerificationVersion::V1,
+        project_root: root.to_path_buf(),
+        pending_files: Vec::new(),
+        source_hashes: relative_snapshot(root, snapshot.unwrap_or_default()),
+        scan_incomplete: incomplete,
+    }
+}
+
+/// Session files are input, not authority to read or execute arbitrary paths.
+fn validate_verification_path(root: &std::path::Path, path: &std::path::Path) -> Result<()> {
+    use std::path::Component;
+    anyhow::ensure!(!path.as_os_str().is_empty() && path.components().all(|c| matches!(c, Component::Normal(_))),
+        "Invalid saved verification path");
+    anyhow::ensure!(is_verifiable_path(path), "Invalid saved source path");
+    let resolved = crate::sandbox::confine(root, path).context("Saved verification path escapes project")?;
+    anyhow::ensure!(resolved == root.join(path), "Saved verification path now resolves through a symlink");
+    anyhow::ensure!(!crate::security::is_secret_path(&resolved), "Saved verification path names credentials");
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1982,7 +2055,7 @@ mod tests {
     }
 
     #[test]
-    fn update_verify_state_untracks_a_deleted_file() {
+    fn deletion_does_not_erase_outstanding_verification() {
         let dir = fresh_temp_dir("vdel");
         let agent = agent_rooted_at(dir.clone(), false);
         let root = std::fs::canonicalize(&dir).unwrap();
@@ -1993,7 +2066,7 @@ mod tests {
             arguments: json!({ "path": "main.py" }),
         };
         agent.update_verify_state(&del, "Deleted", &mut pending);
-        assert!(pending.is_empty());
+        assert_eq!(pending, vec![root.join("main.py")]);
     }
 
     #[tokio::test]
@@ -2208,7 +2281,7 @@ mod tests {
         ]);
         assert_eq!(agent.run_turn("write a script").await.unwrap(), "verified");
         assert!(agent.conversation.get_messages().iter().any(|m| m.content.contains("[verify]")));
-        assert!(agent.pending_verify.is_empty());
+        assert!(agent.pending_verification().is_empty());
     }
 
     #[tokio::test]
@@ -2218,7 +2291,7 @@ mod tests {
         assert!(agent.execute_command("read_file(path='missing.txt')").await.is_err());
         assert!(agent.execute_command("bash(command='exit 7')").await.is_err());
         assert!(agent.execute_command("bash(command=\"printf 'if true\\n' > broken.sh\")").await.is_err());
-        assert_eq!(agent.pending_verify.len(), 1);
+        assert_eq!(agent.pending_verification().len(), 1);
     }
 
     #[test]
@@ -2245,7 +2318,7 @@ mod tests {
     async fn incomplete_source_scan_never_accepts_a_clean_finish() {
         let dir = fresh_temp_dir("incomplete-scan");
         let mut agent = scripted_agent(dir, vec![]);
-        agent.verification_scan_failed = true;
+        agent.session.verification.as_mut().unwrap().scan_incomplete = true;
         assert!(matches!(agent.run_verify_gate(&mut vec![], &mut 1, &mut None).await, GateOutcome::Accept(Some(_))));
     }
 
@@ -2257,6 +2330,134 @@ mod tests {
         let error = agent.run_turn("question").await.unwrap_err();
         assert!(format!("{error:#}").contains("Failed to auto-save session"));
         assert!(agent.conversation.get_messages().iter().any(|m| m.content == "answer"));
+    }
+
+    fn saved_session(agent: &Agent) -> crate::session::Session {
+        serde_json::from_slice(&serde_json::to_vec(&agent.session).unwrap()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn failed_verification_survives_restart_and_clears_after_fix() {
+        let dir = fresh_temp_dir("persistent-failure");
+        let mut first = scripted_agent(dir.clone(), vec![]);
+        assert!(first.execute_command("write_file(path='run.sh', content='if true')").await.is_err());
+        assert_eq!(first.session.verification.as_ref().unwrap().pending_files, vec![pb("run.sh")]);
+        let session = saved_session(&first);
+        let mut resumed = scripted_agent(dir, vec![]);
+        resumed.resume(session).unwrap();
+        assert!(resumed.execute_command("list_files(path='.')").await.is_err());
+        resumed.execute_command("write_file(path='run.sh',content='echo ok',overwrite=true)").await.unwrap();
+        assert!(resumed.pending_verification().is_empty());
+        let hash = &resumed.session.verification.as_ref().unwrap().source_hashes[&pb("run.sh")];
+        assert_eq!(hash.len(), 64);
+    }
+
+    #[tokio::test]
+    async fn changes_while_stopped_invalidate_prior_coverage() {
+        let dir = fresh_temp_dir("persistent-external");
+        let mut first = scripted_agent(dir.clone(), vec![]);
+        first.execute_command("write_file(path='run.sh',content='echo ok')").await.unwrap();
+        let session = saved_session(&first);
+        std::fs::write(dir.join("run.sh"), "if true\n").unwrap();
+        std::fs::write(dir.join("added.sh"), "echo added\n").unwrap();
+        let mut resumed = scripted_agent(dir.clone(), vec![]);
+        resumed.resume(session).unwrap();
+        assert!(resumed.pending_verification().contains(&dir.join("run.sh")));
+        assert!(resumed.pending_verification().contains(&dir.join("added.sh")));
+        assert!(resumed.execute_command("list_files(path='.')").await.is_err());
+    }
+
+    #[test]
+    fn resume_detects_deleted_sources_and_new_conversation_keeps_pending_work() {
+        let dir = fresh_temp_dir("persistent-delete");
+        std::fs::write(dir.join("module.rs"), "fn main() {}\n").unwrap();
+        let first = scripted_agent(dir.clone(), vec![]);
+        let session = saved_session(&first);
+        std::fs::remove_file(dir.join("module.rs")).unwrap();
+        let mut resumed = scripted_agent(dir.clone(), vec![]);
+        resumed.resume(session).unwrap();
+        assert_eq!(resumed.pending_verification(), vec![dir.join("module.rs")]);
+        let old_id = resumed.session_id().to_owned();
+        resumed.new_session().unwrap();
+        assert_ne!(resumed.session_id(), old_id);
+        assert_eq!(resumed.pending_verification(), vec![dir.join("module.rs")]);
+    }
+
+    #[test]
+    fn restored_verification_rejects_wrong_root_bad_paths_and_bad_hashes() {
+        let dir = fresh_temp_dir("persistent-invalid");
+        let first = scripted_agent(dir.clone(), vec![]);
+        let mut resumed = scripted_agent(dir.clone(), vec![]);
+        let mut wrong = saved_session(&first);
+        wrong.verification.as_mut().unwrap().project_root = fresh_temp_dir("other-project");
+        assert!(resumed.resume(wrong).unwrap_err().to_string().contains("different project"));
+        for path in [pb("../outside.sh"), pb("/tmp/outside.sh"), pb(""), pb("key.mistral")] {
+            let mut invalid = saved_session(&first);
+            invalid.verification.as_mut().unwrap().pending_files = vec![path.clone()];
+            assert!(resumed.resume(invalid).is_err(), "pending {path:?}");
+            let mut invalid = saved_session(&first);
+            invalid.verification.as_mut().unwrap().source_hashes.insert(path.clone(), "a".repeat(64));
+            assert!(resumed.resume(invalid).is_err(), "snapshot {path:?}");
+        }
+        let mut invalid = saved_session(&first);
+        invalid.verification.as_mut().unwrap().source_hashes.insert(pb("run.sh"), "not-sha256".into());
+        assert!(resumed.resume(invalid).unwrap_err().to_string().contains("SHA-256"));
+        assert!(resumed.pending_verification().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn restored_paths_cannot_follow_new_symlinks() {
+        let dir = fresh_temp_dir("persistent-symlink");
+        std::fs::write(dir.join("run.sh"), "echo ok\n").unwrap();
+        let first = scripted_agent(dir.clone(), vec![]);
+        let session = saved_session(&first);
+        let outside = fresh_temp_dir("persistent-symlink-outside");
+        std::fs::write(outside.join("run.sh"), "echo outside\n").unwrap();
+        std::fs::remove_file(dir.join("run.sh")).unwrap();
+        std::os::unix::fs::symlink(outside.join("run.sh"), dir.join("run.sh")).unwrap();
+        let mut resumed = scripted_agent(dir, vec![]);
+        assert!(resumed.resume(session).is_err());
+    }
+
+    #[tokio::test]
+    async fn legacy_and_incomplete_records_never_restore_an_implicit_success() {
+        let dir = fresh_temp_dir("persistent-legacy");
+        std::fs::write(dir.join("run.sh"), "if true\n").unwrap();
+        let first = scripted_agent(dir.clone(), vec![]);
+        let mut legacy = saved_session(&first);
+        legacy.verification = None;
+        let mut resumed = scripted_agent(dir.clone(), vec![]);
+        resumed.resume(legacy).unwrap();
+        assert_eq!(resumed.pending_verification(), vec![dir.join("run.sh")]);
+        assert!(resumed.execute_command("list_files(path='.')").await.is_err());
+        let mut incomplete = saved_session(&first);
+        incomplete.verification.as_mut().unwrap().scan_incomplete = true;
+        resumed.resume(incomplete).unwrap();
+        let answer = resumed.execute_command("list_files(path='.')").await.unwrap();
+        assert!(answer.contains("could not verify"));
+        assert!(resumed.last_turn_unverified());
+    }
+
+    #[tokio::test]
+    async fn disabling_checks_still_tracks_shell_changes_for_the_next_session() {
+        let dir = fresh_temp_dir("persistent-disabled");
+        let mut first = scripted_agent(dir.clone(), vec![]);
+        first.set_verify(false);
+        first.execute_command("bash(command=\"printf 'if true\\n' > run.sh\")").await.unwrap();
+        assert_eq!(first.pending_verification(), vec![dir.join("run.sh")]);
+        let mut resumed = scripted_agent(dir, vec![]);
+        resumed.resume(saved_session(&first)).unwrap();
+        assert!(resumed.execute_command("list_files(path='.')").await.is_err());
+    }
+
+    #[test]
+    fn source_fingerprints_use_stable_sha256() {
+        let dir = fresh_temp_dir("persistent-digest");
+        std::fs::write(dir.join("test.sh"), "abc").unwrap();
+        let agent = scripted_agent(dir, vec![]);
+        assert_eq!(agent.session.verification.as_ref().unwrap().source_hashes[&pb("test.sh")],
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
     }
 }
 

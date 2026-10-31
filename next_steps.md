@@ -45,19 +45,22 @@ Reviewed 2026-11-01. Status describes the compiled application, not proposed fea
    policy with streaming request setup. Never silently replay streams after
    content has been emitted. Test interrupted streams when adding that behavior.
 
-3. **Persistent verification state — partial; storage schema implemented.**
-   Sessions now support an optional version-1 verification record containing the
-   project root, pending paths, SHA-256 fingerprint strings, and incomplete-scan
-   state. Legacy sessions retain unknown/unrecorded verification; unsupported
-   versions and incomplete records are rejected. Tests cover JSON and atomic disk
-   round-trips plus legacy session updates. The agent does not yet populate or
-   restore this metadata, and hash generation/path validation remain unwired.
-   Next: make the record authoritative in the agent, revalidate confinement and
-   source contents on resume, and persist state around tool execution. Never
-   restore a stale success over changed code. Use `.cricket/verify` with
-   `cargo test` for Cricket; keep generic autodetection conservative. Track
-   external shell-write limitations explicitly. Defer automatic test generation/
-   self-review until evals demonstrate a benefit.
+3. **Persistent verification state — partial; save/resume integration implemented.**
+   The version-1 session record is now the agent's verification source of truth.
+   It stores canonical project identity, pending relative paths, stable SHA-256
+   snapshots, and incomplete-scan state. Saves/resumes include direct tool calls
+   and failed operations. Resume validates paths/fingerprints, rejects a different
+   root or changed symlink targets, and detects source additions, edits, and
+   deletions since the last snapshot. Legacy sessions require fresh source
+   coverage. New conversations retain outstanding workspace obligations, and
+   `--no-verify` bypasses enforcement while continuing bookkeeping.
+   Validation: all 175 Rust tests, the build, and isolated restart/CLI checks pass.
+   Remaining: durable checkpoints before tool execution, recovery from incomplete
+   scans, and verification-policy change tracking. Stored commands are never
+   replayed; current configuration selects each check. Use `.cricket/verify` with
+   `cargo test` for Cricket; keep generic autodetection conservative. External
+   writes remain outside workspace snapshot coverage. Defer automatic test
+   generation/self-review until evals demonstrate a benefit.
 
 4. **Offline CI — open.** Run the Rust suite and offline eval-runner regressions
    on each change. Add checks incrementally, cleaning existing warnings before

@@ -51,6 +51,7 @@ dirs = "4.0"
 # Session IDs from OS randomness and atomic same-directory saves
 getrandom = "0.2"
 tempfile = "3"
+sha2 = "0.10"
 
 [dev-dependencies]
 # For testing

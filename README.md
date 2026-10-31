@@ -357,7 +357,7 @@ inside the project around shell/Git calls, even when those calls fail. An
 arbitrary successful `smoke_run` does not clear this state. Before finishing,
 the harness checks each pending file with a matching project or file checker;
 only covered files are cleared. Unverified files remain pending across turns
-in the running process. Direct `tool(...)` commands use the same gate.
+and saved sessions. Direct `tool(...)` commands use the same gate.
 
 `--verify-cmd`, `CRICKET_VERIFY`, or `.cricket/verify` provides a project-wide
 check. Otherwise Rust uses `cargo check`, C/C++ uses `make`, Godot uses its
@@ -367,12 +367,23 @@ when that is the intended acceptance check. Unsupported source types are marked
 unverified. A failed checker gets a bounded repair opportunity. Final answer
 streaming is deferred while changes are pending.
 
-Shell-change detection covers known source extensions and build manifests inside the project,
-excluding symlinks and dependency/build directories. It does not detect arbitrary
-external writes. Pending verification state is not restored from saved sessions.
-The session format supports optional version-1 verification metadata for future
-integration; the agent does not yet populate or apply it. Missing metadata means
-unknown verification, and unsupported versions are rejected when loading.
+Source-change detection covers known source extensions and build manifests inside
+the project, excluding symlinks and dependency/build directories. Sessions save
+pending paths, SHA-256 source snapshots, and incomplete-scan state. On resume,
+Cricket validates the project root and paths, then detects additions, edits, and
+deletions since the saved snapshot. Legacy sessions without metadata require
+fresh coverage of their current sources. Unsupported metadata versions and unsafe
+paths are rejected. The current run's configuration selects checks; no saved
+commands are replayed.
+
+Explicit tool calls and failed operations also save their verification state.
+`--no-save` keeps it in memory only; `--no-verify` disables enforcement but still
+tracks changes. Starting `new` clears conversation history while preserving
+workspace verification obligations.
+
+External writes are outside snapshot coverage. Incomplete scans remain marked
+unverified after resume; recovery and checkpoints before tool execution are
+future work. A process killed before its first save has no resumable checkpoint.
 
 ## Tools Reference
 

@@ -270,7 +270,7 @@ async fn main() -> Result<()> {
         let loaded = session::Session::load(&id)
             .with_context(|| format!("Could not resume session {}", id))?;
         let count = loaded.messages.len();
-        agent.resume(loaded);
+        agent.resume(loaded)?;
         info!("Resumed session {} ({} messages)", id, count);
     }
 
