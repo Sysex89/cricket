@@ -1,5 +1,6 @@
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -37,6 +38,50 @@ pub(crate) fn docs_dir() -> PathBuf {
     cricket_home().join("docs")
 }
 
+/// Supported on-disk verification formats. Reject unknown versions rather than
+/// interpreting them as version 1 or silently discarding their pending work.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "u32", into = "u32")]
+pub enum VerificationVersion {
+    V1,
+}
+
+impl TryFrom<u32> for VerificationVersion {
+    type Error = String;
+
+    fn try_from(version: u32) -> std::result::Result<Self, Self::Error> {
+        match version {
+            1 => Ok(Self::V1),
+            _ => Err(format!("Unsupported verification version: {}", version)),
+        }
+    }
+}
+
+impl From<VerificationVersion> for u32 {
+    fn from(version: VerificationVersion) -> Self {
+        match version {
+            VerificationVersion::V1 => 1,
+        }
+    }
+}
+
+/// Storage contract only: the agent does not yet populate or restore this.
+/// Saved paths and fingerprints are untrusted metadata until checked against
+/// the current workspace. There are deliberately no defaults for missing fields.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VerificationState {
+    pub version: VerificationVersion,
+    /// Canonical project root at the time the record was captured.
+    pub project_root: PathBuf,
+    /// Paths relative to project_root that still require a covering check.
+    pub pending_files: Vec<PathBuf>,
+    /// Project-relative source paths mapped to stable SHA-256 hex digests.
+    /// Hash generation and validation belong to the later agent integration.
+    pub source_hashes: BTreeMap<PathBuf, String>,
+    /// True when the source snapshot could not be collected completely.
+    pub scan_incomplete: bool,
+}
+
 /// A saved conversation that can be resumed later. The base system prompt is
 /// not stored (it is rebuilt per request), only the actual exchange.
 #[derive(Debug, Serialize, Deserialize)]
@@ -47,6 +92,9 @@ pub struct Session {
     #[serde(default)]
     pub model: String,
     pub messages: Vec<Message>,
+    /// None means unknown/unrecorded verification, never a verified workspace.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verification: Option<VerificationState>,
     #[serde(skip)]
     storage: Option<SessionStorage>,
 }
@@ -142,6 +190,7 @@ impl Session {
             updated_at: now,
             model: model.to_string(),
             messages: Vec::new(),
+            verification: None,
             storage: None,
         })
     }
@@ -294,6 +343,113 @@ mod tests {
     use crate::llm::{Message, ToolCall};
     use serde_json::json;
 
+    fn verification_fixture(project_root: &Path) -> VerificationState {
+        VerificationState {
+            version: VerificationVersion::V1,
+            project_root: project_root.to_path_buf(),
+            pending_files: vec![PathBuf::from("src/main.rs"), PathBuf::from("run.sh")],
+            source_hashes: BTreeMap::from([
+                (PathBuf::from("src/main.rs"), "a".repeat(64)),
+                (PathBuf::from("run.sh"), "b".repeat(64)),
+                (PathBuf::from("src/config.rs"), "c".repeat(64)),
+            ]),
+            scan_incomplete: true,
+        }
+    }
+
+    #[test]
+    fn verification_state_round_trips_with_session_messages() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = Session::new("test").unwrap();
+        session
+            .messages
+            .push(Message::new("user", "fix the script"));
+        session.verification = Some(verification_fixture(dir.path()));
+        let value = serde_json::to_value(&session).unwrap();
+        assert_eq!(value["verification"]["version"], 1);
+        assert_eq!(
+            value["verification"]["pending_files"],
+            json!(["src/main.rs", "run.sh"])
+        );
+        assert!(!value.as_object().unwrap().contains_key("storage"));
+        let restored: Session = serde_json::from_value(value).unwrap();
+        assert_eq!(restored.verification, session.verification);
+        assert_eq!(restored.messages[0].content, "fix the script");
+    }
+
+    #[test]
+    fn verification_metadata_survives_atomic_save_load_and_update() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = Session::new("test").unwrap();
+        let id = session.id.clone();
+        let expected = verification_fixture(dir.path());
+        session.verification = Some(expected.clone());
+        session.save_in(dir.path()).unwrap();
+        drop(session);
+        let mut restored = Session::load_in(dir.path(), &id).unwrap();
+        assert_eq!(restored.verification, Some(expected));
+        restored
+            .messages
+            .push(Message::new("assistant", "still pending"));
+        restored.save_in(dir.path()).unwrap();
+        drop(restored);
+        let restored = Session::load_in(dir.path(), &id).unwrap();
+        assert_eq!(
+            restored.verification,
+            Some(verification_fixture(dir.path()))
+        );
+        assert_eq!(list_sessions_in(dir.path()).unwrap()[0].id, id);
+    }
+
+    #[test]
+    fn absent_or_null_verification_is_unknown_and_not_serialized_as_clean() {
+        let session = Session::new("test").unwrap();
+        assert!(session.verification.is_none());
+        let mut value = serde_json::to_value(&session).unwrap();
+        assert!(!value.as_object().unwrap().contains_key("verification"));
+        value["verification"] = serde_json::Value::Null;
+        let restored: Session = serde_json::from_value(value).unwrap();
+        assert!(restored.verification.is_none());
+        assert!(!serde_json::to_value(restored)
+            .unwrap()
+            .as_object()
+            .unwrap()
+            .contains_key("verification"));
+    }
+
+    #[test]
+    fn unsupported_or_incomplete_verification_record_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = Session::new("test").unwrap();
+        session.verification = Some(verification_fixture(dir.path()));
+        let value = serde_json::to_value(&session).unwrap();
+        for version in [0, 2] {
+            let mut invalid = value.clone();
+            invalid["verification"]["version"] = json!(version);
+            let error = serde_json::from_value::<Session>(invalid).unwrap_err();
+            assert!(error
+                .to_string()
+                .contains("Unsupported verification version"));
+        }
+        for field in [
+            "version",
+            "project_root",
+            "pending_files",
+            "source_hashes",
+            "scan_incomplete",
+        ] {
+            let mut invalid = value.clone();
+            invalid["verification"]
+                .as_object_mut()
+                .unwrap()
+                .remove(field);
+            assert!(
+                serde_json::from_value::<Session>(invalid).is_err(),
+                "missing {field}"
+            );
+        }
+    }
+
     #[test]
     fn session_round_trips_through_json() {
         let mut session = Session::new("mistral-small-latest").unwrap();
@@ -384,12 +540,18 @@ mod tests {
         fs::write(&path, r#"{"id":"1718531200","created_at":1718531200,"updated_at":1718531200,"messages":[{"role":"user","content":"legacy task"}]}"#).unwrap();
         let mut session = Session::load_in(dir.path(), "1718531200").unwrap();
         assert_eq!(session.model, "");
+        assert!(session.verification.is_none());
         assert_eq!(session.messages[0].content, "legacy task");
         session
             .messages
             .push(Message::new("assistant", "continued"));
         session.save_in(dir.path()).unwrap();
         drop(session);
+        let saved: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert!(!saved.as_object().unwrap().contains_key("verification"));
+        let restored = Session::load_in(dir.path(), "1718531200").unwrap();
+        assert!(restored.verification.is_none());
+        drop(restored);
         assert_eq!(
             Session::load_in(dir.path(), "1718531200")
                 .unwrap()

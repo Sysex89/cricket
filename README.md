@@ -370,6 +370,9 @@ streaming is deferred while changes are pending.
 Shell-change detection covers known source extensions and build manifests inside the project,
 excluding symlinks and dependency/build directories. It does not detect arbitrary
 external writes. Pending verification state is not restored from saved sessions.
+The session format supports optional version-1 verification metadata for future
+integration; the agent does not yet populate or apply it. Missing metadata means
+unknown verification, and unsupported versions are rejected when loading.
 
 ## Tools Reference
 

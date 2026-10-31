@@ -45,12 +45,19 @@ Reviewed 2026-11-01. Status describes the compiled application, not proposed fea
    policy with streaming request setup. Never silently replay streams after
    content has been emitted. Test interrupted streams when adding that behavior.
 
-3. **Persistent verification state — open.** Store project identity, pending files,
-   content hashes, and incomplete-scan state in sessions. Revalidate confinement
-   and contents on resume. Never restore a stale success over changed code. Use
-   `.cricket/verify` with `cargo test` for Cricket; keep generic autodetection
-   conservative. Track external shell-write limitations explicitly. Defer automatic
-   test generation/self-review until evals demonstrate a benefit.
+3. **Persistent verification state — partial; storage schema implemented.**
+   Sessions now support an optional version-1 verification record containing the
+   project root, pending paths, SHA-256 fingerprint strings, and incomplete-scan
+   state. Legacy sessions retain unknown/unrecorded verification; unsupported
+   versions and incomplete records are rejected. Tests cover JSON and atomic disk
+   round-trips plus legacy session updates. The agent does not yet populate or
+   restore this metadata, and hash generation/path validation remain unwired.
+   Next: make the record authoritative in the agent, revalidate confinement and
+   source contents on resume, and persist state around tool execution. Never
+   restore a stale success over changed code. Use `.cricket/verify` with
+   `cargo test` for Cricket; keep generic autodetection conservative. Track
+   external shell-write limitations explicitly. Defer automatic test generation/
+   self-review until evals demonstrate a benefit.
 
 4. **Offline CI — open.** Run the Rust suite and offline eval-runner regressions
    on each change. Add checks incrementally, cleaning existing warnings before
