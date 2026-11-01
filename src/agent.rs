@@ -9,7 +9,7 @@ use crate::llm::providers::LLMProvider;
 use crate::llm::{Conversation, Message, RequestBuilder, StdoutSink, ToolCall, ToolChoice, Usage};
 use crate::obs;
 use crate::router::{ModelRouter, TaskKind};
-use crate::session::{self, Session, VerificationState, VerificationVersion};
+use crate::session::{self, Session, VerificationState, VerificationVersion, VerificationCheckpoint};
 use crate::tools::parse_tool_call;
 use crate::tools::ToolRegistry;
 
@@ -204,6 +204,8 @@ pub struct Agent {
     /// Routes tasks to models (main vs. light)
     router: ModelRouter,
     last_turn_unverified: bool,
+    /// A complete recovery snapshot exists; pending files still need checks.
+    recovery_ready: bool,
 }
 
 impl Agent {
@@ -246,6 +248,7 @@ impl Agent {
             verify_cmd: None,
             router,
             last_turn_unverified: false,
+            recovery_ready: false,
         })
     }
 
@@ -369,8 +372,16 @@ impl Agent {
             state.pending_files = state.source_hashes.keys().cloned().collect();
             session.verification = Some(state);
         }
+        let interrupted = session.verification.as_mut().unwrap().checkpoint.take().is_some();
+        // Checkpoints can end between a tool's execution and saving its result.
+        // Supply observations for dangling calls rather than replaying them.
+        let repaired = repair_interrupted_calls(&mut session.messages);
+        let state = session.verification.as_mut().unwrap();
+        state.version = VerificationVersion::V2;
+        state.scan_incomplete |= interrupted || repaired;
         self.conversation.set_messages(session.messages.clone());
         self.session = session;
+        self.recovery_ready = false;
         self.last_turn_unverified = false;
         self.refresh_verification();
         Ok(())
@@ -396,9 +407,15 @@ impl Agent {
         let mut relative = Vec::new();
         for path in pending {
             match path.strip_prefix(&state.project_root) {
-                Ok(path) if validate_verification_path(&state.project_root, path).is_ok() => relative.push(path.to_path_buf()),
+                Ok(path) if !path.as_os_str().is_empty()
+                    && path.components().all(|c| matches!(c, std::path::Component::Normal(_)))
+                    && is_verifiable_path(path) => relative.push(path.to_path_buf()),
                 // External writes are outside this persistent workspace record.
-                _ => state.scan_incomplete = true,
+                _ => {
+                    state.scan_incomplete = true;
+                    state.untracked_changes = true;
+                    self.recovery_ready = false;
+                },
             }
         }
         relative.sort();
@@ -415,15 +432,20 @@ impl Agent {
                 let state = self.session.verification.as_mut().expect("agent verification initialized");
                 let current = relative_snapshot(&root, snapshot);
                 for path in current.keys().chain(state.source_hashes.keys()) {
-                    if current.get(path) != state.source_hashes.get(path) && !state.pending_files.contains(path) {
+                    let recovery = state.scan_incomplete && !self.recovery_ready;
+                    if (recovery || current.get(path) != state.source_hashes.get(path)) && !state.pending_files.contains(path) {
                         state.pending_files.push(path.clone());
                     }
                 }
                 state.source_hashes = current;
                 state.pending_files.sort();
                 state.pending_files.dedup();
+                if state.scan_incomplete { self.recovery_ready = true; }
             }
-            Err(_) => self.session.verification.as_mut().unwrap().scan_incomplete = true,
+            Err(_) => {
+                self.session.verification.as_mut().unwrap().scan_incomplete = true;
+                self.recovery_ready = false;
+            }
         }
     }
 
@@ -911,10 +933,22 @@ impl Agent {
         self.refresh_verification();
         *pending = self.pending_verification();
         // Nothing runnable was written, or the gate is off: accept cleanly.
-        if self.verify_enabled && self.session.verification.as_ref().unwrap().scan_incomplete {
+        let root = self.config.abs_codebase_path();
+        if self.verify_enabled && pending.iter().any(|path| {
+            path.strip_prefix(&root).ok().is_none_or(|relative| validate_verification_path(&root, relative).is_err())
+        }) {
+            self.session.verification.as_mut().unwrap().scan_incomplete = true;
+            self.recovery_ready = false;
+            return GateOutcome::Accept(Some(unverified_note("pending source paths could not be safely inspected")));
+        }
+        let state = self.session.verification.as_ref().unwrap();
+        if self.verify_enabled && state.untracked_changes {
+            return GateOutcome::Accept(Some(unverified_note("changes outside snapshot coverage require separate review")));
+        }
+        if self.verify_enabled && state.scan_incomplete && !self.recovery_ready {
             return GateOutcome::Accept(Some(unverified_note("source changes could not be fully inspected")));
         }
-        if pending.is_empty() || !self.verify_enabled {
+        if !self.verify_enabled || (pending.is_empty() && !state.scan_incomplete) {
             return GateOutcome::Accept(None);
         }
         if !self.gate_active() {
@@ -953,7 +987,11 @@ impl Agent {
             let timer = obs::Timer::start();
             let before = match source_snapshot(&self.config.abs_codebase_path()) {
                 Ok(snapshot) => snapshot,
-                Err(_) => return GateOutcome::Accept(Some(unverified_note("source files could not be inspected"))),
+                Err(_) => {
+                    self.session.verification.as_mut().unwrap().scan_incomplete = true;
+                    self.recovery_ready = false;
+                    return GateOutcome::Accept(Some(unverified_note("source files could not be inspected")));
+                }
             };
             let mut result = match self.invoke_tool(tool, args).await {
                 Ok(text) => text,
@@ -967,6 +1005,7 @@ impl Agent {
                 }
                 Err(_) => {
                     self.session.verification.as_mut().unwrap().scan_incomplete = true;
+                    self.recovery_ready = false;
                     result = "Error: source files could not be inspected after verification".into();
                 }
                 _ => {}
@@ -978,7 +1017,13 @@ impl Agent {
                 pending.retain(|path| !covered.contains(path));
                 self.set_pending_verification(pending);
                 obs::log_verification(&safe_command, dur, true, true);
-                if pending.is_empty() { return GateOutcome::Accept(None); }
+                if pending.is_empty() {
+                    if self.recovery_ready {
+                        self.session.verification.as_mut().unwrap().scan_incomplete = false;
+                        self.recovery_ready = false;
+                    }
+                    return GateOutcome::Accept(None);
+                }
                 continue;
             }
             obs::log_verification(&safe_command, dur, true, false);
@@ -1065,7 +1110,30 @@ impl Agent {
             }
         }
 
+        let mutating = self.tool_registry.is_destructive(tool_name);
+        if mutating {
+            self.refresh_verification();
+            let root = self.config.abs_codebase_path();
+            let external_source = args.get("path").and_then(|v| v.as_str())
+                .is_some_and(|path| is_verifiable_path(std::path::Path::new(path))
+                    && known_external_path(&root, std::path::Path::new(path)));
+            let external_cwd = args.get("cwd").and_then(|v| v.as_str())
+                .is_some_and(|cwd| known_external_path(&root, std::path::Path::new(cwd)));
+            if external_source || external_cwd {
+                let state = self.session.verification.as_mut().unwrap();
+                state.scan_incomplete = true;
+                state.untracked_changes = true;
+                self.recovery_ready = false;
+            }
+            self.session.verification.as_mut().unwrap().checkpoint = Some(VerificationCheckpoint { tool: tool_name.to_owned() });
+            self.persist().context("Cannot run tool: pre-operation checkpoint failed")?;
+        }
         let result = self.tool_registry.execute(tool_name, args).await;
+        if mutating {
+            self.refresh_verification();
+            self.session.verification.as_mut().unwrap().checkpoint = None;
+            self.persist().context("Tool finished, but post-operation checkpoint failed")?;
+        }
         match result {
             Ok(text) => {
                 let text = crate::security::redact(&text, self.config.api_key.as_deref());
@@ -1319,11 +1387,44 @@ fn initial_verification(root: &std::path::Path) -> VerificationState {
     let snapshot = source_snapshot(root);
     let incomplete = snapshot.is_err();
     VerificationState {
-        version: VerificationVersion::V1,
+        version: VerificationVersion::V2,
         project_root: root.to_path_buf(),
         pending_files: Vec::new(),
         source_hashes: relative_snapshot(root, snapshot.unwrap_or_default()),
         scan_incomplete: incomplete,
+        checkpoint: None,
+        untracked_changes: false,
+    }
+}
+
+/// A checkpoint can contain an assistant tool batch whose results were not
+/// saved. Keep call/result pairs valid for providers and explicitly mark the
+/// missing results as unknown; never infer that the operation failed or retry it.
+fn repair_interrupted_calls(messages: &mut Vec<Message>) -> bool {
+    let mut outstanding: Vec<(String, String)> = Vec::new();
+    for message in messages.iter() {
+        for call in &message.tool_calls {
+            outstanding.push((call.id.clone(), call.name.clone()));
+        }
+        if message.role == "tool" {
+            if let Some(id) = &message.tool_call_id { outstanding.retain(|(call_id, _)| call_id != id); }
+        }
+    }
+    let repaired = !outstanding.is_empty();
+    for (id, name) in outstanding {
+        messages.push(Message::tool_result(&id, &name,
+            "The previous process stopped before this result was saved. The outcome is unknown; the operation was not replayed. Inspect current files before continuing."));
+    }
+    repaired
+}
+
+/// Permission/inspection errors are recoverable scan failures, not evidence
+/// that an operation is known to target a different filesystem scope.
+fn known_external_path(root: &std::path::Path, path: &std::path::Path) -> bool {
+    if std::fs::canonicalize(root).is_err() { return false; }
+    match crate::sandbox::confine(root, path) {
+        Ok(_) => false,
+        Err(error) => error.downcast_ref::<std::io::Error>().is_none(),
     }
 }
 
@@ -2434,9 +2535,8 @@ mod tests {
         let mut incomplete = saved_session(&first);
         incomplete.verification.as_mut().unwrap().scan_incomplete = true;
         resumed.resume(incomplete).unwrap();
-        let answer = resumed.execute_command("list_files(path='.')").await.unwrap();
-        assert!(answer.contains("could not verify"));
-        assert!(resumed.last_turn_unverified());
+        assert!(resumed.execute_command("list_files(path='.')").await.is_err());
+        assert!(resumed.session.verification.as_ref().unwrap().scan_incomplete);
     }
 
     #[tokio::test]
@@ -2458,6 +2558,178 @@ mod tests {
         let agent = scripted_agent(dir, vec![]);
         assert_eq!(agent.session.verification.as_ref().unwrap().source_hashes[&pb("test.sh")],
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    }
+
+    #[tokio::test]
+    async fn complete_rescan_requires_fresh_checks_before_clearing_failure() {
+        let dir = fresh_temp_dir("scan-recovery");
+        std::fs::write(dir.join("first.sh"), "echo first\n").unwrap();
+        std::fs::write(dir.join("second.sh"), "echo second\n").unwrap();
+        let mut agent = scripted_agent(dir.clone(), vec![]);
+        let moved = dir.with_extension("moved");
+        std::fs::rename(&dir, &moved).unwrap();
+        agent.refresh_verification();
+        assert!(agent.session.verification.as_ref().unwrap().scan_incomplete);
+        assert!(!agent.recovery_ready);
+        std::fs::rename(&moved, &dir).unwrap();
+        agent.refresh_verification();
+        assert!(agent.recovery_ready);
+        assert!(agent.session.verification.as_ref().unwrap().scan_incomplete);
+        assert_eq!(agent.pending_verification().len(), 2);
+        agent.execute_command("list_files(path='.')").await.unwrap();
+        assert!(agent.pending_verification().is_empty());
+        assert!(!agent.session.verification.as_ref().unwrap().scan_incomplete);
+    }
+
+    #[tokio::test]
+    async fn recovery_failure_stays_dirty_across_restart_then_recovers_after_fix() {
+        let dir = fresh_temp_dir("recovery-failure");
+        std::fs::write(dir.join("a_bad.sh"), "if true\n").unwrap();
+        std::fs::write(dir.join("z_good.sh"), "echo ok\n").unwrap();
+        let mut agent = scripted_agent(dir.clone(), vec![]);
+        agent.session.verification.as_mut().unwrap().scan_incomplete = true;
+        assert!(agent.execute_command("list_files(path='.')").await.is_err());
+        assert_eq!(agent.pending_verification(), vec![dir.join("a_bad.sh")]);
+        assert!(agent.session.verification.as_ref().unwrap().scan_incomplete);
+        let mut resumed = scripted_agent(dir.clone(), vec![]);
+        resumed.resume(saved_session(&agent)).unwrap();
+        assert_eq!(resumed.pending_verification().len(), 2);
+        resumed.execute_command("write_file(path='a_bad.sh',content='echo fixed',overwrite=true)").await.unwrap();
+        assert!(resumed.pending_verification().is_empty());
+        assert!(!resumed.session.verification.as_ref().unwrap().scan_incomplete);
+    }
+
+    #[tokio::test]
+    async fn recovery_is_not_cleared_by_disabled_or_missing_checkers() {
+        let dir = fresh_temp_dir("recovery-disabled");
+        std::fs::write(dir.join("app.go"), "package main\n").unwrap();
+        let mut agent = scripted_agent(dir, vec![]);
+        agent.session.verification.as_mut().unwrap().scan_incomplete = true;
+        agent.set_verify(false);
+        agent.execute_command("list_files(path='.')").await.unwrap();
+        assert!(agent.session.verification.as_ref().unwrap().scan_incomplete);
+        agent.set_verify(true);
+        agent.set_allow_shell(false);
+        assert!(agent.execute_command("list_files(path='.')").await.unwrap().contains("could not verify"));
+        assert!(agent.session.verification.as_ref().unwrap().scan_incomplete);
+        agent.set_allow_shell(true);
+        assert!(agent.execute_command("list_files(path='.')").await.unwrap().contains("could not verify"));
+        assert!(agent.session.verification.as_ref().unwrap().scan_incomplete);
+        agent.set_verify_cmd(Some("true".into()));
+        agent.execute_command("list_files(path='.')").await.unwrap();
+        assert!(!agent.session.verification.as_ref().unwrap().scan_incomplete);
+    }
+
+    #[tokio::test]
+    async fn project_recovery_cannot_clear_untracked_external_changes() {
+        let dir = fresh_temp_dir("recovery-external");
+        let mut agent = scripted_agent(dir, vec![]);
+        let state = agent.session.verification.as_mut().unwrap();
+        state.scan_incomplete = true;
+        state.untracked_changes = true;
+        agent.set_verify_cmd(Some("true".into()));
+        let answer = agent.execute_command("list_files(path='.')").await.unwrap();
+        assert!(answer.contains("outside snapshot coverage"));
+        assert!(agent.session.verification.as_ref().unwrap().scan_incomplete);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn transient_unsafe_source_path_can_recover_without_running_it() {
+        let dir = fresh_temp_dir("recovery-path");
+        let outside = fresh_temp_dir("recovery-path-outside");
+        std::fs::write(dir.join("run.sh"), "echo safe\n").unwrap();
+        std::fs::write(outside.join("run.sh"), "touch MUST_NOT_RUN\n").unwrap();
+        let mut agent = scripted_agent(dir.clone(), vec![]);
+        std::fs::remove_file(dir.join("run.sh")).unwrap();
+        std::os::unix::fs::symlink(outside.join("run.sh"), dir.join("run.sh")).unwrap();
+        let answer = agent.execute_command("list_files(path='.')").await.unwrap();
+        assert!(answer.contains("could not verify"));
+        assert!(!agent.session.verification.as_ref().unwrap().untracked_changes);
+        std::fs::remove_file(dir.join("run.sh")).unwrap();
+        std::fs::write(dir.join("run.sh"), "echo restored\n").unwrap();
+        agent.execute_command("list_files(path='.')").await.unwrap();
+        assert!(!agent.session.verification.as_ref().unwrap().scan_incomplete);
+        assert!(!dir.join("MUST_NOT_RUN").exists());
+    }
+
+    #[tokio::test]
+    async fn checkpoint_resume_repairs_missing_tool_results_without_replaying() {
+        let dir = fresh_temp_dir("resume-checkpoint");
+        std::fs::write(dir.join("run.sh"), "echo ok\n").unwrap();
+        let first = scripted_agent(dir.clone(), vec![]);
+        let mut session = saved_session(&first);
+        session.messages.push(Message::assistant_tool_calls("", vec![
+            ToolCall { id:"done".into(), name:"read_file".into(), arguments:json!({"path":"run.sh"}) },
+            ToolCall { id:"unknown".into(), name:"bash".into(), arguments:json!({"command":"touch MUST_NOT_REPLAY"}) },
+        ]));
+        session.messages.push(Message::tool_result("done", "read_file", "known output"));
+        session.verification.as_mut().unwrap().checkpoint = Some(crate::session::VerificationCheckpoint { tool:"bash".into() });
+        let mut resumed = scripted_agent(dir.clone(), vec![]);
+        resumed.resume(session).unwrap();
+        let messages = resumed.conversation.get_messages();
+        let repaired = messages.iter().filter(|m| m.tool_call_id.as_deref() == Some("unknown")).collect::<Vec<_>>();
+        assert_eq!(repaired.len(), 1);
+        assert!(repaired[0].content.contains("not replayed"));
+        assert!(resumed.session.verification.as_ref().unwrap().scan_incomplete);
+        resumed.execute_command("list_files(path='.')").await.unwrap();
+        assert!(!resumed.session.verification.as_ref().unwrap().scan_incomplete);
+        assert!(!dir.join("MUST_NOT_REPLAY").exists());
+    }
+
+    #[tokio::test]
+    async fn checkpoint_failure_blocks_mutation_and_no_save_opts_out() {
+        let dir = fresh_temp_dir("checkpoint-failure");
+        let mut agent = scripted_agent(dir.clone(), vec![]);
+        agent.set_auto_save(true);
+        agent.session.id = "../invalid".into();
+        let error = agent.execute_command("write_file(path='run.sh',content='echo ok')").await.unwrap_err();
+        assert!(format!("{error:#}").contains("checkpoint failed"));
+        assert!(!dir.join("run.sh").exists());
+        agent.set_auto_save(false);
+        agent.execute_command("write_file(path='run.sh',content='echo ok')").await.unwrap();
+        assert!(dir.join("run.sh").exists());
+        assert!(agent.session.verification.as_ref().unwrap().checkpoint.is_none());
+    }
+
+    /// Runs in a child harness so CRICKET_HOME never changes in the test process.
+    #[tokio::test]
+    async fn checkpoint_probe_subprocess() {
+        if std::env::var("CRICKET_CHECKPOINT_TEST").as_deref() != Ok("yes") { return; }
+        struct Probe { session_path: std::path::PathBuf }
+        #[async_trait]
+        impl crate::tools::Tool for Probe {
+            fn name(&self) -> &str { "checkpoint_probe" }
+            fn description(&self) -> &str { "inspect checkpoint" }
+            fn parameters(&self) -> &str { "{}" }
+            fn is_destructive(&self) -> bool { true }
+            async fn execute(&self, _: HashMap<String, serde_json::Value>) -> Result<String> {
+                let stored: crate::session::Session = serde_json::from_slice(&std::fs::read(&self.session_path)?)?;
+                assert_eq!(stored.verification.unwrap().checkpoint.unwrap().tool, "checkpoint_probe");
+                Ok("checkpoint existed before execution".into())
+            }
+        }
+        let root = crate::session::cricket_home().join("project");
+        std::fs::create_dir_all(&root).unwrap();
+        let mut agent = scripted_agent(root, vec![]);
+        agent.set_auto_save(true);
+        let path = agent.session.path();
+        assert!(!path.exists());
+        agent.tool_registry.register(Arc::new(Probe { session_path: path.clone() }));
+        agent.execute_command("checkpoint_probe()").await.unwrap();
+        let stored: crate::session::Session = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        assert!(stored.verification.unwrap().checkpoint.is_none());
+    }
+
+    #[test]
+    fn checkpoint_is_durable_before_the_first_mutating_operation() {
+        let dir = tempfile::tempdir().unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "agent::tests::checkpoint_probe_subprocess", "--nocapture"])
+            .env("CRICKET_HOME", dir.path())
+            .env("CRICKET_CHECKPOINT_TEST", "yes")
+            .output().unwrap();
+        assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
     }
 }
 

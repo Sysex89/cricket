@@ -44,6 +44,7 @@ pub(crate) fn docs_dir() -> PathBuf {
 #[serde(try_from = "u32", into = "u32")]
 pub enum VerificationVersion {
     V1,
+    V2,
 }
 
 impl TryFrom<u32> for VerificationVersion {
@@ -52,6 +53,7 @@ impl TryFrom<u32> for VerificationVersion {
     fn try_from(version: u32) -> std::result::Result<Self, Self::Error> {
         match version {
             1 => Ok(Self::V1),
+            2 => Ok(Self::V2),
             _ => Err(format!("Unsupported verification version: {}", version)),
         }
     }
@@ -61,8 +63,15 @@ impl From<VerificationVersion> for u32 {
     fn from(version: VerificationVersion) -> Self {
         match version {
             VerificationVersion::V1 => 1,
+            VerificationVersion::V2 => 2,
         }
     }
+}
+
+/// An interrupted operation is recorded by name only, never replayed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VerificationCheckpoint {
+    pub tool: String,
 }
 
 /// Persistent verification bookkeeping, maintained by the agent. Saved paths
@@ -79,6 +88,12 @@ pub struct VerificationState {
     pub source_hashes: BTreeMap<PathBuf, String>,
     /// True when the source snapshot could not be collected completely.
     pub scan_incomplete: bool,
+    /// V2 operation marker, published durably before any mutating tool runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoint: Option<VerificationCheckpoint>,
+    /// A project rescan cannot establish coverage of changes outside its scope.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub untracked_changes: bool,
 }
 
 /// A saved conversation that can be resumed later. The base system prompt is
@@ -105,6 +120,15 @@ struct SessionStorage {
     id: String,
     dir: PathBuf,
     _lock: File,
+}
+
+impl Drop for SessionStorage {
+    fn drop(&mut self) {
+        // Release ownership explicitly. A concurrently spawning child can
+        // briefly inherit the descriptor until exec closes it; waiting for the
+        // last descriptor to close would leave a spurious lock after drop.
+        let _ = self._lock.unlock();
+    }
 }
 
 fn validate_id(id: &str) -> Result<()> {
@@ -353,6 +377,8 @@ mod tests {
                 (PathBuf::from("src/config.rs"), "c".repeat(64)),
             ]),
             scan_incomplete: true,
+            checkpoint: None,
+            untracked_changes: false,
         }
     }
 
@@ -374,6 +400,31 @@ mod tests {
         let restored: Session = serde_json::from_value(value).unwrap();
         assert_eq!(restored.verification, session.verification);
         assert_eq!(restored.messages[0].content, "fix the script");
+    }
+
+    #[test]
+    fn version_two_checkpoint_round_trips_and_version_one_defaults_are_safe() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = verification_fixture(dir.path());
+        state.version = VerificationVersion::V2;
+        state.checkpoint = Some(VerificationCheckpoint {
+            tool: "bash".into(),
+        });
+        state.untracked_changes = true;
+        let value = serde_json::to_value(&state).unwrap();
+        assert_eq!(value["version"], 2);
+        assert_eq!(
+            serde_json::from_value::<VerificationState>(value).unwrap(),
+            state
+        );
+        let mut legacy = serde_json::to_value(verification_fixture(dir.path())).unwrap();
+        legacy.as_object_mut().unwrap().remove("checkpoint");
+        legacy.as_object_mut().unwrap().remove("untracked_changes");
+        let restored: VerificationState = serde_json::from_value(legacy).unwrap();
+        assert_eq!(restored.version, VerificationVersion::V1);
+        assert!(restored.checkpoint.is_none());
+        assert!(!restored.untracked_changes);
+        assert!(restored.scan_incomplete);
     }
 
     #[test]
@@ -422,7 +473,7 @@ mod tests {
         let mut session = Session::new("test").unwrap();
         session.verification = Some(verification_fixture(dir.path()));
         let value = serde_json::to_value(&session).unwrap();
-        for version in [0, 2] {
+        for version in [0, 3] {
             let mut invalid = value.clone();
             invalid["verification"]["version"] = json!(version);
             let error = serde_json::from_value::<Session>(invalid).unwrap_err();

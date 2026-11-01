@@ -49,7 +49,9 @@ agentic loop. Binary crate only — `src/main.rs` is the entrypoint.
   until checks cover all pending files. Shell/Git source changes inside the root
   are tracked too. Pending checks and SHA-256 snapshots survive session resume;
   saved roots/paths are validated and external source changes invalidate coverage.
-  Arbitrary smoke output cannot clear pending files.
+  Mutating tools/verifiers checkpoint before execution; failed saves block them.
+  Incomplete scans/interrupted operations need a full rescan and fresh checks.
+  `--no-save` skips disk checkpoints. Arbitrary smoke output cannot clear pending files.
   Command precedence: `--verify-cmd` > `CRICKET_VERIFY` > `.cricket/verify` >
   auto-detection (`cargo check` with `Cargo.toml`, `make`, Godot, per-file
   checker). `--no-verify` disables it; `--no-shell`/plan mode also turn it off.

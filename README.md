@@ -381,9 +381,24 @@ Explicit tool calls and failed operations also save their verification state.
 tracks changes. Starting `new` clears conversation history while preserving
 workspace verification obligations.
 
-External writes are outside snapshot coverage. Incomplete scans remain marked
-unverified after resume; recovery and checkpoints before tool execution are
-future work. A process killed before its first save has no resumable checkpoint.
+Before each approved mutating operation, including automatic verifiers, Cricket
+saves a durable checkpoint with the operation's tool name. A checkpoint failure
+prevents execution. The source state is reconciled and saved again after the
+operation, including failure results. `--no-save` explicitly skips these disk
+checkpoints.
+
+After an interruption or incomplete scan, recovery requires a complete rescan
+and fresh checks covering every known runnable source. A successful rescan alone
+cannot restore verified status. Failed or unavailable checks, unsupported source
+types, disabled verification, and plan/no-shell mode leave recovery pending.
+With no applicable automatic checker, provide a project-wide `--verify-cmd`.
+An unfinished tool call receives an explicit unknown-result observation on
+resume; saved operations are not automatically replayed.
+
+New verification records use version 2; version-1 records remain readable and
+are upgraded by the agent. External writes remain outside snapshot coverage,
+and a project rescan cannot clear a known out-of-scope change. Session snapshots
+and checks do not isolate the project from concurrent external processes.
 
 ## Tools Reference
 

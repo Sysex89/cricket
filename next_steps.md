@@ -45,21 +45,28 @@ Reviewed 2026-11-01. Status describes the compiled application, not proposed fea
    policy with streaming request setup. Never silently replay streams after
    content has been emitted. Test interrupted streams when adding that behavior.
 
-3. **Persistent verification state — partial; save/resume integration implemented.**
-   The version-1 session record is now the agent's verification source of truth.
-   It stores canonical project identity, pending relative paths, stable SHA-256
-   snapshots, and incomplete-scan state. Saves/resumes include direct tool calls
-   and failed operations. Resume validates paths/fingerprints, rejects a different
-   root or changed symlink targets, and detects source additions, edits, and
-   deletions since the last snapshot. Legacy sessions require fresh source
-   coverage. New conversations retain outstanding workspace obligations, and
-   `--no-verify` bypasses enforcement while continuing bookkeeping.
-   Validation: all 175 Rust tests, the build, and isolated restart/CLI checks pass.
-   Remaining: durable checkpoints before tool execution, recovery from incomplete
-   scans, and verification-policy change tracking. Stored commands are never
-   replayed; current configuration selects each check. Use `.cricket/verify` with
-   `cargo test` for Cricket; keep generic autodetection conservative. External
-   writes remain outside workspace snapshot coverage. Defer automatic test
+3. **Persistent verification state — checkpoint/recovery integration implemented.**
+   The session record is the agent's verification source of truth. It stores
+   canonical project identity, pending relative paths, stable SHA-256 snapshots,
+   and incomplete-scan state. Version 2 adds interrupted-operation markers and
+   known out-of-scope changes; version-1 records remain readable and are upgraded.
+   Saves/resumes include direct tool calls and failed operations. Resume validates
+   paths/fingerprints and detects source additions, edits, and deletions. Legacy
+   sessions require fresh coverage; new conversations retain workspace obligations.
+   Mutating tools and verifiers publish a checkpoint before execution; failed
+   checkpoint persistence blocks the operation. Post-operation state is saved even
+   after tool failure. Interrupted calls get explicit unknown-result observations
+   and are not automatically replayed. `--no-save` skips disk checkpoints.
+   Recovery from interruptions/incomplete scans requires a complete rescan and
+   fresh checks covering known runnable sources. Failed, missing, unsupported, or
+   disabled checks leave recovery pending. Root-only checks cannot clear known
+   external changes. `--no-verify` bypasses enforcement, not bookkeeping.
+   Validation: all 185 Rust tests, the build, and an isolated killed-process/CLI
+   recovery check pass, including no-replay and checkpoint-failure cases.
+   Remaining: verification-policy change tracking and a separate review workflow
+   for changes outside snapshot coverage. Current configuration selects checks;
+   no stored commands are replayed. Use `.cricket/verify` with `cargo test` for
+   Cricket and keep generic autodetection conservative. Defer automatic test
    generation/self-review until evals demonstrate a benefit.
 
 4. **Offline CI — open.** Run the Rust suite and offline eval-runner regressions
