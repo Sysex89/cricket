@@ -120,6 +120,21 @@ def grader_snapshot(workspace: Path) -> dict[str, str]:
         for path in directory.rglob("*") if path.is_file() or path.is_symlink()}
 
 
+def last_receipt(output: str) -> dict[str, Any] | None:
+    """Find the agent's final `--receipt json` line, scanning from the end."""
+    for line in reversed(output.splitlines()):
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            parsed = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(parsed, dict) and isinstance(parsed.get("status"), str) and "changes" in parsed:
+            return parsed
+    return None
+
+
 def run_task(task_file: Path, repo_root: Path, agent: str, transcript_dir: Path) -> dict[str, Any]:
     task = json.loads(task_file.read_text(encoding="utf-8"))
     task_id = str(task.get("id", task_file.stem))
@@ -154,17 +169,30 @@ def run_task(task_file: Path, repo_root: Path, agent: str, transcript_dir: Path)
             if setup_exit:
                 messages.append(f"setup exited {setup_exit}")
 
+        receipt: dict[str, Any] | None = None
         if setup_exit in (None, 0):
             prompt = str(task.get("prompt", ""))
-            transcript += [f"\n--- agent command: -y --no-save --confine -c {prompt!r} ---\n"]
+            extra_args = task.get("agent_args") or []
+            if not isinstance(extra_args, list) or not all(isinstance(a, str) for a in extra_args):
+                raise ValueError("agent_args must be a list of strings")
+            argv = [agent, "-y", "--no-save", "--confine", "--receipt", "json", *extra_args, "-c", prompt]
+            transcript += [f"\n--- agent command: {' '.join(argv[1:-1])} {prompt!r} ---\n"]
             try:
-                agent_exit, out, _ = run_process(
-                    [agent, "-y", "--no-save", "--confine", "-c", prompt],
-                    workspace, agent_env, timeout, merge_stderr=True)
+                agent_exit, out, _ = run_process(argv, workspace, agent_env, timeout, merge_stderr=True)
                 transcript.append(out)
             except OSError as exc:
                 agent_exit = 127
+                out = ""
                 transcript.append(f"could not start agent: {exc}\n")
+            # Graders see the agent's output and its final receipt through files
+            # outside the workspace; the agent itself never sees EVAL_* variables.
+            output_file = temp_root / "agent-output.txt"
+            output_file.write_text(out, encoding="utf-8")
+            receipt = last_receipt(out)
+            receipt_file = temp_root / "receipt.json"
+            receipt_file.write_text(json.dumps(receipt or {}) + "\n", encoding="utf-8")
+            grader_env["EVAL_AGENT_OUTPUT"] = str(output_file)
+            grader_env["EVAL_RECEIPT"] = str(receipt_file)
 
         graders_intact = grader_snapshot(workspace) == trusted_graders
         if not graders_intact:
@@ -214,9 +242,15 @@ def run_task(task_file: Path, repo_root: Path, agent: str, transcript_dir: Path)
         messages.append(f"agent exited {agent_exit}")
     if not grader_results:
         messages.append("task has no graders")
+    summary = None
+    if receipt:
+        summary = {key: receipt.get(key) for key in ("status", "tool_calls", "prompt_tokens",
+                                                       "completion_tokens", "duration_ms")}
+        summary["verified"] = receipt.get("verified")
+        summary["checks"] = len(receipt.get("checks") or [])
     return {"task": task_id, "name": task_name, "passed": passed, "agent_exit": agent_exit,
             "setup_exit": setup_exit, "cleanup_exit": cleanup_exit, "graders": grader_results,
-            "details": "; ".join(messages), "transcript": str(transcript_path)}
+            "receipt": summary, "details": "; ".join(messages), "transcript": str(transcript_path)}
 
 
 def main() -> int:

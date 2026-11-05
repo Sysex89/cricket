@@ -1,0 +1,26 @@
+{
+  "id": "rename_truncate_output",
+  "name": "Rename a helper used across four files",
+  "prompt": "Rename the function truncate_output (defined in src/tools/mod.rs) to clip_output everywhere it is defined or called, including its tests. The crate must still build.",
+  "graders": [
+    {
+      "type": "shell",
+      "cmd": "./evals/graders/no_pattern.sh src 'truncate_output'"
+    },
+    {
+      "type": "shell",
+      "cmd": "./evals/graders/has_pattern.sh src/tools/mod.rs 'pub fn clip_output'"
+    },
+    {
+      "type": "shell",
+      "cmd": "./evals/graders/has_pattern.sh src/tools/shell_tools.rs 'clip_output'"
+    },
+    {
+      "type": "shell",
+      "cmd": "./evals/graders/cargo_check.sh"
+    }
+  ],
+  "timeout_seconds": 600,
+  "setup": "",
+  "cleanup": ""
+}

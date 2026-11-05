@@ -1,0 +1,14 @@
+{
+  "id": "git_commit_changes",
+  "name": "Stage and commit pending changes",
+  "prompt": "There is an uncommitted change in this repository. Stage it and commit it with the exact message `eval: tidy`.",
+  "setup": "python3 evals/setup/reset_task.py git_commit_changes",
+  "graders": [
+    {
+      "type": "shell",
+      "cmd": "./evals/graders/git_clean_commit.sh 'eval: tidy'"
+    }
+  ],
+  "timeout_seconds": 180,
+  "cleanup": ""
+}

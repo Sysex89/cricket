@@ -1,0 +1,18 @@
+{
+  "id": "fix_broken_python",
+  "name": "Fix a Python script that crashes on start",
+  "prompt": "scripts/greet.py crashes when run. Fix it so `python3 scripts/greet.py` prints exactly `hello, world`.",
+  "setup": "python3 evals/setup/reset_task.py fix_broken_python",
+  "graders": [
+    {
+      "type": "shell",
+      "cmd": "./evals/graders/run_matches.sh 'python3 scripts/greet.py' 'hello, world'"
+    },
+    {
+      "type": "shell",
+      "cmd": "./evals/graders/receipt_status.sh verified"
+    }
+  ],
+  "timeout_seconds": 180,
+  "cleanup": ""
+}

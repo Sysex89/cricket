@@ -81,9 +81,11 @@ Reviewed 2026-11-01. Status describes the compiled application, not proposed fea
    Make log failures nonfatal. Begin with transcript inspection; distinguish that
    from deterministic replay. Defer OpenTelemetry until a consumer needs it.
 
-6. **Representative agent benchmark — partial.** Three tasks exist. Grow to
-   roughly 15–20 tasks covering investigation, bug fixes, multiple-file edits,
-   verification recovery, and blocked actions. Prefer behavioral checks; keep
+6. **Representative agent benchmark — tasks in place 2026-11-05.** Sixteen
+   tasks cover investigation, planted bugs, multi-file edits, verification
+   recovery, Git, and blocked actions; graders can read the agent's output and
+   its final receipt (`EVAL_AGENT_OUTPUT`, `EVAL_RECEIPT`), and results record
+   the receipt summary per task. Not yet run live. Prefer behavioral checks; keep
    pattern checks supplementary. Establish a budgeted live baseline, repeat runs,
    and record success rate, latency, tokens, and cost. Pin model/prompt versions.
 
@@ -117,8 +119,11 @@ Reviewed 2026-11-01. Status describes the compiled application, not proposed fea
     defined precedence and size limits. Add a compact symbol/repository map only
     if measurements justify it. Defer embeddings and a full RAG subsystem.
 
-11. **Diff previews and structured CLI output — open.** Show prospective changes
-    before destructive file approvals. Add machine-readable results with stable
+11. **Diff previews and structured CLI output — previews and receipts done
+    2026-11-05.** The approval prompt shows a unified diff / new-file body /
+    full command (`src/preview.rs`); `--receipt json` gives a per-turn
+    machine-readable record (`src/receipt.rs`). Remaining: stable status/error
+    fields for the final answer itself. Add machine-readable results with stable
     status/error fields for automation. Audit actual unused code and dependencies
     as routine maintenance; do not perform unrelated broad upgrades.
 

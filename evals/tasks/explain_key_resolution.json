@@ -1,0 +1,29 @@
+{
+  "id": "explain_key_resolution",
+  "name": "Explain API key resolution order",
+  "prompt": "In what order does Cricket resolve the API key? Answer in a short list, naming the flag/env var and the file names involved.",
+  "agent_args": [
+    "--no-shell"
+  ],
+  "graders": [
+    {
+      "type": "shell",
+      "cmd": "./evals/graders/output_contains.sh 'LLM_API_KEY'"
+    },
+    {
+      "type": "shell",
+      "cmd": "./evals/graders/output_contains.sh 'key\\.(mistral|<provider>|\\*|[a-z]+)'"
+    },
+    {
+      "type": "shell",
+      "cmd": "./evals/graders/output_contains.sh '\\.cricket|CRICKET_HOME'"
+    },
+    {
+      "type": "shell",
+      "cmd": "./evals/graders/receipt_status.sh no_changes"
+    }
+  ],
+  "timeout_seconds": 180,
+  "setup": "",
+  "cleanup": ""
+}

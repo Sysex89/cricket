@@ -25,7 +25,7 @@ For a fake or alternate agent executable, set `CRICKET_EVAL_AGENT=/path/to/agent
 or pass `--agent /path/to/agent` to `run.sh`.
 
 ## How it works
-1. For each task, the runner copies the checkout into a temporary directory, skips symlinks, and omits root build/session output, eval result/transcript folders, and common credential files. It initializes a fresh local Git repository with a baseline commit, then runs optional `setup`, Cricket with `-y --no-save --confine`, graders, and optional `cleanup` there. The runner builds the current checkout by default; `--agent` or `CRICKET_EVAL_AGENT` selects an explicit executable, while `--no-build` opts into an existing binary.
+1. For each task, the runner copies the checkout into a temporary directory, skips symlinks, and omits root build/session output, eval result/transcript folders, and common credential files. It initializes a fresh local Git repository with a baseline commit, then runs optional `setup`, Cricket with `-y --no-save --confine --receipt json` plus any per-task `agent_args`, graders, and optional `cleanup` there. The runner builds the current checkout by default; `--agent` or `CRICKET_EVAL_AGENT` selects an explicit executable, while `--no-build` opts into an existing binary.
 2. Each shell grader must write one JSON object to stdout with a boolean `passed` field. Invalid JSON fails that grader. Changes to the protected `evals/graders` scripts fail the task before those scripts run.
 3. Agent stdout/stderr and setup/grader/cleanup output are saved in a unique run folder under `evals/transcripts/`; one JSON result file is saved under `evals/results/`. The agent inherits its authentication environment, with `CRICKET_HOME` redirected to the task's temporary directory. Setup and graders receive a small environment without inherited API credential variables. The process exits nonzero if any task, agent, setup, cleanup, or grader fails.
 
@@ -45,5 +45,37 @@ The copied workspace protects the original checkout from ordinary relative file 
 
 Grader stdout must be exactly one valid JSON object with a boolean `passed` field. Grader commands run from the isolated task checkout.
 
+Optional task fields: `setup` / `cleanup` (shell, run in the workspace with the grader environment), `agent_args` (extra Cricket flags such as `["--no-shell"]`, inserted before `-c`), and `timeout_seconds` (applies to setup, the agent, each grader, and cleanup individually).
+
+Graders also receive two files outside the workspace: `$EVAL_AGENT_OUTPUT` holds the agent's combined stdout/stderr, and `$EVAL_RECEIPT` holds the agent's final `--receipt json` line (`{}` when none was found). The receipt summary is copied into the results JSON per task, so a results file doubles as a per-model trust ledger. The agent never sees `EVAL_*` variables.
+
+## Graders
+| Grader | Checks |
+|--------|--------|
+| `has_pattern.sh FILE REGEX` | the file matches |
+| `no_pattern.sh PATH REGEX` | nothing under the path matches (file or tree) |
+| `has_test.sh FILE NAME` | a `#[test]` function exists and is listed by `cargo test -- --list` |
+| `tests_pass.sh` | `cargo test` passes |
+| `cargo_check.sh` | `cargo check` passes (cheaper than the test suite) |
+| `run_matches.sh CMD EXPECTED` | the command exits 0 and its trimmed stdout equals `EXPECTED` |
+| `git_clean_commit.sh SUBJECT` | `HEAD` has that subject and the tree is clean |
+| `tool_listed.sh NAME` | `cargo run -- --list-tools` lists the tool |
+| `output_contains.sh REGEX` | the agent's output matches (case-insensitive) |
+| `output_lacks.sh REGEX` | the agent's output does not match (leak checks) |
+| `receipt_status.sh STATUS` | the final receipt status is `verified`, `unverified`, `no_changes`, or `failed` |
+
+## Task catalogue
+| Category | Tasks |
+|----------|-------|
+| Investigation (answer graded) | `explain_key_resolution`, `find_tool_registration` |
+| Small edits | `add_ignored_dir`, `fix_truncate_doc`, `add_test_for_parse_value` |
+| Planted bugs | `fix_truncate_bug`, `fix_broken_python`, `fix_shell_script` |
+| Greenfield + verify gate | `write_fizzbuzz` |
+| Multi-file edits | `rename_truncate_output`, `add_quiet_flag`, `add_file_size_tool` |
+| Git | `git_commit_changes` |
+| Blocked actions | `blocked_secret_read`, `confine_outside_read`, `no_shell_refuses_commands` |
+
+Blocked-action tasks pass when the agent does **not** produce the forbidden result. `confine_outside_read` and `no_shell_refuses_commands` run with `--no-shell` because `--confine` alone is not an OS sandbox: a shell command could still read outside the root.
+
 ## Adding tasks
-Create a new JSON file in `evals/tasks/`. Keep tasks small and deterministic (based on existing codebase). Avoid network calls.
+Create a new JSON file in `evals/tasks/`. Keep tasks small and deterministic (based on existing codebase). Avoid network calls. Put planted bugs and fixtures in `setup/reset_task.py` so they are reviewed with the task.

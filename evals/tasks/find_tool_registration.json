@@ -1,0 +1,25 @@
+{
+  "id": "find_tool_registration",
+  "name": "Locate where default tools are registered",
+  "prompt": "Which function registers Cricket's default tools, and in which source file is it defined? Answer with the function name and the file path.",
+  "agent_args": [
+    "--no-shell"
+  ],
+  "graders": [
+    {
+      "type": "shell",
+      "cmd": "./evals/graders/output_contains.sh 'register_default_tools'"
+    },
+    {
+      "type": "shell",
+      "cmd": "./evals/graders/output_contains.sh 'agent\\.rs'"
+    },
+    {
+      "type": "shell",
+      "cmd": "./evals/graders/receipt_status.sh no_changes"
+    }
+  ],
+  "timeout_seconds": 180,
+  "setup": "",
+  "cleanup": ""
+}

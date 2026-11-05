@@ -1,0 +1,18 @@
+{
+  "id": "fix_truncate_bug",
+  "name": "Fix the planted truncate_output tail bug",
+  "prompt": "`cargo test truncate_output` fails: truncate_output in src/tools/mod.rs no longer keeps the tail of the text. Fix the bug in the function body without changing the tests.",
+  "setup": "python3 evals/setup/reset_task.py fix_truncate_bug",
+  "graders": [
+    {
+      "type": "shell",
+      "cmd": "./evals/graders/has_pattern.sh src/tools/mod.rs 'chars\\[total - tail_len\\.\\.\\]'"
+    },
+    {
+      "type": "shell",
+      "cmd": "./evals/graders/tests_pass.sh"
+    }
+  ],
+  "timeout_seconds": 600,
+  "cleanup": ""
+}

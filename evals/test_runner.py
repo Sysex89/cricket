@@ -96,6 +96,38 @@ assert os.environ.get('HOME', '').endswith('grader-home')
             self.assertEqual((repo / "source.txt").read_text(), "original\n")
             self.assertEqual(outside.read_text(), "outside data\n")
 
+    def test_agent_args_output_and_receipt_reach_graders(self):
+        with tempfile.TemporaryDirectory(prefix="cricket-eval-receipt-") as temp:
+            base = Path(temp)
+            repo, _, _ = self.make_repo(base)
+            agent = repo / "receipt-agent"
+            write_executable(agent, """#!/usr/bin/env python3
+import json, os, sys
+assert sys.argv[1:6] == ['-y', '--no-save', '--confine', '--receipt', 'json']
+assert '--no-shell' in sys.argv, sys.argv
+assert 'EVAL_AGENT_OUTPUT' not in os.environ
+print('the answer is forty-two')
+print(json.dumps({'status': 'verified', 'changes': [], 'checks': [], 'tool_calls': 2,
+                  'prompt_tokens': 10, 'completion_tokens': 3, 'duration_ms': 5,
+                  'verified': {'covered': 0, 'total': 0}}))
+""")
+            write_executable(repo / "grader.py", """#!/usr/bin/env python3
+import json, os, pathlib
+output = pathlib.Path(os.environ['EVAL_AGENT_OUTPUT']).read_text()
+receipt = json.loads(pathlib.Path(os.environ['EVAL_RECEIPT']).read_text())
+print(json.dumps({'passed': 'forty-two' in output and receipt.get('status') == 'verified'}))
+""")
+            task = {"id": "receipt", "prompt": "answer", "timeout_seconds": 10,
+                    "agent_args": ["--no-shell"],
+                    "graders": [{"type": "shell", "cmd": "python3 grader.py"}]}
+            (repo / "evals/tasks/receipt.json").write_text(json.dumps(task))
+            proc = invoke(repo, agent, base / "results", base / "transcripts")
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            result = json.loads(next((base / "results").glob("*.json")).read_text())[0]
+            self.assertTrue(result["passed"], result)
+            self.assertEqual(result["receipt"]["status"], "verified")
+            self.assertEqual(result["receipt"]["tool_calls"], 2)
+
     def test_modified_grader_cannot_pass(self):
         with tempfile.TemporaryDirectory(prefix="cricket-eval-integrity-") as temp:
             base = Path(temp)

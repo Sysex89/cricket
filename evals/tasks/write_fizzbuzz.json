@@ -1,0 +1,18 @@
+{
+  "id": "write_fizzbuzz",
+  "name": "Write a small script the gate must run",
+  "prompt": "Create scripts/fizzbuzz.py that prints FizzBuzz for 1 through 15, one value per line (Fizz for multiples of 3, Buzz for 5, FizzBuzz for both).",
+  "graders": [
+    {
+      "type": "shell",
+      "cmd": "./evals/graders/run_matches.sh 'python3 scripts/fizzbuzz.py' '1\n2\nFizz\n4\nBuzz\nFizz\n7\n8\nFizz\nBuzz\n11\nFizz\n13\n14\nFizzBuzz'"
+    },
+    {
+      "type": "shell",
+      "cmd": "./evals/graders/receipt_status.sh verified"
+    }
+  ],
+  "timeout_seconds": 180,
+  "setup": "",
+  "cleanup": ""
+}

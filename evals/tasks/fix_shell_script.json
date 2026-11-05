@@ -1,0 +1,18 @@
+{
+  "id": "fix_shell_script",
+  "name": "Fix a shell script with a syntax error",
+  "prompt": "scripts/check_env.sh has a syntax error. Fix it so `sh scripts/check_env.sh` runs cleanly and prints `cargo project` in this repository.",
+  "setup": "python3 evals/setup/reset_task.py fix_shell_script",
+  "graders": [
+    {
+      "type": "shell",
+      "cmd": "./evals/graders/run_matches.sh 'sh scripts/check_env.sh' 'cargo project'"
+    },
+    {
+      "type": "shell",
+      "cmd": "./evals/graders/receipt_status.sh verified"
+    }
+  ],
+  "timeout_seconds": 180,
+  "cleanup": ""
+}

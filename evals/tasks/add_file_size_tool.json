@@ -1,0 +1,18 @@
+{
+  "id": "add_file_size_tool",
+  "name": "Add a new read-only tool end to end",
+  "prompt": "Add a read-only tool named file_size that takes a `path` argument and returns the file's size in bytes. Implement it in src/tools/file_tools.rs following the existing Tool implementations, declare it in src/tools/mod.rs if needed, and register it in Agent::register_default_tools in src/agent.rs. Do not add it to ADVERTISED_TOOLS. `cargo test` must pass.",
+  "graders": [
+    {
+      "type": "shell",
+      "cmd": "./evals/graders/tool_listed.sh file_size"
+    },
+    {
+      "type": "shell",
+      "cmd": "./evals/graders/tests_pass.sh"
+    }
+  ],
+  "timeout_seconds": 900,
+  "setup": "",
+  "cleanup": ""
+}
