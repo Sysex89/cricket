@@ -1333,9 +1333,23 @@ impl Agent {
             return true;
         }
 
-        use std::io::{self, Write};
+        use std::io::{self, IsTerminal, Write};
         println!("\n⚠  Cricket wants to run a potentially destructive operation:");
         println!("   {}({})", name, crate::security::redact(&compact_args(args), self.config.api_key.as_deref()));
+        // Show the concrete change (a diff, the new file, the full command) so
+        // the user approves what will happen, not a truncated argument list.
+        if let Some(preview) = crate::preview::render(
+            name,
+            args,
+            &self.config.abs_codebase_path(),
+            io::stdout().is_terminal(),
+        ) {
+            println!();
+            for line in crate::security::redact(&preview, self.config.api_key.as_deref()).lines() {
+                println!("   {}", line);
+            }
+            println!();
+        }
         print!("   Proceed? [y/N] ");
         let _ = io::stdout().flush();
 

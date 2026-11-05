@@ -11,6 +11,7 @@ mod agent;
 mod config;
 mod llm;
 mod obs;
+mod preview;
 mod receipt;
 mod router;
 mod sandbox;

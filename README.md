@@ -333,9 +333,27 @@ prompt for confirmation before running:
 
 ```
 ⚠  Cricket wants to run a potentially destructive operation:
-   write_file(content="…", overwrite=true, path="notes.txt")
+   edit_file(new_string="fn b() { todo!() }", old_string="fn b() {}", path="lib.rs")
+
+   edit lib.rs
+   --- a/lib.rs
+   +++ b/lib.rs
+   @@ -1,3 +1,3 @@
+    fn a() {}
+   -fn b() {}
+   +fn b() { todo!() }
+    fn c() {}
+
    Proceed? [y/N]
 ```
+
+The prompt shows the concrete change, not just the arguments: a unified diff for
+`edit_file` and overwriting `write_file` calls, the full content of a new file,
+the line count for `delete_file`, and the complete command for `bash`,
+`smoke_run`, and `git`. The preview is computed from the current file without
+running the tool, and it mirrors the tool's own rules, so an `edit_file` whose
+`old_string` is missing or ambiguous is labelled as a call that will fail.
+Previews are cut at 60 lines.
 
 Pass `-y`/`--yes` to auto-approve (useful for non-interactive runs). Read-only tools (`read_file`, `list_files`, `grep`, and specialized Git queries)
 never prompt. Freeform `git` always requires approval; arguments are parsed

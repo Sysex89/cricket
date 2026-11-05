@@ -30,6 +30,7 @@ agentic loop. Binary crate only — `src/main.rs` is the entrypoint.
 - `tools/` — `Tool` trait, registry, and tool implementations.
 - `sandbox.rs` — `--confine` path checks.
 - `receipt.rs` — per-turn harness receipt (changes, checks, tokens); rendered by `main.rs`.
+- `preview.rs` — diff/command preview shown in the destructive-tool approval prompt.
 - Add a tool in `tools/`, declare it in `tools/mod.rs`, register it in
   `Agent::register_default_tools`, and add it to `ADVERTISED_TOOLS` in
   `agent.rs` if the model should see it. Registered-but-unadvertised tools are

@@ -54,7 +54,7 @@ tempfile = "3"
 sha2 = "0.10"
 
 # Line diffs for per-turn change receipts
-similar = { version = "3.2", default-features = false, features = ["std"] }
+similar = { version = "3.2", default-features = false, features = ["std", "text"] }
 
 [dev-dependencies]
 # For testing
