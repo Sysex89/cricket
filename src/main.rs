@@ -4,12 +4,14 @@ use dirs;
 use env_logger;
 use log::{debug, error, info};
 use rustyline::{DefaultEditor, Result as RLResult};
+use std::io::IsTerminal;
 use std::path::PathBuf;
 
 mod agent;
 mod config;
 mod llm;
 mod obs;
+mod receipt;
 mod router;
 mod sandbox;
 mod security;
@@ -18,6 +20,7 @@ mod tools;
 
 use agent::Agent;
 use config::Config;
+use receipt::ReceiptFormat;
 
 /// Cricket - A CLI coding agent for codebase operations
 #[derive(Parser, Debug)]
@@ -140,6 +143,11 @@ struct Args {
     /// over CRICKET_VERIFY / a .cricket/verify file in the project root.
     #[arg(long, value_name = "CMD")]
     verify_cmd: Option<String>,
+
+    /// How to print the per-turn receipt: what the harness saw change, which
+    /// checks ran, what is still unverified, and token use.
+    #[arg(long, value_enum, value_name = "FORMAT", default_value = "text")]
+    receipt: ReceiptFormat,
 
     /// List available tools and exit
     #[arg(long)]
@@ -285,8 +293,17 @@ async fn main() -> Result<()> {
                     println!("{}", response);
                 }
             }
-            Err(e) => return Err(e.context("Command failed")),
+            Err(e) => {
+                // Error first, then the receipt of what the harness saw happen.
+                // Exit directly so anyhow doesn't print a second "Error:" line.
+                eprintln!("Error: {:#}", e);
+                emit_receipt(&mut agent, args.receipt);
+                use std::io::Write;
+                let _ = std::io::stdout().flush();
+                std::process::exit(1);
+            }
         }
+        emit_receipt(&mut agent, args.receipt);
         if agent.last_turn_unverified() {
             anyhow::bail!("Changes remain unverified");
         }
@@ -295,13 +312,13 @@ async fn main() -> Result<()> {
     let interactive = args.interactive || args.command.is_none();
     // Interactive mode
     if interactive {
-        run_interactive_mode(&mut agent).await?;
+        run_interactive_mode(&mut agent, args.receipt).await?;
     }
 
     Ok(())
 }
 
-async fn run_interactive_mode(agent: &mut Agent) -> Result<()> {
+async fn run_interactive_mode(agent: &mut Agent, receipt_format: ReceiptFormat) -> Result<()> {
     info!("Starting interactive mode. Type 'exit', 'quit', or 'q' to exit.");
     info!("Type 'help' for available commands.");
 
@@ -403,6 +420,7 @@ async fn run_interactive_mode(agent: &mut Agent) -> Result<()> {
                         error!("Error: {}", e);
                     }
                 }
+                emit_receipt(agent, receipt_format);
 
                 // After producing a plan, offer to carry it out.
                 if was_plan && agent.plan_mode() && prompt_yes_no("\nExecute this plan now?") {
@@ -419,6 +437,7 @@ async fn run_interactive_mode(agent: &mut Agent) -> Result<()> {
                         }
                         Err(e) => error!("Error: {}", e),
                     }
+                    emit_receipt(agent, receipt_format);
                 }
             }
             RLResult::Err(e) => {
@@ -429,6 +448,23 @@ async fn run_interactive_mode(agent: &mut Agent) -> Result<()> {
     }
 
     Ok(())
+}
+
+/// Print the last command's receipt in the chosen format and log it to obs.
+fn emit_receipt(agent: &mut Agent, format: ReceiptFormat) {
+    let Some(receipt) = agent.take_receipt() else { return };
+    let json = receipt.to_json();
+    obs::log_receipt(&json);
+    match format {
+        ReceiptFormat::Text => {
+            println!("\n{}", receipt.render_text(std::io::stdout().is_terminal()))
+        }
+        ReceiptFormat::Json => match serde_json::to_string(&json) {
+            Ok(line) => println!("{}", line),
+            Err(e) => error!("Could not serialize receipt: {}", e),
+        },
+        ReceiptFormat::Off => {}
+    }
 }
 
 /// Prompt the user for a yes/no answer, defaulting to no.
@@ -468,5 +504,9 @@ fn print_help() {
     println!("    - 'read_file(path=\"src/main.rs\")'");
     println!("    - 'grep(pattern=\"TODO\", path=\"src/\")'");
     println!("    - 'bash(command=\"git status\")'");
+    println!();
+    println!("After each request a receipt shows what the harness saw: files changed,");
+    println!("checks run (ok/FAIL), files still unverified, and tokens used.");
+    println!("Choose its format at startup with --receipt text|json|off.");
     println!();
 }

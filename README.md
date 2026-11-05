@@ -151,6 +151,7 @@ Options:
       --reprompt              Sharpen a terse first request before acting on it
       --no-verify             Disable the verify-before-done gate
       --verify-cmd <CMD>      Override verify gate command (e.g. "make test")
+      --receipt <FORMAT>      Per-turn receipt: text, json, or off [default: text]
       --list-tools            List available tools and exit
   -v, --verbose               Enable verbose logging
   -i, --interactive           Start in interactive mode (default)
@@ -400,6 +401,25 @@ are upgraded by the agent. External writes remain outside snapshot coverage,
 and a project rescan cannot clear a known out-of-scope change. Session snapshots
 and checks do not isolate the project from concurrent external processes.
 
+## Receipts
+
+After every request Cricket prints a receipt built from what the harness itself
+observed, not from the model's answer: files changed (line counts for file-tool
+edits, `~` for changes detected around shell/Git calls), checks that ran and
+whether they passed (`(model)` marks the model's own `smoke_run`), files still
+pending verification with the reason, and token use. `--receipt json` prints it
+as one JSON line instead; `--receipt off` hides it. With `CRICKET_OBS` set, each
+receipt is also logged. From `cricket -y -c "write_file(path='hello.py', ...)"`:
+
+```
+── receipt ─────────────────────────────────────
+  changed     hello.py            +1 −0   (created)
+  checked     python3 'hello.py'  ok     0.0s
+  verified    1/1 files
+  tokens      0 in / 0 out · 1 tool call · mistral-small-latest · 0.0s
+────────────────────────────────────────────────
+```
+
 ## Tools Reference
 
 The model is advertised a lean core set; additional specialized git tools are
@@ -457,6 +477,7 @@ cricket/
     ├── main.rs          # CLI entry point and interactive REPL
     ├── config.rs        # Configuration, system prompt, provider headers
     ├── agent.rs         # Agent loop, tool dispatch, approvals, compaction
+    ├── receipt.rs       # Per-turn harness receipt (changes, checks, tokens)
     ├── sandbox.rs       # Path confinement for --confine
     ├── session.rs       # Session save/load/list
     ├── llm/

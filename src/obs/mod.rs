@@ -229,6 +229,28 @@ pub fn log_tokens(prompt_tokens: usize, completion_tokens: usize, total_tokens: 
     }
 }
 
+/// Log a finished command's receipt (see `receipt::Receipt::to_json`).
+pub fn log_receipt(receipt: &serde_json::Value) {
+    if !enabled() {
+        return;
+    }
+    let span = Span {
+        ts: now_ts(),
+        kind: "receipt",
+        duration_ms: receipt["duration_ms"].as_u64().unwrap_or(0),
+        model: receipt["model"].as_str().map(str::to_string),
+        tool: None,
+        prompt_tokens: receipt["prompt_tokens"].as_u64().map(|n| n as usize),
+        completion_tokens: receipt["completion_tokens"].as_u64().map(|n| n as usize),
+        total_tokens: None,
+        success: Some(receipt["status"] != "failed"),
+        extra: Some(receipt.clone()),
+    };
+    if let Ok(line) = serde_json::to_string(&span) {
+        write_line(&line);
+    }
+}
+
 pub fn log_latency(operation: &str, duration_ms: u64) {
     if !enabled() {
         return;

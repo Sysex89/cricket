@@ -3,11 +3,13 @@ use log::{debug, info};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
+use std::time::Instant;
 
 use crate::config::Config;
 use crate::llm::providers::LLMProvider;
 use crate::llm::{Conversation, Message, RequestBuilder, StdoutSink, ToolCall, ToolChoice, Usage};
 use crate::obs;
+use crate::receipt::{self, ChangeKind, Check, CheckOrigin, FileChange, Receipt, Unverified};
 use crate::router::{ModelRouter, TaskKind};
 use crate::session::{self, Session, VerificationState, VerificationVersion, VerificationCheckpoint};
 use crate::tools::parse_tool_call;
@@ -206,6 +208,27 @@ pub struct Agent {
     last_turn_unverified: bool,
     /// A complete recovery snapshot exists; pending files still need checks.
     recovery_ready: bool,
+    /// Harness receipt for the command in progress, and when it started.
+    current_receipt: Option<Receipt>,
+    receipt_started: Instant,
+    /// Receipt of the last finished command, held until `take_receipt`.
+    last_receipt: Option<Receipt>,
+    /// The gate's "unverified" note this command finished with, if any.
+    gate_note: Option<String>,
+    /// First line of the gate's latest failed check this command.
+    gate_failure: Option<String>,
+    /// Whether the latest `invoke_tool` reached the tool itself rather than
+    /// being rejected first (so a model `smoke_run` really ran).
+    tool_executed: bool,
+}
+
+/// What a tool call's receipt entry needs from before the call ran.
+enum ReceiptProbe {
+    None,
+    /// A file tool: the resolved path and its content beforehand.
+    File { path: std::path::PathBuf, before: Option<String> },
+    /// A shell/Git tool: the source snapshot beforehand and the start time.
+    Shell { hashes: BTreeMap<std::path::PathBuf, String>, started: Instant },
 }
 
 impl Agent {
@@ -249,11 +272,22 @@ impl Agent {
             router,
             last_turn_unverified: false,
             recovery_ready: false,
+            current_receipt: None,
+            receipt_started: Instant::now(),
+            last_receipt: None,
+            gate_note: None,
+            gate_failure: None,
+            tool_executed: false,
         })
     }
 
     pub fn last_turn_unverified(&self) -> bool {
         self.last_turn_unverified
+    }
+
+    /// The last finished command's receipt, handed over once for rendering.
+    pub fn take_receipt(&mut self) -> Option<Receipt> {
+        self.last_receipt.take()
     }
 
     /// Get the agent's configuration
@@ -488,6 +522,8 @@ impl Agent {
         if self.tool_registry.get(&tool_name).is_none() {
             return self.run_turn(input).await;
         }
+        self.start_receipt();
+        self.with_receipt(Receipt::bump_tool_calls);
         self.refresh_verification();
         let result = self.execute_direct_call(tool_name, args).await;
         self.finish_turn(result)
@@ -507,8 +543,11 @@ impl Agent {
         self.last_turn_unverified = false;
         let call = ToolCall { id: "direct".into(), name: tool_name.clone(),
             arguments: serde_json::to_value(&args)? };
+        let probe = self.receipt_probe(&tool_name, &call.arguments);
         let result = self.invoke_tool(&tool_name, args).await;
         self.refresh_verification();
+        let receipt_text = match &result { Ok(text) => text.as_str(), Err(_) => "Error" };
+        self.record_receipt_effects(&tool_name, &call.arguments, probe, receipt_text);
         let mut pending = self.pending_verification();
         if let Ok(text) = &result {
             if call.name != "delete_file" { self.update_verify_state(&call, text, &mut pending); }
@@ -521,6 +560,7 @@ impl Agent {
             GateOutcome::Accept(None) => Ok(text),
             GateOutcome::Accept(Some(note)) => {
                 self.last_turn_unverified = true;
+                self.gate_note = Some(note.clone());
                 Ok(format!("{}\n\n{}", text, note))
             }
             GateOutcome::Retry(note) => Err(anyhow::anyhow!("{}", note)),
@@ -530,18 +570,141 @@ impl Agent {
 
     /// Run one user turn and persist the session afterward.
     pub async fn run_turn(&mut self, input: &str) -> Result<String> {
+        self.start_receipt();
         self.refresh_verification();
         let result = self.run_turn_inner(input).await;
         self.finish_turn(result)
     }
 
     fn finish_turn(&mut self, result: Result<String>) -> Result<String> {
-        match (result, self.persist()) {
+        let result = match (result, self.persist()) {
             (Ok(answer), Ok(())) => Ok(answer),
             (Err(error), Ok(())) => Err(error),
             (Ok(_), Err(error)) => Err(error),
             (Err(error), Err(save_error)) => Err(error.context(format!("{:#}", save_error))),
+        };
+        self.finish_receipt(result.is_err());
+        result
+    }
+
+    fn start_receipt(&mut self) {
+        self.current_receipt = Some(Receipt::new(self.router.main_model()));
+        self.receipt_started = Instant::now();
+        self.gate_note = None;
+        self.gate_failure = None;
+    }
+
+    fn with_receipt(&mut self, f: impl FnOnce(&mut Receipt)) {
+        if let Some(receipt) = self.current_receipt.as_mut() {
+            f(receipt);
         }
+    }
+
+    /// Close the command's receipt with every file still pending verification
+    /// (including ones left over from earlier turns: the gate blocks on them).
+    fn finish_receipt(&mut self, failed: bool) {
+        let Some(mut receipt) = self.current_receipt.take() else { return };
+        let reason = match (&self.gate_note, &self.gate_failure) {
+            (Some(note), _) => self.receipt_text(unverified_reason(note)),
+            (None, Some(failure)) => self.receipt_text(&format!("the last check failed ({})", failure)),
+            (None, None) => "no check covered this file".to_string(),
+        };
+        let state = self.session.verification.as_ref().expect("agent verification initialized");
+        let mut unverified: Vec<Unverified> = state.pending_files.iter()
+            .map(|path| Unverified { path: path.clone(), reason: reason.clone() })
+            .collect();
+        // Source written outside the root is never covered by a check.
+        for change in &receipt.changes {
+            if change.path.is_absolute() && is_verifiable_path(&change.path) {
+                let reason = match &self.gate_note {
+                    Some(note) => self.receipt_text(unverified_reason(note)),
+                    None => "outside the project root, so no check covers it".to_string(),
+                };
+                unverified.push(Unverified { path: change.path.clone(), reason });
+            }
+        }
+        receipt.finish(unverified, failed, self.receipt_started.elapsed().as_millis() as u64);
+        self.last_receipt = Some(receipt);
+    }
+
+    /// Capture what a tool call's receipt entry needs before the call runs.
+    fn receipt_probe(&mut self, name: &str, args: &Value) -> ReceiptProbe {
+        self.tool_executed = false;
+        match name {
+            "write_file" | "edit_file" | "delete_file" => match args.get("path").and_then(|v| v.as_str()) {
+                Some(path) => {
+                    let path = self.resolve_under_root(path);
+                    let before = read_lossy(&path);
+                    ReceiptProbe::File { path, before }
+                }
+                None => ReceiptProbe::None,
+            },
+            _ if is_shell_tool(name) => ReceiptProbe::Shell {
+                hashes: self.session.verification.as_ref().expect("agent verification initialized")
+                    .source_hashes.clone(),
+                started: Instant::now(),
+            },
+            _ => ReceiptProbe::None,
+        }
+    }
+
+    /// Record what a finished tool call observably did. Call it after
+    /// `refresh_verification`, so shell-made source changes are in the snapshot.
+    fn record_receipt_effects(&mut self, name: &str, args: &Value, probe: ReceiptProbe, result: &str) {
+        match probe {
+            ReceiptProbe::None => {}
+            ReceiptProbe::File { path, before } => {
+                if !tool_succeeded(result) {
+                    return;
+                }
+                let path = std::fs::canonicalize(&path).unwrap_or(path);
+                let after = read_lossy(&path);
+                if before == after {
+                    return;
+                }
+                let kind = if name == "delete_file" {
+                    ChangeKind::Deleted
+                } else if before.is_none() {
+                    ChangeKind::Created
+                } else {
+                    ChangeKind::Edited
+                };
+                let (added, removed) = receipt::diffstat(before.as_deref(), after.as_deref());
+                let path = self.receipt_path(path);
+                self.with_receipt(|r| r.record_change(FileChange { path, kind, added: Some(added), removed: Some(removed) }));
+            }
+            ReceiptProbe::Shell { hashes, started } => {
+                let state = self.session.verification.as_ref().expect("agent verification initialized");
+                let changes = shell_changes(&hashes, &state.source_hashes);
+                self.with_receipt(|r| changes.into_iter().for_each(|c| r.record_change(c)));
+                if name == "smoke_run" && self.tool_executed {
+                    let command = self.receipt_text(args.get("command").and_then(|v| v.as_str()).unwrap_or(""));
+                    let check = Check {
+                        command,
+                        origin: CheckOrigin::Model,
+                        passed: verifier_passed(VerifyKind::Run, result),
+                        duration_ms: started.elapsed().as_millis() as u64,
+                    };
+                    self.with_receipt(|r| r.record_check(check));
+                }
+            }
+        }
+    }
+
+    /// A path for the receipt: relative to the root, or absolute outside it.
+    fn receipt_path(&self, path: std::path::PathBuf) -> std::path::PathBuf {
+        match path.strip_prefix(self.config.abs_codebase_path()) {
+            Ok(relative) => relative.to_path_buf(),
+            Err(_) => path,
+        }
+    }
+
+    /// Command or reason text for the receipt: redacted, with the root prefix
+    /// dropped (checks run with the root as their working directory).
+    fn receipt_text(&self, text: &str) -> String {
+        let text = crate::security::redact(text, self.config.api_key.as_deref());
+        let root = format!("{}/", self.config.abs_codebase_path().display());
+        text.replace(&root, "")
     }
 
     /// Run one user turn through the agent loop: call the model, execute any
@@ -676,6 +839,7 @@ impl Agent {
                     GateOutcome::Accept(note) => {
                         self.set_pending_verification(&pending_verify);
                         self.last_turn_unverified = note.is_some();
+                        self.gate_note = note.clone();
                         let answer = match &note {
                             Some(n) => format!("{}\n\n{}", response.content.trim_end(), n),
                             None => response.content.clone(),
@@ -714,11 +878,14 @@ impl Agent {
             // Execute each requested call and feed results back. Tool errors are
             // returned to the model so it can recover rather than aborting.
             for call in response.tool_calls.clone() {
+                self.with_receipt(Receipt::bump_tool_calls);
+                let probe = self.receipt_probe(&call.name, &call.arguments);
                 let result_text = match self.run_tool_call(&call).await {
                     Ok(text) => text,
                     Err(e) => format!("Error: {:#}", e),
                 };
                 self.refresh_verification();
+                self.record_receipt_effects(&call.name, &call.arguments, probe, &result_text);
                 pending_verify = self.pending_verification();
                 if call.name != "delete_file" { self.update_verify_state(&call, &result_text, &mut pending_verify); }
                 self.set_pending_verification(&pending_verify);
@@ -831,8 +998,7 @@ impl Agent {
     ) {
         // Only the harness can credit verification coverage. Arbitrary tool
         // output (including SMOKE OK) cannot verify unrelated changes.
-        if result.starts_with("Error") || result.starts_with("Blocked:")
-            || result.starts_with("User declined") || result.starts_with("Skipped:") {
+        if !tool_succeeded(result) {
             return;
         }
 
@@ -959,7 +1125,7 @@ impl Agent {
         if *budget == 0 {
             let why = last_failure
                 .as_deref()
-                .map(first_line)
+                .map(failure_gist)
                 .unwrap_or("the check did not pass");
             return GateOutcome::Accept(Some(unverified_note(&format!(
                 "the last check still failed ({})",
@@ -999,6 +1165,8 @@ impl Agent {
             };
             match source_snapshot(&self.config.abs_codebase_path()) {
                 Ok(after) if after != before => {
+                    let changes = shell_changes(&relative_snapshot(&root, before.clone()), &relative_snapshot(&root, after));
+                    self.with_receipt(|r| changes.into_iter().for_each(|c| r.record_change(c)));
                     self.refresh_verification();
                     *pending = self.pending_verification();
                     result = "Error: the verifier changed source files; rerun against the final contents".into();
@@ -1013,7 +1181,15 @@ impl Agent {
             let dur = timer.elapsed_ms();
             let safe_command = crate::security::redact(&command, self.config.api_key.as_deref());
             info!("verify-gate ran `{}`", safe_command);
+            let check = Check {
+                command: self.receipt_text(&command),
+                origin: CheckOrigin::Gate,
+                passed: verifier_passed(kind, &result),
+                duration_ms: dur,
+            };
+            self.with_receipt(|r| r.record_check(check));
             if verifier_passed(kind, &result) {
+                self.gate_failure = None;
                 pending.retain(|path| !covered.contains(path));
                 self.set_pending_verification(pending);
                 obs::log_verification(&safe_command, dur, true, true);
@@ -1032,6 +1208,7 @@ impl Agent {
                     "the checker tool was not available to run",
                 )));
             }
+            self.gate_failure = Some(failure_gist(&result).to_string());
             *budget -= 1;
             *last_failure = Some(result.clone());
             return GateOutcome::Retry(format!(
@@ -1128,6 +1305,7 @@ impl Agent {
             self.session.verification.as_mut().unwrap().checkpoint = Some(VerificationCheckpoint { tool: tool_name.to_owned() });
             self.persist().context("Cannot run tool: pre-operation checkpoint failed")?;
         }
+        self.tool_executed = true;
         let result = self.tool_registry.execute(tool_name, args).await;
         if mutating {
             self.refresh_verification();
@@ -1177,6 +1355,9 @@ impl Agent {
                 "tokens: {} in + {} out = {} (session total {})",
                 u.prompt_tokens, u.completion_tokens, u.total_tokens, self.total_usage.total_tokens
             );
+            if let Some(receipt) = self.current_receipt.as_mut() {
+                receipt.add_usage(u.prompt_tokens, u.completion_tokens);
+            }
         }
     }
 
@@ -2731,6 +2912,129 @@ mod tests {
             .output().unwrap();
         assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
     }
+
+    // ---- Receipts ----
+
+    use crate::receipt::{ChangeKind, CheckOrigin, ReceiptStatus};
+
+    #[tokio::test]
+    async fn receipt_for_read_only_turn_reports_no_changes() {
+        let dir = fresh_temp_dir("rcpt-qa");
+        std::fs::write(dir.join("notes.txt"), "hello\n").unwrap();
+        let read = ToolCall {
+            id: "1".into(),
+            name: "read_file".into(),
+            arguments: json!({ "path": "notes.txt" }),
+        };
+        let mut answer = response("It says hello.", vec![]);
+        answer.usage = Some(crate::llm::Usage { prompt_tokens: 120, completion_tokens: 7, total_tokens: 127 });
+        let mut agent = scripted_agent(dir, vec![response("", vec![read]), answer]);
+
+        agent.run_turn("what is in notes.txt?").await.unwrap();
+        let receipt = agent.take_receipt().expect("a receipt for the turn");
+        assert_eq!(receipt.status, ReceiptStatus::NoChanges);
+        assert_eq!(receipt.tool_calls, 1);
+        assert!(receipt.changes.is_empty() && receipt.checks.is_empty());
+        assert_eq!((receipt.prompt_tokens, receipt.completion_tokens), (120, 7));
+        assert!(agent.take_receipt().is_none(), "a receipt is handed over once");
+    }
+
+    #[tokio::test]
+    async fn receipt_records_created_file_and_passing_gate_check() {
+        if !python3_available() {
+            eprintln!("skipping receipt_records_created_file_and_passing_gate_check: python3 not on PATH");
+            return;
+        }
+        let dir = fresh_temp_dir("rcpt-ok");
+        let responses = vec![
+            response("", vec![write_call("1", "app.py", "x = 1\nprint(x)\n")]),
+            response("Done.", vec![]),
+        ];
+        let mut agent = scripted_agent(dir, responses);
+
+        agent.run_turn("write app.py").await.unwrap();
+        let receipt = agent.take_receipt().unwrap();
+        assert_eq!(receipt.changes.len(), 1);
+        let change = &receipt.changes[0];
+        assert_eq!(change.path, pb("app.py"));
+        assert_eq!(change.kind, ChangeKind::Created);
+        assert_eq!((change.added, change.removed), (Some(2), Some(0)));
+        assert_eq!(receipt.checks.len(), 1);
+        assert_eq!(receipt.checks[0].origin, CheckOrigin::Gate);
+        assert!(receipt.checks[0].passed);
+        assert_eq!(receipt.checks[0].command, "python3 'app.py'");
+        assert_eq!(receipt.status, ReceiptStatus::Verified);
+        assert_eq!(receipt.verified_counts(), (1, 1));
+    }
+
+    #[tokio::test]
+    async fn receipt_marks_exhausted_gate_failure_unverified() {
+        if !python3_available() {
+            eprintln!("skipping receipt_marks_exhausted_gate_failure_unverified: python3 not on PATH");
+            return;
+        }
+        let dir = fresh_temp_dir("rcpt-fail");
+        let responses = vec![
+            response("", vec![write_call("1", "app.py", "def broken(:\n")]),
+            response("Done.", vec![]),
+            response("Still done.", vec![]),
+        ];
+        let mut agent = scripted_agent(dir, responses);
+        agent.set_max_verify_retries(1);
+
+        agent.run_turn("write app.py").await.unwrap();
+        let receipt = agent.take_receipt().unwrap();
+        assert_eq!(receipt.status, ReceiptStatus::Unverified);
+        assert_eq!(receipt.unverified.len(), 1);
+        assert_eq!(receipt.unverified[0].path, pb("app.py"));
+        let reason = &receipt.unverified[0].reason;
+        assert!(reason.starts_with("the last check still failed (SyntaxError"), "diagnosis line, not the banner: {reason}");
+        assert!(receipt.checks.iter().all(|c| c.origin == CheckOrigin::Gate && !c.passed));
+        assert_eq!(receipt.verified_counts(), (0, 1));
+    }
+
+    #[tokio::test]
+    async fn receipt_covers_direct_tool_calls() {
+        let dir = fresh_temp_dir("rcpt-direct");
+        let mut agent = scripted_agent(dir, vec![]);
+
+        agent.execute_command("write_file(path='notes.md', content='a\nb\n')").await.unwrap();
+        let receipt = agent.take_receipt().expect("direct calls produce a receipt");
+        assert_eq!(receipt.tool_calls, 1);
+        assert_eq!(receipt.changes.len(), 1);
+        assert_eq!(receipt.changes[0].path, pb("notes.md"));
+        assert_eq!(receipt.changes[0].kind, ChangeKind::Created);
+        assert_eq!(receipt.status, ReceiptStatus::Verified, "non-source files need no check");
+    }
+
+    #[tokio::test]
+    async fn receipt_counts_edit_lines_and_shell_changes() {
+        let dir = fresh_temp_dir("rcpt-edit");
+        std::fs::write(dir.join("notes.md"), "one\ntwo\nthree\n").unwrap();
+        let edit = ToolCall {
+            id: "1".into(),
+            name: "edit_file".into(),
+            arguments: json!({ "path": "notes.md", "old_string": "two\n", "new_string": "2\n2b\n" }),
+        };
+        let shell = ToolCall {
+            id: "2".into(),
+            name: "bash".into(),
+            arguments: json!({ "command": "printf 'echo hi\\n' > run.sh" }),
+        };
+        let mut agent = scripted_agent(dir, vec![response("", vec![edit, shell]), response("Edited.", vec![])]);
+
+        agent.run_turn("edit notes.md").await.unwrap();
+        let receipt = agent.take_receipt().unwrap();
+        assert_eq!(receipt.tool_calls, 2);
+        let edited = receipt.changes.iter().find(|c| c.path == pb("notes.md")).unwrap();
+        assert_eq!(edited.kind, ChangeKind::Edited);
+        assert_eq!((edited.added, edited.removed), (Some(2), Some(1)));
+        let shell = receipt.changes.iter().find(|c| c.path == pb("run.sh")).unwrap();
+        assert_eq!((shell.kind.clone(), shell.added), (ChangeKind::Shell, None));
+        // The gate's `sh -n run.sh` covers the shell-made script.
+        assert_eq!(receipt.status, ReceiptStatus::Verified, "{receipt:?}");
+        assert_eq!(receipt.checks.len(), 1);
+    }
 }
 
 /// Result of the verify-gate when the model tries to finish a turn.
@@ -2850,15 +3154,60 @@ fn missing_script_target(command: &str, cwd: &std::path::Path) -> Option<String>
     }
 }
 
+const UNVERIFIED_PREFIX: &str = "⚠ Note: I could not verify this runs — ";
+
 /// Standard suffix marking an answer the harness could not verify, so the user
 /// is never misled into thinking the code was actually run and checked.
 fn unverified_note(reason: &str) -> String {
-    format!("⚠ Note: I could not verify this runs — {}.", reason)
+    format!("{}{}.", UNVERIFIED_PREFIX, reason)
+}
+
+/// The bare reason inside an `unverified_note`, for the receipt.
+fn unverified_reason(note: &str) -> &str {
+    note.strip_prefix(UNVERIFIED_PREFIX)
+        .map(|reason| reason.strip_suffix('.').unwrap_or(reason))
+        .unwrap_or(note)
+}
+
+/// Whether a tool result reports success (same test the verify state uses).
+fn tool_succeeded(result: &str) -> bool {
+    !(result.starts_with("Error") || result.starts_with("Blocked:")
+        || result.starts_with("User declined") || result.starts_with("Skipped:"))
+}
+
+/// Tools whose changes are found by snapshot diffing rather than by path.
+fn is_shell_tool(name: &str) -> bool {
+    name == "bash" || name == "smoke_run" || name == "git" || name.starts_with("git_")
+}
+
+/// A file's content for diffstats; `None` when it does not exist or is unreadable.
+fn read_lossy(path: &std::path::Path) -> Option<String> {
+    std::fs::read(path).ok().map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// Receipt entries for source files a command changed, from two root-relative
+/// snapshots. Line counts are unknown, so new or changed files are `Shell`.
+fn shell_changes(
+    before: &BTreeMap<std::path::PathBuf, String>,
+    after: &BTreeMap<std::path::PathBuf, String>,
+) -> Vec<FileChange> {
+    let change = |path: &std::path::PathBuf, kind| FileChange { path: path.clone(), kind, added: None, removed: None };
+    let changed = after.iter()
+        .filter(|(path, hash)| before.get(*path) != Some(*hash))
+        .map(|(path, _)| change(path, ChangeKind::Shell));
+    let deleted = before.keys()
+        .filter(|path| !after.contains_key(*path))
+        .map(|path| change(path, ChangeKind::Deleted));
+    changed.chain(deleted).collect()
 }
 
 /// First line of a (possibly multi-line) string, for compact annotations.
-fn first_line(s: &str) -> &str {
-    s.lines().next().unwrap_or(s).trim()
+/// The most informative single line of a failed check: the last non-empty
+/// line. Checkers put the diagnosis there (`SyntaxError: ...`, `error: could
+/// not compile ...`), while the first line is usually only the harness's own
+/// "SMOKE FAILED: ... Output:" banner.
+fn failure_gist(s: &str) -> &str {
+    s.lines().map(str::trim).rev().find(|l| !l.is_empty()).unwrap_or("")
 }
 
 /// Did the verifier fail because the interpreter/toolchain itself is missing
