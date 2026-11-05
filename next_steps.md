@@ -89,9 +89,12 @@ Reviewed 2026-11-01. Status describes the compiled application, not proposed fea
    pattern checks supplementary. Establish a budgeted live baseline, repeat runs,
    and record success rate, latency, tokens, and cost. Pin model/prompt versions.
 
-7. **Jev classifier — research only.** Keep original integration notes and
-   synthetic examples in `docs/reference/typesafe-jev/`; link official docs rather
-   than redistributing them. Define one narrow routing task and a labeled dataset
+7. **Jev classifier — recommendations written 2026-11-05.** See
+   `docs/reference/typesafe-jev/RECOMMENDATIONS.md`: shadow-mode plumbing first,
+   then a receipt claim checker, verify-gate failure triage, a reprompt scope
+   guard, and approval risk tiers last. Keep notes and synthetic examples in
+   `docs/reference/typesafe-jev/`; link official docs rather than redistributing
+   them. Define one narrow task and a labeled dataset
    with held-out and ambiguous examples. Evaluate alongside current behavior
    before changing routing. Measure accuracy, coverage, latency, cost, and fallback
    behavior. Classification must never override deterministic tool permissions.
@@ -123,8 +126,7 @@ Reviewed 2026-11-01. Status describes the compiled application, not proposed fea
     2026-11-05.** The approval prompt shows a unified diff / new-file body /
     full command (`src/preview.rs`); `--receipt json` gives a per-turn
     machine-readable record (`src/receipt.rs`). Remaining: stable status/error
-    fields for the final answer itself. Add machine-readable results with stable
-    status/error fields for automation. Audit actual unused code and dependencies
+    fields for the final answer itself. Audit actual unused code and dependencies
     as routine maintenance; do not perform unrelated broad upgrades.
 
 12. **Structured goals and plans — open.** Persist task state separately from

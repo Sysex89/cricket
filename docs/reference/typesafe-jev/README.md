@@ -54,6 +54,11 @@ question. Request bodies are limited to 32 MiB. These limits are dated research 
 limits are shown in the provider console. The errors page calls for exponential
 backoff on 429 and 529; the SDK retry reference also describes Retry-After handling.
 
+## Integration recommendations
+
+A ranked, code-anchored proposal lives in [RECOMMENDATIONS.md](RECOMMENDATIONS.md)
+(2026-11-05). The considerations below are the earlier, general notes.
+
 ## Proposed Cricket integration considerations
 
 These are engineering suggestions, not TypeSafe guarantees or implemented behavior:
