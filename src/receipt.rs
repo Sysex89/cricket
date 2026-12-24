@@ -160,10 +160,10 @@ impl Receipt {
         self.duration_ms = duration_ms;
         self.status = if failed {
             ReceiptStatus::Failed
-        } else if self.changes.is_empty() {
-            ReceiptStatus::NoChanges
         } else if !self.unverified.is_empty() {
             ReceiptStatus::Unverified
+        } else if self.changes.is_empty() {
+            ReceiptStatus::NoChanges
         } else {
             ReceiptStatus::Verified
         };
@@ -597,6 +597,36 @@ mod tests {
         let mut empty = Receipt::new("m");
         empty.finish(vec![], true, 10);
         assert_eq!(empty.status, ReceiptStatus::Failed);
+    }
+
+    #[test]
+    fn finish_with_no_changes_but_pending_unverified_is_unverified() {
+        let mut r = Receipt::new("m");
+        let pending = vec![Unverified {
+            path: PathBuf::from("app.go"),
+            reason: "no automatic checker is wired up for the remaining files".into(),
+        }];
+        r.finish(pending.clone(), false, 250);
+        assert_eq!(r.status, ReceiptStatus::Unverified);
+        assert_eq!(r.unverified, pending);
+
+        let json = r.to_json();
+        assert_eq!(json["status"], "unverified");
+        assert_eq!(json["changes"], serde_json::json!([]));
+        assert_eq!(json["unverified"][0]["path"], "app.go");
+
+        let text = r.render_text(false);
+        assert!(text.starts_with("── receipt ──"), "expected full block:\n{text}");
+        let unverified_row = row(&text, "unverified", "app.go");
+        assert!(
+            unverified_row.contains("no automatic checker is wired up"),
+            "{unverified_row}"
+        );
+        assert!(!text.contains("\n  verified "), "no verified count without changes:\n{text}");
+
+        // Failed still takes precedence over unverified when changes are empty.
+        r.finish(pending, true, 250);
+        assert_eq!(r.status, ReceiptStatus::Failed);
     }
 
     #[test]

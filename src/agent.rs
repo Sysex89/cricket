@@ -624,6 +624,13 @@ impl Agent {
                 unverified.push(Unverified { path: change.path.clone(), reason });
             }
         }
+        // Workspace-wide gate blocks (e.g. untracked external changes or an
+        // incomplete scan with no individual pending files) still leave the
+        // turn unverified; surface the gate reason so the receipt matches
+        // `last_turn_unverified()`.
+        if unverified.is_empty() && self.last_turn_unverified {
+            unverified.push(Unverified { path: std::path::PathBuf::from("."), reason });
+        }
         receipt.finish(unverified, failed, self.receipt_started.elapsed().as_millis() as u64);
         self.last_receipt = Some(receipt);
     }
@@ -3119,6 +3126,70 @@ mod tests {
         // The gate's `sh -n run.sh` covers the shell-made script.
         assert_eq!(receipt.status, ReceiptStatus::Verified, "{receipt:?}");
         assert_eq!(receipt.checks.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn receipt_reports_unverified_when_read_only_turn_has_pending_files() {
+        let dir = fresh_temp_dir("rcpt-pending-readonly");
+        std::fs::write(dir.join("notes.txt"), "hello\n").unwrap();
+
+        // Turn 1 writes an uncheckable source file, leaving it pending in the saved session.
+        let mut first = scripted_agent(
+            dir.clone(),
+            vec![
+                response("", vec![write_call("1", "app.go", "package main\nfunc main() {}\n")]),
+                response("Wrote app.go.", vec![]),
+            ],
+        );
+        first.run_turn("write app.go").await.unwrap();
+        assert!(first.last_turn_unverified());
+        let saved = saved_session(&first);
+
+        // Turn 2 resumes the session and only reads a file — no edits this turn,
+        // yet app.go from the resumed session remains unverified.
+        let read = ToolCall {
+            id: "2".into(),
+            name: "read_file".into(),
+            arguments: json!({ "path": "notes.txt" }),
+        };
+        let mut resumed = scripted_agent(
+            dir,
+            vec![response("", vec![read]), response("It says hello.", vec![])],
+        );
+        resumed.resume(saved).unwrap();
+        resumed.run_turn("read notes.txt").await.unwrap();
+
+        assert!(resumed.last_turn_unverified());
+        let receipt = resumed.take_receipt().expect("a receipt for the resumed turn");
+        assert!(receipt.changes.is_empty(), "turn made no edits: {receipt:?}");
+        assert_eq!(receipt.status, ReceiptStatus::Unverified);
+        assert_eq!(receipt.unverified.len(), 1);
+        assert_eq!(receipt.unverified[0].path, pb("app.go"));
+        assert_eq!(receipt.to_json()["status"], "unverified");
+    }
+
+    #[tokio::test]
+    async fn receipt_reports_unverified_when_untracked_changes_block_read_only_turn() {
+        let dir = fresh_temp_dir("rcpt-untracked-readonly");
+        let mut agent = scripted_agent(dir, vec![]);
+        let state = agent.session.verification.as_mut().unwrap();
+        state.scan_incomplete = true;
+        state.untracked_changes = true;
+        agent.set_verify_cmd(Some("true".into()));
+
+        agent.execute_command("list_files(path='.')").await.unwrap();
+        assert!(agent.last_turn_unverified());
+        let receipt = agent.take_receipt().expect("a receipt for the direct call");
+        assert!(receipt.changes.is_empty());
+        assert_eq!(receipt.status, ReceiptStatus::Unverified);
+        assert_eq!(receipt.unverified.len(), 1);
+        assert_eq!(receipt.unverified[0].path, pb("."));
+        assert!(
+            receipt.unverified[0].reason.contains("outside snapshot coverage"),
+            "{:?}",
+            receipt.unverified
+        );
+        assert_eq!(receipt.to_json()["status"], "unverified");
     }
 
     #[tokio::test]
