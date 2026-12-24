@@ -37,11 +37,8 @@ pub fn render(
         "delete_file" => preview_delete(args, root, confine)?,
         "bash" | "smoke_run" => preview_command(args, "command")?,
         "git" => preview_command(args, "command").map(|c| c.replacen("$ ", "$ git ", 1))?,
-        "git_commit" => {
-            let message = str_arg(args, "message").unwrap_or("");
-            format!("commit message:\n{}", indent(message))
-        }
-        "git_add" => format!("stage: {}", str_arg(args, "paths").or(str_arg(args, "path")).unwrap_or(".")),
+        "git_commit" => preview_git_commit(args),
+        "git_add" => preview_git_add(args),
         _ => return None,
     };
     Some(colorize(&truncate(&text), color))
@@ -80,6 +77,9 @@ fn preview_write(args: &HashMap<String, Value>, root: &Path, confine: bool) -> O
         Err(notice) => return Some(notice),
     };
     let label = display(root, &abs);
+    if abs.is_dir() {
+        return Some(format!("{} is a directory: the call will fail.", label));
+    }
     match std::fs::read_to_string(&abs) {
         Ok(current) if !overwrite => Some(format!(
             "{} already exists and overwrite is not set: the call will fail ({} lines would be replaced).",
@@ -88,6 +88,22 @@ fn preview_write(args: &HashMap<String, Value>, root: &Path, confine: bool) -> O
         )),
         Ok(current) if current == content => Some(format!("{}: content is identical, no change.", label)),
         Ok(current) => Some(format!("overwrite {}\n{}", label, unified(&current, content, &label))),
+        Err(_) if abs.exists() || std::fs::symlink_metadata(&abs).is_ok() => {
+            if !overwrite {
+                Some(format!(
+                    "{} already exists and overwrite is not set: the call will fail.",
+                    label
+                ))
+            } else {
+                let n = content.lines().count();
+                Some(format!(
+                    "overwrite {} (existing file is binary or unreadable, replacing with {} line{})",
+                    label,
+                    n,
+                    plural(n)
+                ))
+            }
+        }
         Err(_) => {
             let n = content.lines().count();
             let body: String = content.lines().map(|l| format!("+{}\n", l)).collect();
@@ -106,11 +122,17 @@ fn preview_edit(args: &HashMap<String, Value>, root: &Path, confine: bool) -> Op
         Err(notice) => return Some(notice),
     };
     let label = display(root, &abs);
-    let Ok(current) = std::fs::read_to_string(&abs) else {
-        return Some(format!("{} not found: the call will fail.", label));
+    let current = match std::fs::read_to_string(&abs) {
+        Ok(c) => c,
+        Err(_) if abs.is_dir() => return Some(format!("{} is a directory: the call will fail.", label)),
+        Err(_) if abs.exists() => return Some(format!("{} is binary or unreadable: the call will fail.", label)),
+        Err(_) => return Some(format!("{} not found: the call will fail.", label)),
     };
     if old.is_empty() {
         return Some("old_string is empty: the call will fail.".into());
+    }
+    if old == new {
+        return Some("old_string and new_string are identical: the call will fail.".into());
     }
     let count = current.matches(old).count();
     if count == 0 {
@@ -156,6 +178,49 @@ fn preview_command(args: &HashMap<String, Value>, key: &str) -> Option<String> {
         text.push_str(&format!("\n(in {})", cwd));
     }
     Some(text)
+}
+
+fn preview_git_add(args: &HashMap<String, Value>) -> String {
+    let all = args.get("all").and_then(Value::as_bool).unwrap_or(false);
+    let mut text = if all {
+        "stage: all changes (-A)".to_string()
+    } else if let Some(files) = str_arg(args, "files").filter(|s| !s.trim().is_empty()) {
+        format!("stage: {}", files)
+    } else {
+        return "missing files parameter: the call will fail.".to_string();
+    };
+    if let Some(cwd) = str_arg(args, "cwd") {
+        text.push_str(&format!("\n(in {})", cwd));
+    }
+    text
+}
+
+fn preview_git_commit(args: &HashMap<String, Value>) -> String {
+    let Some(message) = str_arg(args, "message") else {
+        return "missing message parameter: the call will fail.".to_string();
+    };
+    let all = args.get("all").and_then(Value::as_bool).unwrap_or(false);
+    let amend = args.get("amend").and_then(Value::as_bool).unwrap_or(false);
+    let mut flags = Vec::new();
+    if all {
+        flags.push("all");
+    }
+    if amend {
+        flags.push("amend");
+    }
+    let header = if flags.is_empty() {
+        "commit message:".to_string()
+    } else {
+        format!("commit message ({}):", flags.join(", "))
+    };
+    let mut text = format!("{}\n{}", header, indent(message));
+    if let Some(cwd) = str_arg(args, "cwd") {
+        if !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push_str(&format!("(in {})", cwd));
+    }
+    text
 }
 
 fn unified(old: &str, new: &str, label: &str) -> String {
@@ -515,5 +580,181 @@ mod tests {
         assert!(inside.contains("-safe\n+updated\n"), "{inside}");
 
         let _ = std::fs::remove_dir_all(&parent);
+    }
+
+    #[test]
+    fn git_add_preview_reads_files_all_cwd_and_warns_when_missing() {
+        let root = temp_root("git-add");
+
+        let files = render("git_add", &args(&[("files", json!("src/main.rs"))]), &root, false, false).unwrap();
+        assert_eq!(files, "stage: src/main.rs");
+
+        let files_cwd = render(
+            "git_add",
+            &args(&[("files", json!("src/main.rs Cargo.toml")), ("cwd", json!("sub"))]),
+            &root,
+            false,
+            false,
+        )
+        .unwrap();
+        assert_eq!(files_cwd, "stage: src/main.rs Cargo.toml\n(in sub)");
+
+        let all = render("git_add", &args(&[("all", json!(true))]), &root, false, false).unwrap();
+        assert_eq!(all, "stage: all changes (-A)");
+
+        let all_cwd = render(
+            "git_add",
+            &args(&[("all", json!(true)), ("cwd", json!("nested"))]),
+            &root,
+            false,
+            false,
+        )
+        .unwrap();
+        assert_eq!(all_cwd, "stage: all changes (-A)\n(in nested)");
+
+        let missing = render("git_add", &args(&[]), &root, false, false).unwrap();
+        assert!(missing.contains("missing files parameter: the call will fail"), "{missing}");
+
+        // Wrong legacy parameter names must not be misread as valid staging args.
+        let wrong_param = render("git_add", &args(&[("paths", json!("src/main.rs"))]), &root, false, false).unwrap();
+        assert!(wrong_param.contains("missing files parameter: the call will fail"), "{wrong_param}");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn git_commit_preview_includes_flags_and_cwd() {
+        let root = temp_root("git-commit");
+
+        let basic = render("git_commit", &args(&[("message", json!("Fix bug"))]), &root, false, false).unwrap();
+        assert_eq!(basic, "commit message:\n    Fix bug\n");
+
+        let flagged = render(
+            "git_commit",
+            &args(&[
+                ("message", json!("Amend all")),
+                ("all", json!(true)),
+                ("amend", json!(true)),
+                ("cwd", json!("sub")),
+            ]),
+            &root,
+            false,
+            false,
+        )
+        .unwrap();
+        assert_eq!(flagged, "commit message (all, amend):\n    Amend all\n(in sub)");
+
+        let missing = render("git_commit", &args(&[]), &root, false, false).unwrap();
+        assert!(missing.contains("missing message parameter: the call will fail"), "{missing}");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn write_preview_handles_binary_files_dangling_symlinks_and_directories() {
+        let root = temp_root("write-non-text");
+        std::fs::write(root.join("blob.bin"), [0xff_u8, 0xfe, 0x00, 0x80]).unwrap();
+        std::fs::create_dir_all(root.join("subdir")).unwrap();
+
+        let bin_no_overwrite = render(
+            "write_file",
+            &args(&[("path", json!("blob.bin")), ("content", json!("text\n"))]),
+            &root,
+            false,
+            false,
+        )
+        .unwrap();
+        assert!(
+            bin_no_overwrite.contains("already exists and overwrite is not set: the call will fail"),
+            "{bin_no_overwrite}"
+        );
+        assert!(!bin_no_overwrite.contains("new file"), "{bin_no_overwrite}");
+
+        let bin_overwrite = render(
+            "write_file",
+            &args(&[("path", json!("blob.bin")), ("content", json!("line1\nline2\n")), ("overwrite", json!(true))]),
+            &root,
+            false,
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            bin_overwrite,
+            "overwrite blob.bin (existing file is binary or unreadable, replacing with 2 lines)"
+        );
+        assert!(!bin_overwrite.contains("new file"), "{bin_overwrite}");
+
+        for overwrite in [false, true] {
+            let dir = render(
+                "write_file",
+                &args(&[("path", json!("subdir")), ("content", json!("x\n")), ("overwrite", json!(overwrite))]),
+                &root,
+                false,
+                false,
+            )
+            .unwrap();
+            assert_eq!(dir, "subdir is a directory: the call will fail.");
+            assert!(!dir.contains("new file"), "{dir}");
+        }
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(root.join("missing-target.txt"), root.join("dangling-link")).unwrap();
+            let dangling = render(
+                "write_file",
+                &args(&[("path", json!("dangling-link")), ("content", json!("x\n"))]),
+                &root,
+                false,
+                false,
+            )
+            .unwrap();
+            assert!(!dangling.contains("new file"), "{dangling}");
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn edit_preview_warns_on_identical_strings_directories_and_binary_files() {
+        let root = temp_root("edit-edge");
+        std::fs::write(root.join("code.rs"), "let x = 1;\n").unwrap();
+        std::fs::write(root.join("blob.bin"), [0xff_u8, 0x00, 0xfe]).unwrap();
+        std::fs::create_dir_all(root.join("dir")).unwrap();
+
+        let identical = render(
+            "edit_file",
+            &args(&[
+                ("path", json!("code.rs")),
+                ("old_string", json!("let x = 1;")),
+                ("new_string", json!("let x = 1;")),
+            ]),
+            &root,
+            false,
+            false,
+        )
+        .unwrap();
+        assert_eq!(identical, "old_string and new_string are identical: the call will fail.");
+
+        let dir = render(
+            "edit_file",
+            &args(&[("path", json!("dir")), ("old_string", json!("a")), ("new_string", json!("b"))]),
+            &root,
+            false,
+            false,
+        )
+        .unwrap();
+        assert_eq!(dir, "dir is a directory: the call will fail.");
+
+        let bin = render(
+            "edit_file",
+            &args(&[("path", json!("blob.bin")), ("old_string", json!("a")), ("new_string", json!("b"))]),
+            &root,
+            false,
+            false,
+        )
+        .unwrap();
+        assert_eq!(bin, "blob.bin is binary or unreadable: the call will fail.");
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
