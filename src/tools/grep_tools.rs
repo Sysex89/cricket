@@ -5,7 +5,11 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use super::Tool;
+use super::{truncate_output, Tool};
+
+/// Hard cap on characters returned from a grep search, regardless of match count
+/// (guards against minified files or very long lines blowing up context).
+const MAX_GREP_OUTPUT_CHARS: usize = 16_000;
 
 /// Tool for searching files with patterns (grep-like functionality)
 #[derive(Debug, Clone)]
@@ -112,28 +116,38 @@ pub async fn grep_search(
         return Err(anyhow::anyhow!("Path not found: {}", path));
     }
 
+    let matcher = PatternMatcher::new(pattern, case_sensitive);
     let mut results = Vec::new();
-    let mut total_matches = 0usize;
+    let mut truncated = false;
+    let mut extra_matches = 0usize;
+    let mut unscanned_files = false;
 
     if search_path.is_file() {
         // Search in a single file
         let content = fs::read_to_string(search_path)
             .with_context(|| format!("Failed to read file: {}", path))?;
 
-        let matches = find_matches_in_content(pattern, &content, case_sensitive, &search_path.to_string_lossy());
-        results.extend(matches);
-        total_matches += results.len();
+        let matches =
+            find_matches_with_matcher(&matcher, &content, &search_path.to_string_lossy());
+        if matches.len() > max_matches {
+            truncated = true;
+            extra_matches = matches.len() - max_matches;
+        }
+        results.extend(matches.into_iter().take(max_matches));
     } else if search_path.is_dir() {
         // Search in directory
         let mut files_to_search = Vec::new();
-        collect_files(search_path, &mut files_to_search, recursive, include_pattern, exclude_pattern)?;
+        collect_files(
+            search_path,
+            &mut files_to_search,
+            recursive,
+            include_pattern,
+            exclude_pattern,
+        )?;
+        files_to_search.sort();
 
-        for file_path in files_to_search {
-            if total_matches >= max_matches {
-                break;
-            }
-
-            let content = match fs::read_to_string(&file_path) {
+        for (idx, file_path) in files_to_search.iter().enumerate() {
+            let content = match fs::read_to_string(file_path) {
                 Ok(c) => c,
                 Err(e) => {
                     log::warn!("Failed to read file {}: {}", file_path.display(), e);
@@ -141,18 +155,21 @@ pub async fn grep_search(
                 }
             };
 
-            let matches = find_matches_in_content(
-                pattern,
-                &content,
-                case_sensitive,
-                &file_path.to_string_lossy(),
-            );
+            let matches =
+                find_matches_with_matcher(&matcher, &content, &file_path.to_string_lossy());
 
-            let remaining = max_matches.saturating_sub(total_matches);
-            let new_matches: Vec<_> = matches.into_iter().take(remaining).collect();
-            let new_matches_len = new_matches.len();
-            results.extend(new_matches);
-            total_matches += new_matches_len;
+            let remaining = max_matches.saturating_sub(results.len());
+            if matches.len() > remaining {
+                truncated = true;
+                extra_matches += matches.len() - remaining;
+                results.extend(matches.into_iter().take(remaining));
+                if idx + 1 < files_to_search.len() {
+                    unscanned_files = true;
+                }
+                break;
+            }
+
+            results.extend(matches);
         }
     }
 
@@ -163,74 +180,121 @@ pub async fn grep_search(
     } else {
         "case-insensitive"
     };
-    output.push_str(&format!(
-        "=== Found {} matches for '{}' in '{}' ({} search) ===\n",
-        results.len(),
-        pattern,
-        path,
-        search_type
-    ));
 
-    if results.is_empty() {
+    if truncated {
+        let seen_total = results.len() + extra_matches;
+        let plus = if unscanned_files { "+" } else { "" };
+        output.push_str(&format!(
+            "=== Showing {} of {}{} matches for '{}' in '{}' ({} search) ===\n",
+            results.len(),
+            seen_total,
+            plus,
+            pattern,
+            path,
+            search_type
+        ));
+    } else {
+        output.push_str(&format!(
+            "=== Found {} matches for '{}' in '{}' ({} search) ===\n",
+            results.len(),
+            pattern,
+            path,
+            search_type
+        ));
+    }
+
+    if results.is_empty() && !truncated {
         output.push_str("No matches found.");
     } else {
-        for (file, line_num, line) in results {
+        for (file, line_num, line) in &results {
             output.push_str(&format!("{}:{}: {}\n", file, line_num, line));
         }
 
-        if total_matches > max_matches {
-            output.push_str(&format!("\n... ({} more matches truncated)", total_matches - max_matches));
+        if truncated {
+            let plus = if unscanned_files { "+" } else { "" };
+            let match_word = if extra_matches == 1 && !unscanned_files {
+                "match"
+            } else {
+                "matches"
+            };
+            if results.is_empty() {
+                output.push_str(&format!(
+                    "... ({}{} {} truncated; max_matches is 0)",
+                    extra_matches, plus, match_word
+                ));
+            } else if unscanned_files {
+                output.push_str(&format!(
+                    "\n... ({}+ more {} truncated; stopped at max_matches={})",
+                    extra_matches, match_word, max_matches
+                ));
+            } else {
+                output.push_str(&format!(
+                    "\n... ({} more {} truncated)",
+                    extra_matches, match_word
+                ));
+            }
         }
     }
 
-    Ok(output)
+    Ok(truncate_output(&output, MAX_GREP_OUTPUT_CHARS))
 }
 
-/// Find matches in file content
+enum PatternMatcher<'a> {
+    Regex(regex::Regex),
+    LiteralSensitive(&'a str),
+    LiteralInsensitive(String),
+}
+
+impl<'a> PatternMatcher<'a> {
+    fn new(pattern: &'a str, case_sensitive: bool) -> Self {
+        let regex_pattern = if case_sensitive {
+            pattern.to_string()
+        } else {
+            format!(r"(?i){}", pattern)
+        };
+
+        match regex::Regex::new(&regex_pattern) {
+            Ok(re) => Self::Regex(re),
+            Err(_) if case_sensitive => Self::LiteralSensitive(pattern),
+            Err(_) => Self::LiteralInsensitive(pattern.to_lowercase()),
+        }
+    }
+
+    fn is_match(&self, line: &str) -> bool {
+        match self {
+            Self::Regex(re) => re.is_match(line),
+            Self::LiteralSensitive(needle) => line.contains(needle),
+            Self::LiteralInsensitive(needle) => line.to_lowercase().contains(needle),
+        }
+    }
+}
+
+/// Find matches in file content using a pre-compiled matcher
+fn find_matches_with_matcher(
+    matcher: &PatternMatcher<'_>,
+    content: &str,
+    file_path: &str,
+) -> Vec<(String, usize, String)> {
+    let mut results = Vec::new();
+    for (i, line) in content.lines().enumerate() {
+        let line_num = i + 1;
+        if matcher.is_match(line) {
+            results.push((file_path.to_string(), line_num, line.to_string()));
+        }
+    }
+
+    results
+}
+
+#[cfg(test)]
 fn find_matches_in_content(
     pattern: &str,
     content: &str,
     case_sensitive: bool,
     file_path: &str,
 ) -> Vec<(String, usize, String)> {
-    use regex::Regex;
-
-    let regex_pattern = if case_sensitive {
-        pattern.to_string()
-    } else {
-        format!(r"(?i){}", pattern)
-    };
-
-    let regex = match Regex::new(&regex_pattern) {
-        Ok(r) => r,
-        Err(_) => {
-            // Fall back to simple string search
-            let needle = if case_sensitive {
-                pattern.to_lowercase()
-            } else {
-                pattern.to_string()
-            };
-
-            let mut results = Vec::new();
-            for (i, line) in content.lines().enumerate() {
-                let line_num = i + 1;
-                if line.contains(&needle) {
-                    results.push((file_path.to_string(), line_num, line.to_string()));
-                }
-            }
-            return results;
-        }
-    };
-
-    let mut results = Vec::new();
-    for (i, line) in content.lines().enumerate() {
-        let line_num = i + 1;
-        if regex.is_match(line) {
-            results.push((file_path.to_string(), line_num, line.to_string()));
-        }
-    }
-
-    results
+    let matcher = PatternMatcher::new(pattern, case_sensitive);
+    find_matches_with_matcher(&matcher, content, file_path)
 }
 
 /// Collect files to search recursively
@@ -383,6 +447,171 @@ mod tests {
             .await
             .unwrap();
         assert!(out.contains("a.rs:1"));
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn invalid_regex_fallback_case_sensitive() {
+        let content = "call Foo(1)\ncall foo(2)\ncall FOO(3)\nlet v = args[i];\nlet w = ARGS[I];\n";
+
+        let paren_matches = find_matches_in_content("Foo(", content, true, "test.rs");
+        assert_eq!(paren_matches.len(), 1);
+        assert_eq!(paren_matches[0].1, 1);
+        assert!(paren_matches[0].2.contains("Foo(1)"));
+
+        let bracket_matches = find_matches_in_content("args[i", content, true, "test.rs");
+        assert_eq!(bracket_matches.len(), 1);
+        assert_eq!(bracket_matches[0].1, 4);
+    }
+
+    #[test]
+    fn invalid_regex_fallback_case_insensitive() {
+        let content = "call Foo(1)\ncall foo(2)\ncall FOO(3)\nno match here\n";
+
+        let matches = find_matches_in_content("foo(", content, false, "test.rs");
+        let lines: Vec<usize> = matches.iter().map(|m| m.1).collect();
+        assert_eq!(lines, vec![1, 2, 3]);
+
+        let upper_query = find_matches_in_content("FOO(", content, false, "test.rs");
+        let upper_lines: Vec<usize> = upper_query.iter().map(|m| m.1).collect();
+        assert_eq!(upper_lines, vec![1, 2, 3]);
+    }
+
+    #[tokio::test]
+    async fn single_file_respects_max_matches_and_reports_truncation() {
+        let dir = fixture();
+        let file = dir.join("many.txt");
+        fs::write(
+            &file,
+            "hit 1\nhit 2\nhit 3\nhit 4\nhit 5\n",
+        )
+        .unwrap();
+
+        let out = grep_search("hit", file.to_str().unwrap(), 2, false, true, None, None)
+            .await
+            .unwrap();
+        let file_prefix = format!("{}:", file.to_string_lossy());
+        let match_lines: Vec<&str> = out.lines().filter(|l| l.starts_with(&file_prefix)).collect();
+        assert_eq!(match_lines.len(), 2, "should cap output to max_matches: {out}");
+        assert!(out.contains("hit 1") && out.contains("hit 2"));
+        assert!(!out.contains("hit 3"));
+        assert!(
+            out.contains("3 more matches truncated"),
+            "should report exact omitted count: {out}"
+        );
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn directory_grep_truncates_within_single_file_and_reports_notice() {
+        let dir = std::env::temp_dir().join(format!(
+            "cricket-grep-dir-one-{}-{}",
+            std::process::id(),
+            1
+        ));
+        fs::remove_dir_all(&dir).ok();
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("only.txt"), "hit 1\nhit 2\nhit 3\nhit 4\n").unwrap();
+
+        let out = grep_search("hit", dir.to_str().unwrap(), 2, true, true, None, None)
+            .await
+            .unwrap();
+        let match_lines: Vec<&str> = out.lines().filter(|l| l.contains("only.txt:")).collect();
+        assert_eq!(match_lines.len(), 2, "got: {out}");
+        assert!(
+            out.contains("2 more matches truncated"),
+            "directory search must emit truncation notice: {out}"
+        );
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn directory_grep_truncates_across_multiple_files_and_reports_notice() {
+        let dir = std::env::temp_dir().join(format!(
+            "cricket-grep-dir-multi-{}-{}",
+            std::process::id(),
+            1
+        ));
+        fs::remove_dir_all(&dir).ok();
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("01.txt"), "hit a1\nhit a2\n").unwrap();
+        fs::write(dir.join("02.txt"), "hit b1\nhit b2\n").unwrap();
+        fs::write(dir.join("03.txt"), "hit c1\n").unwrap();
+
+        // Exact boundary on file 1 (2 matches), with additional matches in file 2 & 3.
+        let out_boundary = grep_search("hit", dir.to_str().unwrap(), 2, true, true, None, None)
+            .await
+            .unwrap();
+        let match_lines: Vec<&str> = out_boundary.lines().filter(|l| l.contains(".txt:")).collect();
+        assert_eq!(match_lines.len(), 2, "got: {out_boundary}");
+        assert!(
+            out_boundary.contains("truncated"),
+            "must report truncation when later files also match: {out_boundary}"
+        );
+
+        // Mid-file overflow in file 2 with unscanned file 3 remaining.
+        let out_mid = grep_search("hit", dir.to_str().unwrap(), 3, true, true, None, None)
+            .await
+            .unwrap();
+        let match_lines_mid: Vec<&str> = out_mid.lines().filter(|l| l.contains(".txt:")).collect();
+        assert_eq!(match_lines_mid.len(), 3, "got: {out_mid}");
+        assert!(
+            out_mid.contains("1+ more matches truncated"),
+            "should indicate unscanned files may contain more matches: {out_mid}"
+        );
+
+        // Exact fit (5 matches total, max_matches = 5): no truncation notice.
+        let out_exact = grep_search("hit", dir.to_str().unwrap(), 5, true, true, None, None)
+            .await
+            .unwrap();
+        assert!(
+            !out_exact.contains("truncated"),
+            "should not claim truncation when all matches fit: {out_exact}"
+        );
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn max_matches_zero_is_handled_without_misleading_output() {
+        let dir = fixture();
+        let file = dir.join("a.rs");
+
+        // File has matches, but max_matches == 0: must not claim "No matches found."
+        let with_hits = grep_search("TODO", file.to_str().unwrap(), 0, false, true, None, None)
+            .await
+            .unwrap();
+        assert!(!with_hits.contains("No matches found"), "got: {with_hits}");
+        assert!(!with_hits.contains("a.rs:2"), "should emit zero match lines: {with_hits}");
+        assert!(with_hits.contains("truncated"), "got: {with_hits}");
+
+        // File has no matches and max_matches == 0: legitimately no matches.
+        let no_hits = grep_search("zzz_absent", file.to_str().unwrap(), 0, false, true, None, None)
+            .await
+            .unwrap();
+        assert!(no_hits.contains("No matches found"), "got: {no_hits}");
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn long_matching_lines_are_bounded_by_output_cap() {
+        let dir = fixture();
+        let file = dir.join("minified.js");
+        let long_line = format!("const needle = \"{}\";\n", "x".repeat(40_000));
+        fs::write(&file, &long_line).unwrap();
+
+        let out = grep_search("needle", file.to_str().unwrap(), 50, false, true, None, None)
+            .await
+            .unwrap();
+        assert!(
+            out.chars().count() <= MAX_GREP_OUTPUT_CHARS + 200,
+            "output length {} exceeded cap",
+            out.chars().count()
+        );
+        assert!(
+            out.contains("characters truncated"),
+            "expected output truncation marker, got len={}",
+            out.len()
+        );
         fs::remove_dir_all(&dir).ok();
     }
 }
