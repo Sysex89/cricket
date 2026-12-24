@@ -62,12 +62,12 @@ impl Tool for ReadFileTool {
         let offset: Option<usize> = args
             .get("offset")
             .and_then(|v| v.as_u64())
-            .map(|v| v as usize);
+            .map(|v| usize::try_from(v).unwrap_or(usize::MAX));
 
         let limit: Option<usize> = args
             .get("limit")
             .and_then(|v| v.as_u64())
-            .map(|v| v as usize);
+            .map(|v| usize::try_from(v).unwrap_or(usize::MAX));
 
         read_file(path, offset.unwrap_or(0), limit).await
     }
@@ -318,27 +318,34 @@ pub async fn read_file(path: &str, offset: usize, limit: Option<usize>) -> Resul
     // Apply offset and limit (working with lines, not bytes for text files)
     let lines: Vec<&str> = contents.lines().collect();
 
-    let start = offset.min(lines.len());
+    let line_count = lines.len();
+    let start = offset.min(line_count);
     let end = match limit {
-        Some(l) => (start + l).min(lines.len()),
-        None => (start + DEFAULT_READ_LINES).min(lines.len()),
+        Some(l) => start.saturating_add(l).min(line_count),
+        None => start.saturating_add(DEFAULT_READ_LINES).min(line_count),
     };
 
     let selected_lines: Vec<&str> = lines[start..end].to_vec();
     let result = selected_lines.join("\n");
 
-    let line_count = lines.len();
-    let showing_start = start + 1;
-    let showing_end = end;
-
     let mut output = String::new();
-    output.push_str(&format!(
-        "=== File: {} ({} lines total, showing lines {}-{}) ===\n",
-        path.display(),
-        line_count,
-        showing_start,
-        showing_end
-    ));
+    if start == end {
+        output.push_str(&format!(
+            "=== File: {} ({} lines total, showing 0 lines) ===\n",
+            path.display(),
+            line_count,
+        ));
+    } else {
+        let showing_start = start + 1;
+        let showing_end = end;
+        output.push_str(&format!(
+            "=== File: {} ({} lines total, showing lines {}-{}) ===\n",
+            path.display(),
+            line_count,
+            showing_start,
+            showing_end
+        ));
+    }
     output.push_str(&result);
 
     // Add indicator if not all lines were shown.
@@ -477,14 +484,16 @@ pub async fn list_files(path: &str, recursive: bool, pattern: Option<&str>) -> R
         list_files_single(&path, &mut output, pattern)?;
     }
 
-    Ok(output)
+    Ok(truncate_output(&output, MAX_FILE_OUTPUT_CHARS))
 }
 
 fn list_files_single(dir: &PathBuf, output: &mut String, pattern: Option<&str>) -> Result<()> {
-    let entries = fs::read_dir(dir)?;
+    let mut entries: Vec<std::fs::DirEntry> = fs::read_dir(dir)?
+        .map(|e| e.map_err(|e| anyhow::anyhow!(e)))
+        .collect::<Result<Vec<_>>>()?;
+    entries.sort_by_key(|e| e.file_name());
 
     for entry in entries {
-        let entry = entry?;
         let path = entry.path();
         let name = entry.file_name();
         let name_str = name.to_string_lossy();
@@ -513,43 +522,53 @@ fn list_files_recursive(
     let mut entries: Vec<std::fs::DirEntry> = entries
         .map(|e| e.map_err(|e| anyhow::anyhow!(e)))
         .collect::<Result<Vec<_>>>()?;
-    entries.sort_by(|a: &std::fs::DirEntry, b: &std::fs::DirEntry| {
-        a.file_name().cmp(&b.file_name())
-    });
+    entries.sort_by_key(|e| e.file_name());
+
+    let indent = "  ".repeat(depth);
 
     for entry in entries {
-        let entry: std::fs::DirEntry = entry;
         let path = entry.path();
         let name_os = entry.file_name();
         let name = name_os.to_string_lossy();
-        if entry.file_type()?.is_symlink() {
-            output.push_str(&format!("{}{} (symlink, not expanded)\n", "  ".repeat(depth), name));
+        let file_type = entry.file_type()?;
+        let name_matches = pattern.map_or(true, |p| name.contains(p));
+
+        if file_type.is_symlink() {
+            if name_matches {
+                output.push_str(&format!("{}{} (symlink, not expanded)\n", indent, name));
+            }
             continue;
         }
 
-        // Filter by pattern if provided
-        if let Some(p) = pattern {
-            if !name.contains(p) {
-                continue;
-            }
-        }
-
-        let indent = "  ".repeat(depth);
-        let prefix = if path.is_dir() { "📁 " } else { "📄 " };
-
-        if path.is_dir() {
-            // Show build/dependency dirs but don't descend into them — recursing
-            // would bury real files and waste tokens.
+        if file_type.is_dir() {
+            // Show build/dependency dirs (when matched) but don't descend into
+            // them — recursing would bury real files and waste tokens.
             if super::is_ignored_dir(&name) {
-                output.push_str(&format!("{}{}{}/ (not expanded)\n", indent, prefix, name));
+                if name_matches {
+                    output.push_str(&format!("{}📁 {}/ (not expanded)\n", indent, name));
+                }
                 continue;
             }
-            output.push_str(&format!("{}{}{}\n", indent, prefix, name));
-            if let Err(e) = list_files_recursive(&path, output, pattern, depth + 1) {
-                output.push_str(&format!("{}Error reading {}: {}\n", indent, name, e));
+
+            if pattern.is_some() {
+                let mut child_output = String::new();
+                let read_err =
+                    list_files_recursive(&path, &mut child_output, pattern, depth + 1).err();
+                if name_matches || !child_output.is_empty() {
+                    output.push_str(&format!("{}📁 {}\n", indent, name));
+                    output.push_str(&child_output);
+                    if let Some(e) = read_err {
+                        output.push_str(&format!("{}Error reading {}: {}\n", indent, name, e));
+                    }
+                }
+            } else {
+                output.push_str(&format!("{}📁 {}\n", indent, name));
+                if let Err(e) = list_files_recursive(&path, output, pattern, depth + 1) {
+                    output.push_str(&format!("{}Error reading {}: {}\n", indent, name, e));
+                }
             }
-        } else {
-            output.push_str(&format!("{}{}{}\n", indent, prefix, name));
+        } else if name_matches {
+            output.push_str(&format!("{}📄 {}\n", indent, name));
         }
     }
 
@@ -691,6 +710,114 @@ mod tests {
     #[tokio::test]
     async fn read_missing_file_errors() {
         assert!(read_file("/nonexistent/cricket/xyz.txt", 0, None).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn read_large_limit_and_offset_do_not_overflow() {
+        let dir = temp_dir("overflow");
+        let file = dir.join("lines.txt");
+        let p = file.to_str().unwrap();
+        write_file(p, "L1\nL2\nL3\nL4\nL5\n", false).await.unwrap();
+
+        let from_start = read_file(p, 0, Some(usize::MAX)).await.unwrap();
+        assert!(from_start.contains("showing lines 1-5"));
+        assert!(from_start.contains("L1") && from_start.contains("L5"));
+        assert!(!from_start.contains("more lines"));
+
+        let from_offset = read_file(p, 2, Some(usize::MAX)).await.unwrap();
+        assert!(from_offset.contains("showing lines 3-5"));
+        assert!(from_offset.contains("L3") && from_offset.contains("L5"));
+        assert!(!from_offset.contains("L1") && !from_offset.contains("L2"));
+        assert!(!from_offset.contains("more lines"));
+
+        let past_eof = read_file(p, usize::MAX, Some(usize::MAX)).await.unwrap();
+        assert!(past_eof.contains("showing 0 lines"));
+
+        let past_eof_default = read_file(p, usize::MAX, None).await.unwrap();
+        assert!(past_eof_default.contains("showing 0 lines"));
+
+        let mut args = HashMap::new();
+        args.insert("path".to_string(), json!(p));
+        args.insert("offset".to_string(), json!(2));
+        args.insert("limit".to_string(), json!(u64::MAX));
+        let tool_out = ReadFileTool.execute(args).await.unwrap();
+        assert!(tool_out.contains("showing lines 3-5"));
+        assert!(tool_out.contains("L3") && tool_out.contains("L5"));
+
+        let empty = dir.join("empty.txt");
+        let ep = empty.to_str().unwrap();
+        write_file(ep, "", false).await.unwrap();
+        let empty_out = read_file(ep, 0, None).await.unwrap();
+        assert!(empty_out.contains("0 lines total, showing 0 lines"));
+
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn list_files_recursive_pattern_descends_and_prunes_non_matching_dirs() {
+        let dir = temp_dir("list-rec-pattern");
+        fs::create_dir_all(dir.join("sub")).unwrap();
+        fs::create_dir_all(dir.join("a/b")).unwrap();
+        fs::create_dir_all(dir.join("a/c")).unwrap();
+        fs::create_dir_all(dir.join("unrelated")).unwrap();
+        fs::create_dir_all(dir.join("empty")).unwrap();
+        fs::create_dir_all(dir.join("target/debug")).unwrap();
+        fs::create_dir_all(dir.join("node_modules/pkg")).unwrap();
+
+        write_file(dir.join("alpha.rs").to_str().unwrap(), "x", false).await.unwrap();
+        write_file(dir.join("beta.txt").to_str().unwrap(), "x", false).await.unwrap();
+        write_file(dir.join("sub/gamma.rs").to_str().unwrap(), "x", false).await.unwrap();
+        write_file(dir.join("a/b/deep.rs").to_str().unwrap(), "x", false).await.unwrap();
+        write_file(dir.join("a/c/notes.txt").to_str().unwrap(), "x", false).await.unwrap();
+        write_file(dir.join("unrelated/readme.md").to_str().unwrap(), "x", false).await.unwrap();
+        write_file(dir.join("target/debug/gen.rs").to_str().unwrap(), "x", false).await.unwrap();
+        write_file(dir.join("node_modules/pkg/mod.rs").to_str().unwrap(), "x", false).await.unwrap();
+
+        let p = dir.to_str().unwrap();
+        let out = list_files(p, true, Some(".rs")).await.unwrap();
+
+        assert!(out.contains("📄 alpha.rs"), "output:\n{out}");
+        assert!(out.contains("📁 sub\n  📄 gamma.rs"), "output:\n{out}");
+        assert!(out.contains("📁 a\n  📁 b\n    📄 deep.rs"), "output:\n{out}");
+
+        assert!(!out.contains("beta.txt"), "output:\n{out}");
+        assert!(!out.contains("notes.txt"), "output:\n{out}");
+        assert!(!out.contains("📁 c"), "output:\n{out}");
+        assert!(!out.contains("unrelated"), "output:\n{out}");
+        assert!(!out.contains("readme.md"), "output:\n{out}");
+        assert!(!out.contains("empty"), "output:\n{out}");
+        assert!(!out.contains("target"), "output:\n{out}");
+        assert!(!out.contains("gen.rs"), "output:\n{out}");
+        assert!(!out.contains("node_modules"), "output:\n{out}");
+        assert!(!out.contains("mod.rs"), "output:\n{out}");
+
+        // A directory whose own name matches is still emitted even if its children don't.
+        let dir_match = list_files(p, true, Some("unrelated")).await.unwrap();
+        assert!(dir_match.contains("📁 unrelated"), "output:\n{dir_match}");
+        assert!(!dir_match.contains("readme.md"), "output:\n{dir_match}");
+        assert!(!dir_match.contains("alpha.rs"), "output:\n{dir_match}");
+
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn list_files_recursive_pattern_respects_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let dir = temp_dir("list-rec-symlink");
+        let outside = temp_dir("list-rec-outside");
+        write_file(outside.join("secret.rs").to_str().unwrap(), "x", false).await.unwrap();
+        symlink(&outside, dir.join("linked_dir")).unwrap();
+        symlink(outside.join("secret.rs"), dir.join("alias.rs")).unwrap();
+
+        let out = list_files(dir.to_str().unwrap(), true, Some(".rs")).await.unwrap();
+        assert!(!out.contains("linked_dir"), "output:\n{out}");
+        assert!(!out.contains("secret.rs"), "output:\n{out}");
+        assert!(out.contains("alias.rs (symlink, not expanded)"), "output:\n{out}");
+
+        fs::remove_dir_all(&dir).ok();
+        fs::remove_dir_all(&outside).ok();
     }
 
     #[tokio::test]
