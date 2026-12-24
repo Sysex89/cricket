@@ -163,7 +163,8 @@ fn parse_git_words(command: &str) -> Result<Vec<String>> {
 }
 
 /// Keep read-only diff output inside this process. Git can otherwise invoke
-/// configured external diff and text conversion programs.
+/// configured external diff and text conversion programs, write arbitrary files
+/// via `--output`, or diff paths outside the repository via `--no-index`.
 fn harden_read_only_args(args: &[String]) -> Result<Vec<String>> {
     let Some(subcommand) = args.first().map(String::as_str) else {
         return Ok(Vec::new());
@@ -173,11 +174,16 @@ fn harden_read_only_args(args: &[String]) -> Result<Vec<String>> {
     }
 
     let options_end = args.iter().position(|arg| arg == "--").unwrap_or(args.len());
-    if args[1..options_end]
-        .iter()
-        .any(|arg| matches!(arg.as_str(), "--ext-diff" | "--textconv"))
-    {
-        anyhow::bail!("External diff and textconv options are disabled for read-only Git commands");
+    for arg in &args[1..options_end] {
+        if matches!(arg.as_str(), "--ext-diff" | "--textconv") {
+            anyhow::bail!("External diff and textconv options are disabled for read-only Git commands");
+        }
+        if arg == "--output" || arg.starts_with("--output=") {
+            anyhow::bail!("--output is disabled for read-only Git commands");
+        }
+        if arg == "--no-index" {
+            anyhow::bail!("--no-index is disabled for read-only Git commands");
+        }
     }
 
     let mut hardened = Vec::with_capacity(args.len() + 2);
@@ -332,6 +338,10 @@ impl Tool for GitDiffTool {
             .and_then(|v| v.as_str())
             .map(|s| s.to_string())
             .unwrap_or_default();
+
+        if range.starts_with('-') {
+            anyhow::bail!("Invalid git_diff range (must not start with '-')");
+        }
 
         let cwd = args
             .get("cwd")
@@ -602,6 +612,133 @@ mod tests {
         assert!(harden_read_only_args(&["show".into(), "--ext-diff".into()]).is_err());
         assert!(harden_read_only_args(&["log".into(), "--textconv".into()]).is_err());
         assert_eq!(harden_read_only_args(&["status".into()]).unwrap(), ["status"]);
+    }
+
+    #[test]
+    fn harden_read_only_args_blocks_output_and_no_index_before_double_dash() {
+        for subcmd in ["diff", "log", "show"] {
+            assert!(harden_read_only_args(&[subcmd.into(), "--output=/tmp/pwned".into()]).is_err());
+            assert!(harden_read_only_args(&[subcmd.into(), "--output".into(), "/tmp/pwned".into()]).is_err());
+            assert!(harden_read_only_args(&[subcmd.into(), "--no-index".into()]).is_err());
+            assert!(harden_read_only_args(&[subcmd.into(), "--ext-diff".into()]).is_err());
+            assert!(harden_read_only_args(&[subcmd.into(), "--textconv".into()]).is_err());
+        }
+
+        // Harmless formatting flags starting with --output- should still be allowed.
+        let indicator = ["diff", "--output-indicator-new=+"].map(str::to_string);
+        assert_eq!(
+            harden_read_only_args(&indicator).unwrap(),
+            ["diff", "--no-ext-diff", "--no-textconv", "--output-indicator-new=+"]
+        );
+
+        // Option-like filenames after `--` must remain allowed.
+        let after_sep = [
+            "diff",
+            "HEAD",
+            "--",
+            "--output=/tmp/pwned",
+            "--output",
+            "--no-index",
+            "--ext-diff",
+            "--textconv",
+        ]
+        .map(str::to_string);
+        assert_eq!(
+            harden_read_only_args(&after_sep).unwrap(),
+            [
+                "diff",
+                "--no-ext-diff",
+                "--no-textconv",
+                "HEAD",
+                "--",
+                "--output=/tmp/pwned",
+                "--output",
+                "--no-index",
+                "--ext-diff",
+                "--textconv",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn git_diff_rejects_flag_injection_and_does_not_write_files() {
+        let dir = temp_repo();
+        Command::new("git").args(["config", "user.name", "Test User"]).current_dir(&dir).output().unwrap();
+        Command::new("git").args(["config", "user.email", "test@example.invalid"]).current_dir(&dir).output().unwrap();
+        std::fs::write(dir.join("file.txt"), "v1\n").unwrap();
+        Command::new("git").args(["add", "file.txt"]).current_dir(&dir).output().unwrap();
+        Command::new("git").args(["commit", "-m", "initial"]).current_dir(&dir).output().unwrap();
+        std::fs::write(dir.join("file.txt"), "v2\n").unwrap();
+
+        let output_target = dir.join("injected-output.txt");
+        let output_flag = format!("--output={}", output_target.display());
+
+        for bad_range in [
+            output_flag.as_str(),
+            "--output",
+            "--no-index",
+            "--ext-diff",
+            "--textconv",
+            "-p",
+        ] {
+            let mut args = HashMap::new();
+            args.insert("range".to_string(), Value::String(bad_range.to_string()));
+            args.insert("cwd".to_string(), Value::String(dir.to_string_lossy().into_owned()));
+            let err = GitDiffTool.execute(args).await.unwrap_err();
+            assert!(
+                err.to_string().contains("Invalid git_diff range"),
+                "expected invalid range error for {bad_range}, got: {err}"
+            );
+        }
+
+        assert!(
+            !output_target.exists(),
+            "git_diff must not create output file via --output"
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn git_diff_accepts_empty_and_valid_commit_ranges() {
+        let dir = temp_repo();
+        Command::new("git").args(["config", "user.name", "Test User"]).current_dir(&dir).output().unwrap();
+        Command::new("git").args(["config", "user.email", "test@example.invalid"]).current_dir(&dir).output().unwrap();
+
+        std::fs::write(dir.join("file.txt"), "line1\n").unwrap();
+        Command::new("git").args(["add", "file.txt"]).current_dir(&dir).output().unwrap();
+        Command::new("git").args(["commit", "-m", "first"]).current_dir(&dir).output().unwrap();
+
+        std::fs::write(dir.join("file.txt"), "line2\n").unwrap();
+        Command::new("git").args(["add", "file.txt"]).current_dir(&dir).output().unwrap();
+        Command::new("git").args(["commit", "-m", "second"]).current_dir(&dir).output().unwrap();
+
+        std::fs::write(dir.join("file.txt"), "line3\n").unwrap();
+
+        // Empty range (unstaged changes)
+        let mut empty_args = HashMap::new();
+        empty_args.insert("range".to_string(), Value::String(String::new()));
+        empty_args.insert("cwd".to_string(), Value::String(dir.to_string_lossy().into_owned()));
+        let unstaged = GitDiffTool.execute(empty_args).await.unwrap();
+        assert!(unstaged.contains("+line3"));
+
+        // Single commit range (HEAD~1)
+        let mut head_prev_args = HashMap::new();
+        head_prev_args.insert("range".to_string(), Value::String("HEAD~1".to_string()));
+        head_prev_args.insert("cwd".to_string(), Value::String(dir.to_string_lossy().into_owned()));
+        let from_prev = GitDiffTool.execute(head_prev_args).await.unwrap();
+        assert!(from_prev.contains("-line1"));
+        assert!(from_prev.contains("+line3"));
+
+        // Commit-to-commit range (HEAD~1..HEAD)
+        let mut range_args = HashMap::new();
+        range_args.insert("range".to_string(), Value::String("HEAD~1..HEAD".to_string()));
+        range_args.insert("cwd".to_string(), Value::String(dir.to_string_lossy().into_owned()));
+        let between = GitDiffTool.execute(range_args).await.unwrap();
+        assert!(between.contains("-line1"));
+        assert!(between.contains("+line2"));
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[tokio::test]
