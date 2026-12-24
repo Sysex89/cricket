@@ -537,6 +537,7 @@ impl Agent {
                 tool_name
             ));
         }
+        self.check_tool_policy(&tool_name, &args)?;
         if self.tool_registry.is_destructive(&tool_name) && !self.approve(&tool_name, &args) {
             return Err(anyhow::anyhow!("Skipped: user declined to run {}.", tool_name));
         }
@@ -633,7 +634,18 @@ impl Agent {
         match name {
             "write_file" | "edit_file" | "delete_file" => match args.get("path").and_then(|v| v.as_str()) {
                 Some(path) => {
-                    let path = self.resolve_under_root(path);
+                    let raw = self.resolve_raw_under_root(path);
+                    let path = if self.confine {
+                        match crate::sandbox::confine(&self.config.codebase_path, std::path::Path::new(path)) {
+                            Ok(resolved) => resolved,
+                            Err(_) => return ReceiptProbe::None,
+                        }
+                    } else {
+                        self.resolve_under_root(path)
+                    };
+                    if crate::security::is_secret_path(&raw) || crate::security::is_secret_path(&path) {
+                        return ReceiptProbe::None;
+                    }
                     let before = read_lossy(&path);
                     ReceiptProbe::File { path, before }
                 }
@@ -924,6 +936,8 @@ impl Agent {
             ));
         }
 
+        self.check_tool_policy(&call.name, &args)?;
+
         if self.tool_registry.is_destructive(&call.name) && !self.approve(&call.name, &args) {
             return Err(anyhow::anyhow!("User declined to run {}.", call.name));
         }
@@ -977,12 +991,18 @@ impl Agent {
         self.allow_shell && !self.plan_mode
     }
 
+    /// Anchor a tool's `path` argument to the codebase root without resolving
+    /// symlinks, so secret-name checks inspect the caller's spelling too.
+    fn resolve_raw_under_root(&self, path: &str) -> std::path::PathBuf {
+        let p = std::path::PathBuf::from(path);
+        if p.is_absolute() { p } else { self.config.abs_codebase_path().join(p) }
+    }
+
     /// Resolve a tool's `path` argument to an absolute path under the codebase
     /// root, mirroring how `invoke_tool` anchors relative paths, so the
     /// verify-gate tracks and runs files by an unambiguous absolute path.
     fn resolve_under_root(&self, path: &str) -> std::path::PathBuf {
-        let p = std::path::PathBuf::from(path);
-        let absolute = if p.is_absolute() { p } else { self.config.abs_codebase_path().join(p) };
+        let absolute = self.resolve_raw_under_root(path);
         std::fs::canonicalize(&absolute).unwrap_or(absolute)
     }
 
@@ -1218,15 +1238,17 @@ impl Agent {
         }
     }
 
-    /// Normalize paths, enforce confinement, and execute a tool.
-    async fn invoke_tool(
-        &mut self,
+    /// Enforce session policy (`--no-shell`, `--confine`, secret-path guard)
+    /// and normalize `path`/`cwd` arguments against the codebase root.
+    fn prepare_tool_args(
+        &self,
         tool_name: &str,
-        args: HashMap<String, Value>,
-    ) -> Result<String> {
+        mut args: HashMap<String, Value>,
+    ) -> Result<HashMap<String, Value>> {
         // Block the shell / freeform git when they are disabled. Returned as an
         // error so the model sees it and can pick another approach.
-        if !self.allow_shell && (tool_name == "bash" || tool_name.starts_with("git") || tool_name == "smoke_run")
+        if !self.allow_shell
+            && (tool_name == "bash" || tool_name.starts_with("git") || tool_name == "smoke_run")
         {
             return Err(anyhow::anyhow!(
                 "'{}' is disabled in this session (--no-shell)",
@@ -1237,7 +1259,6 @@ impl Agent {
         if self.confine && tool_name == "search_docs" {
             anyhow::bail!("search_docs is disabled under --confine");
         }
-        let mut args = args;
         let root = self.config.codebase_path.clone();
 
         // Resolve the `path` argument against the codebase root. Under
@@ -1245,14 +1266,23 @@ impl Agent {
         // otherwise a relative path is just joined for convenience.
         if let Some(path_str) = args.get("path").and_then(|v| v.as_str()) {
             let path = std::path::PathBuf::from(path_str);
+            let raw_abs = if path.is_absolute() {
+                path.clone()
+            } else {
+                root.join(&path)
+            };
             let resolved = if self.confine {
                 crate::sandbox::confine(&root, &path)
                     .with_context(|| format!("{} blocked", tool_name))?
-            } else if path.is_absolute() {
-                path
             } else {
-                root.join(path)
+                raw_abs.clone()
             };
+            if is_file_path_tool(tool_name)
+                && (crate::security::is_secret_path(&raw_abs)
+                    || crate::security::is_secret_path(&resolved))
+            {
+                anyhow::bail!("Access to secrets/keys is blocked");
+            }
             if let Some(s) = resolved.to_str() {
                 args.insert("path".to_string(), Value::String(s.to_string()));
             }
@@ -1266,6 +1296,23 @@ impl Agent {
         if let Some(cwd) = self.resolve_shell_cwd(tool_name, raw_cwd.as_deref())? {
             args.insert("cwd".to_string(), Value::String(cwd));
         }
+
+        Ok(args)
+    }
+
+    /// Check policy before prompting for approval so blocked calls fail
+    /// immediately without rendering a preview or reading blocked files.
+    fn check_tool_policy(&self, tool_name: &str, args: &HashMap<String, Value>) -> Result<()> {
+        self.prepare_tool_args(tool_name, args.clone()).map(|_| ())
+    }
+
+    /// Normalize paths, enforce confinement, and execute a tool.
+    async fn invoke_tool(
+        &mut self,
+        tool_name: &str,
+        args: HashMap<String, Value>,
+    ) -> Result<String> {
+        let args = self.prepare_tool_args(tool_name, args)?;
 
         // Poka-yoke: catch "run a file that doesn't exist yet" before executing,
         // and return an actionable error instead of opaque shell noise — the
@@ -1342,6 +1389,7 @@ impl Agent {
             name,
             args,
             &self.config.abs_codebase_path(),
+            self.confine,
             io::stdout().is_terminal(),
         ) {
             println!();
@@ -3174,6 +3222,220 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[tokio::test]
+    async fn policy_blocks_before_approval_prompt_for_direct_calls() {
+        let parent = fresh_temp_dir("preapproval-direct-parent");
+        let dir = parent.join("repo");
+        std::fs::create_dir_all(&dir).unwrap();
+        let outside = parent.join("outside.txt");
+        std::fs::write(&outside, "OUTSIDE_DATA\n").unwrap();
+        std::fs::write(dir.join(".env"), "SECRET=123\n").unwrap();
+        std::fs::write(dir.join("key.mistral"), "MISTRAL_SECRET\n").unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(dir.join(".env"), dir.join("alias.txt")).unwrap();
+            std::os::unix::fs::symlink(&outside, dir.join("escape.txt")).unwrap();
+        }
+
+        let mut agent = scripted_agent(dir.clone(), vec![]);
+        agent.set_auto_approve(false);
+        agent.set_allow_shell(false);
+        agent.set_confine(true);
+
+        // --no-shell must fail with policy error before reaching approve().
+        for cmd in [
+            "bash(command='echo hi')",
+            "smoke_run(command='echo hi')",
+            "git(command='status')",
+            "git_add(files='.')",
+            "git_commit(message='test')",
+        ] {
+            let err = format!("{:#}", agent.execute_command(cmd).await.unwrap_err());
+            assert!(err.contains("disabled"), "{cmd}: {err}");
+            assert!(!err.contains("declined") && !err.contains("Skipped"), "{cmd}: {err}");
+        }
+
+        // --confine escape on file tools and shell cwd must fail before approve().
+        let outside_str = outside.to_string_lossy();
+        for cmd in [
+            format!("write_file(path='{outside_str}', content='', overwrite=true)"),
+            "edit_file(path='../outside.txt', old_string='OUTSIDE', new_string='X')".to_string(),
+            "delete_file(path='../outside.txt')".to_string(),
+        ] {
+            let err = format!("{:#}", agent.execute_command(&cmd).await.unwrap_err());
+            assert!(err.contains("outside the allowed directory"), "{cmd}: {err}");
+            assert!(!err.contains("declined") && !err.contains("Skipped"), "{cmd}: {err}");
+        }
+        #[cfg(unix)]
+        {
+            let err = format!(
+                "{:#}",
+                agent
+                    .execute_command("edit_file(path='escape.txt', old_string='OUTSIDE', new_string='X')")
+                    .await
+                    .unwrap_err()
+            );
+            assert!(err.contains("outside the allowed directory"), "{err}");
+            assert!(!err.contains("declined") && !err.contains("Skipped"), "{err}");
+        }
+
+        agent.set_allow_shell(true);
+        let err = format!(
+            "{:#}",
+            agent
+                .execute_command("bash(command='ls', cwd='..')")
+                .await
+                .unwrap_err()
+        );
+        assert!(err.contains("outside the allowed directory"), "{err}");
+        assert!(!err.contains("declined") && !err.contains("Skipped"), "{err}");
+
+        // Secret targets must fail before approve() both with and without --confine.
+        for confine in [true, false] {
+            agent.set_confine(confine);
+            let mut cmds = vec![
+                "write_file(path='.env', content='', overwrite=true)",
+                "edit_file(path='key.mistral', old_string='MISTRAL', new_string='X')",
+                "delete_file(path='.env')",
+            ];
+            #[cfg(unix)]
+            cmds.push("write_file(path='alias.txt', content='', overwrite=true)");
+
+            for cmd in cmds {
+                let err = format!("{:#}", agent.execute_command(cmd).await.unwrap_err());
+                assert!(err.contains("secrets/keys is blocked"), "{cmd} (confine={confine}): {err}");
+                assert!(
+                    !err.contains("declined") && !err.contains("Skipped"),
+                    "{cmd} (confine={confine}): {err}"
+                );
+            }
+        }
+
+        // None of the blocked calls above should ever reach approve() (which would
+        // prompt on stdin and return "Skipped: user declined").
+        let _ = std::fs::remove_dir_all(&parent);
+    }
+
+    #[tokio::test]
+    async fn policy_blocks_before_approval_prompt_for_model_tool_calls() {
+        let parent = fresh_temp_dir("preapproval-model-parent");
+        let dir = parent.join("repo");
+        std::fs::create_dir_all(&dir).unwrap();
+        let outside = parent.join("outside.txt");
+        std::fs::write(&outside, "OUTSIDE_DATA\n").unwrap();
+        std::fs::write(dir.join(".env"), "SECRET=123\n").unwrap();
+        std::fs::write(dir.join("key.mistral"), "MISTRAL_SECRET\n").unwrap();
+
+        let calls = vec![
+            ToolCall {
+                id: "c1".into(),
+                name: "bash".into(),
+                arguments: json!({ "command": "echo hi" }),
+            },
+            ToolCall {
+                id: "c2".into(),
+                name: "edit_file".into(),
+                arguments: json!({ "path": "../outside.txt", "old_string": "OUTSIDE", "new_string": "X" }),
+            },
+            ToolCall {
+                id: "c3".into(),
+                name: "write_file".into(),
+                arguments: json!({ "path": ".env", "content": "", "overwrite": true }),
+            },
+            ToolCall {
+                id: "c4".into(),
+                name: "edit_file".into(),
+                arguments: json!({ "path": "key.mistral", "old_string": "MISTRAL", "new_string": "X" }),
+            },
+        ];
+
+        let mock = Arc::new(MockProvider {
+            responses: Mutex::new(VecDeque::from(vec![
+                response("", calls),
+                response("Understood.", vec![]),
+            ])),
+            seen: Mutex::new(Vec::new()),
+        });
+        let config = Config {
+            codebase_path: dir.clone(),
+            ..Config::default()
+        };
+        let mut agent = Agent::new(config, mock.clone()).unwrap();
+        agent.set_auto_approve(false);
+        agent.set_auto_save(false);
+        agent.set_allow_shell(false);
+        agent.set_confine(true);
+
+        let reply = agent.run_turn("try blocked tools").await.unwrap();
+        assert_eq!(reply, "Understood.");
+
+        let seen = mock.seen.lock().unwrap();
+        let results: HashMap<String, String> = seen[1]
+            .iter()
+            .filter(|m| m.role == "tool")
+            .filter_map(|m| Some((m.tool_call_id.clone()?, m.content.clone())))
+            .collect();
+
+        assert!(results["c1"].contains("disabled") && !results["c1"].contains("User declined"), "c1: {}", results["c1"]);
+        assert!(
+            results["c2"].contains("outside the allowed directory") && !results["c2"].contains("User declined"),
+            "c2: {}",
+            results["c2"]
+        );
+        assert!(
+            results["c3"].contains("secrets/keys is blocked") && !results["c3"].contains("User declined"),
+            "c3: {}",
+            results["c3"]
+        );
+        assert!(
+            results["c4"].contains("secrets/keys is blocked") && !results["c4"].contains("User declined"),
+            "c4: {}",
+            results["c4"]
+        );
+
+        let _ = std::fs::remove_dir_all(&parent);
+    }
+
+    #[test]
+    fn receipt_probe_skips_secret_and_out_of_root_files() {
+        let parent = fresh_temp_dir("probe-policy-parent");
+        let dir = parent.join("repo");
+        std::fs::create_dir_all(&dir).unwrap();
+        let outside = parent.join("outside.txt");
+        std::fs::write(&outside, "OUTSIDE_DATA\n").unwrap();
+        std::fs::write(dir.join(".env"), "SECRET=123\n").unwrap();
+        std::fs::write(dir.join("key.mistral"), "MISTRAL_SECRET\n").unwrap();
+        std::fs::write(dir.join("ok.txt"), "hello\n").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(dir.join(".env"), dir.join("alias.txt")).unwrap();
+
+        let mut agent = agent_rooted_at(dir.clone(), true);
+
+        assert!(matches!(
+            agent.receipt_probe("write_file", &json!({ "path": ".env" })),
+            super::ReceiptProbe::None
+        ));
+        assert!(matches!(
+            agent.receipt_probe("edit_file", &json!({ "path": "key.mistral" })),
+            super::ReceiptProbe::None
+        ));
+        #[cfg(unix)]
+        assert!(matches!(
+            agent.receipt_probe("delete_file", &json!({ "path": "alias.txt" })),
+            super::ReceiptProbe::None
+        ));
+        assert!(matches!(
+            agent.receipt_probe("edit_file", &json!({ "path": "../outside.txt" })),
+            super::ReceiptProbe::None
+        ));
+        assert!(matches!(
+            agent.receipt_probe("write_file", &json!({ "path": "ok.txt" })),
+            super::ReceiptProbe::File { before: Some(ref s), .. } if s == "hello\n"
+        ));
+
+        let _ = std::fs::remove_dir_all(&parent);
+    }
 }
 
 /// Result of the verify-gate when the model tries to finish a turn.
@@ -3312,6 +3574,14 @@ fn unverified_reason(note: &str) -> &str {
 fn tool_succeeded(result: &str) -> bool {
     !(result.starts_with("Error") || result.starts_with("Blocked:")
         || result.starts_with("User declined") || result.starts_with("Skipped:"))
+}
+
+/// File/directory tools whose `path` argument is subject to secret-path guards.
+fn is_file_path_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "read_file" | "write_file" | "edit_file" | "delete_file" | "list_files" | "grep"
+    )
 }
 
 /// Tools whose changes are found by snapshot diffing rather than by path.

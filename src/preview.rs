@@ -22,12 +22,19 @@ const CONTEXT_RADIUS: usize = 3;
 
 /// Build the preview for a destructive tool call, or `None` for tools that
 /// have nothing useful to show. `root` anchors relative paths the same way the
-/// agent does; `color` enables ANSI colouring of diff lines.
-pub fn render(name: &str, args: &HashMap<String, Value>, root: &Path, color: bool) -> Option<String> {
+/// agent does; `confine` enforces `--confine` path boundaries before reading
+/// any file; `color` enables ANSI colouring of diff lines.
+pub fn render(
+    name: &str,
+    args: &HashMap<String, Value>,
+    root: &Path,
+    confine: bool,
+    color: bool,
+) -> Option<String> {
     let text = match name {
-        "write_file" => preview_write(args, root)?,
-        "edit_file" => preview_edit(args, root)?,
-        "delete_file" => preview_delete(args, root)?,
+        "write_file" => preview_write(args, root, confine)?,
+        "edit_file" => preview_edit(args, root, confine)?,
+        "delete_file" => preview_delete(args, root, confine)?,
         "bash" | "smoke_run" => preview_command(args, "command")?,
         "git" => preview_command(args, "command").map(|c| c.replacen("$ ", "$ git ", 1))?,
         "git_commit" => {
@@ -40,11 +47,38 @@ pub fn render(name: &str, args: &HashMap<String, Value>, root: &Path, color: boo
     Some(colorize(&truncate(&text), color))
 }
 
-fn preview_write(args: &HashMap<String, Value>, root: &Path) -> Option<String> {
+/// Resolve a file-tool path for previewing, refusing out-of-root paths under
+/// `confine` and credential/secret paths so preview never reads or leaks them.
+fn resolve_for_preview(root: &Path, path: &str, confine: bool) -> Result<PathBuf, String> {
+    let raw_abs = resolve(root, path);
+    let label = safe_label(root, &raw_abs);
+    let abs = if confine {
+        match crate::sandbox::confine(root, Path::new(path)) {
+            Ok(resolved) => resolved,
+            Err(_) => {
+                return Err(format!(
+                    "{}: path is outside the allowed directory (blocked).",
+                    label
+                ));
+            }
+        }
+    } else {
+        raw_abs.clone()
+    };
+    if crate::security::is_secret_path(&raw_abs) || crate::security::is_secret_path(&abs) {
+        return Err(format!("{}: access to secrets/keys is blocked.", label));
+    }
+    Ok(abs)
+}
+
+fn preview_write(args: &HashMap<String, Value>, root: &Path, confine: bool) -> Option<String> {
     let path = str_arg(args, "path")?;
     let content = str_arg(args, "content")?;
     let overwrite = args.get("overwrite").and_then(Value::as_bool).unwrap_or(false);
-    let abs = resolve(root, path);
+    let abs = match resolve_for_preview(root, path, confine) {
+        Ok(p) => p,
+        Err(notice) => return Some(notice),
+    };
     let label = display(root, &abs);
     match std::fs::read_to_string(&abs) {
         Ok(current) if !overwrite => Some(format!(
@@ -62,12 +96,15 @@ fn preview_write(args: &HashMap<String, Value>, root: &Path) -> Option<String> {
     }
 }
 
-fn preview_edit(args: &HashMap<String, Value>, root: &Path) -> Option<String> {
+fn preview_edit(args: &HashMap<String, Value>, root: &Path, confine: bool) -> Option<String> {
     let path = str_arg(args, "path")?;
     let old = str_arg(args, "old_string")?;
     let new = str_arg(args, "new_string")?;
     let replace_all = args.get("replace_all").and_then(Value::as_bool).unwrap_or(false);
-    let abs = resolve(root, path);
+    let abs = match resolve_for_preview(root, path, confine) {
+        Ok(p) => p,
+        Err(notice) => return Some(notice),
+    };
     let label = display(root, &abs);
     let Ok(current) = std::fs::read_to_string(&abs) else {
         return Some(format!("{} not found: the call will fail.", label));
@@ -94,9 +131,12 @@ fn preview_edit(args: &HashMap<String, Value>, root: &Path) -> Option<String> {
     Some(format!("{}\n{}", header, unified(&current, &updated, &label)))
 }
 
-fn preview_delete(args: &HashMap<String, Value>, root: &Path) -> Option<String> {
+fn preview_delete(args: &HashMap<String, Value>, root: &Path, confine: bool) -> Option<String> {
     let path = str_arg(args, "path")?;
-    let abs = resolve(root, path);
+    let abs = match resolve_for_preview(root, path, confine) {
+        Ok(p) => p,
+        Err(notice) => return Some(notice),
+    };
     let label = display(root, &abs);
     Some(match std::fs::read_to_string(&abs) {
         Ok(current) => {
@@ -138,6 +178,16 @@ fn str_arg<'a>(args: &'a HashMap<String, Value>, key: &str) -> Option<&'a str> {
 fn resolve(root: &Path, path: &str) -> PathBuf {
     let p = PathBuf::from(path);
     if p.is_absolute() { p } else { root.join(p) }
+}
+
+/// Format a blocked path without touching the filesystem (no canonicalize),
+/// so refusal notices never follow symlinks or disclose external targets.
+fn safe_label(root: &Path, raw_abs: &Path) -> String {
+    let shown = raw_abs
+        .strip_prefix(root)
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|_| raw_abs.to_path_buf());
+    shown.to_string_lossy().replace('\\', "/")
 }
 
 /// Show paths relative to the root when they are inside it.
@@ -215,7 +265,7 @@ mod tests {
     #[test]
     fn write_new_file_lists_content_as_additions() {
         let root = temp_root("new");
-        let p = render("write_file", &args(&[("path", json!("a.py")), ("content", json!("x = 1\nprint(x)\n"))]), &root, false).unwrap();
+        let p = render("write_file", &args(&[("path", json!("a.py")), ("content", json!("x = 1\nprint(x)\n"))]), &root, false, false).unwrap();
         assert!(p.starts_with("new file a.py (2 lines)\n"), "{p}");
         assert!(p.contains("+x = 1\n+print(x)\n"), "{p}");
     }
@@ -224,7 +274,7 @@ mod tests {
     fn write_existing_without_overwrite_warns_the_call_will_fail() {
         let root = temp_root("exists");
         std::fs::write(root.join("a.txt"), "old\n").unwrap();
-        let p = render("write_file", &args(&[("path", json!("a.txt")), ("content", json!("new\n"))]), &root, false).unwrap();
+        let p = render("write_file", &args(&[("path", json!("a.txt")), ("content", json!("new\n"))]), &root, false, false).unwrap();
         assert!(p.contains("overwrite is not set: the call will fail"), "{p}");
     }
 
@@ -236,6 +286,7 @@ mod tests {
             "write_file",
             &args(&[("path", json!("a.txt")), ("content", json!("one\n2\nthree\n")), ("overwrite", json!(true))]),
             &root,
+            false,
             false,
         )
         .unwrap();
@@ -252,6 +303,7 @@ mod tests {
             &args(&[("path", json!("src.rs")), ("old_string", json!("fn b() {}")), ("new_string", json!("fn b() { todo!() }"))]),
             &root,
             false,
+            false,
         )
         .unwrap();
         assert!(p.starts_with("edit src.rs\n"), "{p}");
@@ -263,19 +315,20 @@ mod tests {
     fn edit_reports_missing_and_ambiguous_matches() {
         let root = temp_root("edit-fail");
         std::fs::write(root.join("x.txt"), "dup\ndup\n").unwrap();
-        let missing = render("edit_file", &args(&[("path", json!("x.txt")), ("old_string", json!("nope")), ("new_string", json!("y"))]), &root, false).unwrap();
+        let missing = render("edit_file", &args(&[("path", json!("x.txt")), ("old_string", json!("nope")), ("new_string", json!("y"))]), &root, false, false).unwrap();
         assert!(missing.contains("old_string not found"), "{missing}");
-        let ambiguous = render("edit_file", &args(&[("path", json!("x.txt")), ("old_string", json!("dup")), ("new_string", json!("y"))]), &root, false).unwrap();
+        let ambiguous = render("edit_file", &args(&[("path", json!("x.txt")), ("old_string", json!("dup")), ("new_string", json!("y"))]), &root, false, false).unwrap();
         assert!(ambiguous.contains("matches 2 places"), "{ambiguous}");
         let all = render(
             "edit_file",
             &args(&[("path", json!("x.txt")), ("old_string", json!("dup")), ("new_string", json!("y")), ("replace_all", json!(true))]),
             &root,
             false,
+            false,
         )
         .unwrap();
         assert!(all.starts_with("edit x.txt (2 replacements)\n"), "{all}");
-        let absent = render("edit_file", &args(&[("path", json!("gone.txt")), ("old_string", json!("a")), ("new_string", json!("b"))]), &root, false).unwrap();
+        let absent = render("edit_file", &args(&[("path", json!("gone.txt")), ("old_string", json!("a")), ("new_string", json!("b"))]), &root, false, false).unwrap();
         assert!(absent.contains("not found: the call will fail"), "{absent}");
     }
 
@@ -283,9 +336,9 @@ mod tests {
     fn delete_reports_line_count_or_absence() {
         let root = temp_root("delete");
         std::fs::write(root.join("d.txt"), "1\n2\n3\n").unwrap();
-        let p = render("delete_file", &args(&[("path", json!("d.txt"))]), &root, false).unwrap();
+        let p = render("delete_file", &args(&[("path", json!("d.txt"))]), &root, false, false).unwrap();
         assert_eq!(p, "delete d.txt (3 lines)");
-        let gone = render("delete_file", &args(&[("path", json!("none.txt"))]), &root, false).unwrap();
+        let gone = render("delete_file", &args(&[("path", json!("none.txt"))]), &root, false, false).unwrap();
         assert!(gone.contains("not found"), "{gone}");
     }
 
@@ -293,9 +346,9 @@ mod tests {
     fn shell_commands_are_shown_in_full_with_cwd() {
         let root = temp_root("shell");
         let long = "x".repeat(200);
-        let p = render("bash", &args(&[("command", json!(long.clone())), ("cwd", json!("sub"))]), &root, false).unwrap();
+        let p = render("bash", &args(&[("command", json!(long.clone())), ("cwd", json!("sub"))]), &root, false, false).unwrap();
         assert_eq!(p, format!("$ {}\n(in sub)", long));
-        let g = render("git", &args(&[("command", json!("push --force origin main"))]), &root, false).unwrap();
+        let g = render("git", &args(&[("command", json!("push --force origin main"))]), &root, false, false).unwrap();
         assert_eq!(g, "$ git push --force origin main");
     }
 
@@ -303,7 +356,7 @@ mod tests {
     fn long_previews_are_truncated_with_a_count() {
         let root = temp_root("long");
         let content: String = (0..100).map(|i| format!("line {}\n", i)).collect();
-        let p = render("write_file", &args(&[("path", json!("big.txt")), ("content", json!(content))]), &root, false).unwrap();
+        let p = render("write_file", &args(&[("path", json!("big.txt")), ("content", json!(content))]), &root, false, false).unwrap();
         assert_eq!(p.lines().count(), MAX_PREVIEW_LINES + 1);
         assert!(p.ends_with("… (41 more lines)\n"), "{p}");
     }
@@ -311,7 +364,7 @@ mod tests {
     #[test]
     fn unknown_tools_have_no_preview() {
         let root = temp_root("none");
-        assert!(render("read_file", &args(&[("path", json!("a"))]), &root, false).is_none());
+        assert!(render("read_file", &args(&[("path", json!("a"))]), &root, false, false).is_none());
     }
 
     #[test]
@@ -323,11 +376,144 @@ mod tests {
             "write_file",
             &args(&[("path", json!("c.txt")), ("content", json!("b\n")), ("overwrite", json!(true))]),
             &root,
+            false,
             true,
         )
         .unwrap();
         colored::control::unset_override();
         assert!(p.contains("\x1b[32m+b"), "green addition: {p:?}");
         assert!(p.contains("\x1b[31m-a"), "red removal: {p:?}");
+    }
+
+    #[test]
+    fn secret_files_are_not_read_or_leaked_in_previews() {
+        let root = temp_root("secrets");
+        std::fs::write(root.join(".env"), "API_KEY=SUPER_SECRET_ENV_VALUE\nOTHER=2\n").unwrap();
+        std::fs::write(root.join("key.mistral"), "SUPER_SECRET_KEY_VALUE\n").unwrap();
+        std::fs::write(root.join(".env.example"), "API_KEY=placeholder\n").unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(root.join(".env"), root.join("alias.txt")).unwrap();
+            std::os::unix::fs::symlink(root.join("key.openai"), root.join("dangling.txt")).unwrap();
+        }
+
+        let mut targets = vec![".env", "key.mistral"];
+        #[cfg(unix)]
+        {
+            targets.push("alias.txt");
+            targets.push("dangling.txt");
+        }
+
+        for target in targets {
+            for confine in [false, true] {
+                let w = render(
+                    "write_file",
+                    &args(&[("path", json!(target)), ("content", json!("")), ("overwrite", json!(true))]),
+                    &root,
+                    confine,
+                    false,
+                )
+                .unwrap();
+                let e = render(
+                    "edit_file",
+                    &args(&[("path", json!(target)), ("old_string", json!("API_KEY")), ("new_string", json!("X"))]),
+                    &root,
+                    confine,
+                    false,
+                )
+                .unwrap();
+                let d = render("delete_file", &args(&[("path", json!(target))]), &root, confine, false).unwrap();
+
+                for (op, out) in [("write", w), ("edit", e), ("delete", d)] {
+                    assert!(
+                        out.contains("blocked"),
+                        "{op}({target}, confine={confine}) should be blocked: {out}"
+                    );
+                    assert!(
+                        !out.contains("SUPER_SECRET") && !out.contains("2 lines") && !out.contains("1 line"),
+                        "{op}({target}, confine={confine}) leaked secret content or line count: {out}"
+                    );
+                }
+            }
+        }
+
+        // Safe template files remain previewable.
+        let ok = render(
+            "edit_file",
+            &args(&[("path", json!(".env.example")), ("old_string", json!("placeholder")), ("new_string", json!("demo"))]),
+            &root,
+            true,
+            false,
+        )
+        .unwrap();
+        assert!(ok.contains("-API_KEY=placeholder\n+API_KEY=demo\n"), "{ok}");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn confined_previews_refuse_paths_outside_root() {
+        let parent = temp_root("confine-parent");
+        let root = parent.join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        let outside = parent.join("outside.txt");
+        std::fs::write(&outside, "OUTSIDE_CONFIDENTIAL_CONTENT\nline2\n").unwrap();
+        std::fs::write(root.join("inside.txt"), "safe\n").unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside, root.join("escape.txt")).unwrap();
+            std::os::unix::fs::symlink(&parent, root.join("escape_dir")).unwrap();
+        }
+
+        let mut escaped = vec![
+            outside.to_string_lossy().into_owned(),
+            "../outside.txt".to_string(),
+        ];
+        #[cfg(unix)]
+        {
+            escaped.push("escape.txt".to_string());
+            escaped.push("escape_dir/outside.txt".to_string());
+        }
+
+        for target in &escaped {
+            let w = render(
+                "write_file",
+                &args(&[("path", json!(target)), ("content", json!("")), ("overwrite", json!(true))]),
+                &root,
+                true,
+                false,
+            )
+            .unwrap();
+            let e = render(
+                "edit_file",
+                &args(&[("path", json!(target)), ("old_string", json!("OUTSIDE")), ("new_string", json!("X"))]),
+                &root,
+                true,
+                false,
+            )
+            .unwrap();
+            let d = render("delete_file", &args(&[("path", json!(target))]), &root, true, false).unwrap();
+
+            for (op, out) in [("write", w), ("edit", e), ("delete", d)] {
+                assert!(out.contains("blocked"), "{op}({target}) should be blocked: {out}");
+                assert!(
+                    !out.contains("OUTSIDE_CONFIDENTIAL_CONTENT") && !out.contains("2 lines"),
+                    "{op}({target}) leaked outside file data: {out}"
+                );
+            }
+        }
+
+        // In-root files still preview normally under confinement.
+        let inside = render(
+            "edit_file",
+            &args(&[("path", json!("inside.txt")), ("old_string", json!("safe")), ("new_string", json!("updated"))]),
+            &root,
+            true,
+            false,
+        )
+        .unwrap();
+        assert!(inside.contains("-safe\n+updated\n"), "{inside}");
+
+        let _ = std::fs::remove_dir_all(&parent);
     }
 }
