@@ -301,8 +301,15 @@ impl RequestBuilder {
         self
     }
 
+    /// Append messages to the request, preserving any messages already added
+    /// (such as a leading system prompt from [`Self::add_system_message`]).
+    /// If the builder already has a system message, any system messages in
+    /// `messages` are skipped to avoid duplicate system prompts.
     pub fn with_messages(mut self, messages: Vec<Message>) -> Self {
-        self.request.messages = messages;
+        let has_system = self.request.messages.iter().any(|m| m.role == "system");
+        self.request
+            .messages
+            .extend(messages.into_iter().filter(|m| !(has_system && m.role == "system")));
         self
     }
 
@@ -336,5 +343,72 @@ impl RequestBuilder {
 impl Default for RequestBuilder {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Message, RequestBuilder};
+
+    #[test]
+    fn request_builder_preserves_system_message_before_conversation_messages() {
+        let history = vec![
+            Message::new("user", "first question"),
+            Message::new("assistant", "first answer"),
+            Message::new("user", "follow-up"),
+        ];
+
+        let req = RequestBuilder::new()
+            .add_system_message("You are Cricket.")
+            .with_messages(history)
+            .build();
+
+        assert_eq!(req.messages.len(), 4);
+        assert_eq!(req.messages[0].role, "system");
+        assert_eq!(req.messages[0].content, "You are Cricket.");
+        assert_eq!(req.messages[1].role, "user");
+        assert_eq!(req.messages[1].content, "first question");
+        assert_eq!(req.messages[2].role, "assistant");
+        assert_eq!(req.messages[2].content, "first answer");
+        assert_eq!(req.messages[3].role, "user");
+        assert_eq!(req.messages[3].content, "follow-up");
+    }
+
+    #[test]
+    fn request_builder_skips_duplicate_system_messages_from_conversation() {
+        let history = vec![
+            Message::new("system", "stale system prompt"),
+            Message::new("user", "hello"),
+            Message::new("assistant", "hi"),
+        ];
+
+        let req = RequestBuilder::new()
+            .add_system_message("fresh system prompt")
+            .with_messages(history)
+            .build();
+
+        assert_eq!(req.messages.len(), 3);
+        assert_eq!(req.messages[0].role, "system");
+        assert_eq!(req.messages[0].content, "fresh system prompt");
+        assert_eq!(req.messages[1].role, "user");
+        assert_eq!(req.messages[1].content, "hello");
+        assert_eq!(req.messages[2].role, "assistant");
+        assert_eq!(req.messages[2].content, "hi");
+    }
+
+    #[test]
+    fn request_builder_with_messages_keeps_system_message_when_none_added_yet() {
+        let history = vec![
+            Message::new("system", "only system prompt"),
+            Message::new("user", "hello"),
+        ];
+
+        let req = RequestBuilder::new().with_messages(history).build();
+
+        assert_eq!(req.messages.len(), 2);
+        assert_eq!(req.messages[0].role, "system");
+        assert_eq!(req.messages[0].content, "only system prompt");
+        assert_eq!(req.messages[1].role, "user");
+        assert_eq!(req.messages[1].content, "hello");
     }
 }

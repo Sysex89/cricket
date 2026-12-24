@@ -3049,6 +3049,131 @@ mod tests {
         assert_eq!(receipt.status, ReceiptStatus::Verified, "{receipt:?}");
         assert_eq!(receipt.checks.len(), 1);
     }
+
+    #[tokio::test]
+    async fn run_turn_sends_system_prompt_first_with_identity_and_agents_md() {
+        let dir = fresh_temp_dir("sysprompt-agents");
+        let instructions = "AGENTS-MARKER: always run cargo test before finishing.";
+        std::fs::write(dir.join("AGENTS.md"), instructions).unwrap();
+
+        let mock = Arc::new(MockProvider {
+            responses: Mutex::new(VecDeque::from(vec![
+                response("First reply.", vec![]),
+                response("Second reply.", vec![]),
+            ])),
+            seen: Mutex::new(Vec::new()),
+        });
+        let config = Config {
+            codebase_path: dir.clone(),
+            ..Config::default()
+        };
+        let mut agent = Agent::new(config, mock.clone()).unwrap();
+        agent.set_auto_save(false);
+
+        // Seed a stale system message in conversation history to confirm
+        // run_turn still sends only the single freshly-built system prompt.
+        agent
+            .conversation
+            .set_messages(vec![Message::new("system", "STALE SYSTEM PROMPT")]);
+
+        let reply = agent.run_turn("explain this repo").await.unwrap();
+        assert_eq!(reply, "First reply.");
+
+        let seen = mock.seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        let msgs = &seen[0];
+        assert_eq!(msgs.len(), 2, "expected [system, user], got: {msgs:?}");
+        assert_eq!(msgs[0].role, "system");
+        assert!(
+            msgs[0].content.contains("You are Cricket"),
+            "system prompt missing identity: {}",
+            msgs[0].content
+        );
+        assert!(
+            msgs[0].content.contains(instructions),
+            "system prompt missing AGENTS.md instructions: {}",
+            msgs[0].content
+        );
+        assert!(
+            !msgs[0].content.contains(super::PLAN_MODE_SUFFIX),
+            "non-plan turn should not include PLAN_MODE_SUFFIX"
+        );
+        assert!(
+            !msgs[0].content.contains("STALE SYSTEM PROMPT"),
+            "stale system prompt should not be used"
+        );
+        assert_eq!(
+            msgs.iter().filter(|m| m.role == "system").count(),
+            1,
+            "must not send duplicate system messages"
+        );
+        assert_eq!(msgs[1].role, "user");
+        assert_eq!(msgs[1].content, "explain this repo");
+        drop(seen);
+
+        // Verify a follow-up turn still leads with the system prompt.
+        let reply2 = agent.run_turn("and tests?").await.unwrap();
+        assert_eq!(reply2, "Second reply.");
+        let seen = mock.seen.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[1][0].role, "system");
+        assert_eq!(seen[1].iter().filter(|m| m.role == "system").count(), 1);
+        assert_eq!(seen[1][1].role, "user");
+        assert_eq!(seen[1][1].content, "explain this repo");
+        assert_eq!(seen[1][2].role, "assistant");
+        assert_eq!(seen[1][2].content, "First reply.");
+        assert_eq!(seen[1][3].role, "user");
+        assert_eq!(seen[1][3].content, "and tests?");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn run_turn_in_plan_mode_sends_plan_mode_suffix_and_cricket_md() {
+        let dir = fresh_temp_dir("sysprompt-plan");
+        let instructions = "CRICKET-MARKER: prefer small focused modules.";
+        std::fs::write(dir.join("CRICKET.md"), instructions).unwrap();
+
+        let mock = Arc::new(MockProvider {
+            responses: Mutex::new(VecDeque::from(vec![response("1. Inspect\n2. Edit", vec![])])),
+            seen: Mutex::new(Vec::new()),
+        });
+        let config = Config {
+            codebase_path: dir.clone(),
+            ..Config::default()
+        };
+        let mut agent = Agent::new(config, mock.clone()).unwrap();
+        agent.set_auto_save(false);
+        agent.set_plan_mode(true);
+
+        let reply = agent.run_turn("plan the refactor").await.unwrap();
+        assert_eq!(reply, "1. Inspect\n2. Edit");
+
+        let seen = mock.seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        let msgs = &seen[0];
+        assert_eq!(msgs[0].role, "system");
+        assert!(
+            msgs[0].content.contains("You are Cricket"),
+            "system prompt missing identity: {}",
+            msgs[0].content
+        );
+        assert!(
+            msgs[0].content.contains(instructions),
+            "system prompt missing CRICKET.md instructions: {}",
+            msgs[0].content
+        );
+        assert!(
+            msgs[0].content.contains(super::PLAN_MODE_SUFFIX),
+            "plan mode system prompt missing PLAN_MODE_SUFFIX: {}",
+            msgs[0].content
+        );
+        assert_eq!(msgs.iter().filter(|m| m.role == "system").count(), 1);
+        assert_eq!(msgs[1].role, "user");
+        assert_eq!(msgs[1].content, "plan the refactor");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 /// Result of the verify-gate when the model tries to finish a turn.
