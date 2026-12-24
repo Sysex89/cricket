@@ -160,33 +160,32 @@ pub fn truncate_output(text: &str, max_chars: usize) -> String {
 
 /// Parse a tool call from a string like "read_file(path='src/main.rs', limit=100)"
 pub fn parse_tool_call(input: &str) -> Option<(String, HashMap<String, Value>)> {
-    // Try to parse as function call
     let input = input.trim();
-
-    // Find opening parenthesis
-    if let Some(open_idx) = input.find('(') {
-        let name = &input[..open_idx].trim();
-        let args_str = &input[open_idx + 1..input.rfind(')')?];
-
-        let mut args = HashMap::new();
-
-        // Parse key=value pairs separated by commas
-        for pair in args_str.split(',') {
-            let pair = pair.trim();
-            if let Some(eq_idx) = pair.find('=') {
-                let key = pair[..eq_idx].trim().to_string();
-                let value_str = pair[eq_idx + 1..].trim();
-
-                // Parse the value
-                let value = parse_value(value_str);
-                args.insert(key, value);
-            }
-        }
-
-        return Some((name.to_string(), args));
+    let body = input.strip_suffix(')')?;
+    let (name, args_str) = body.split_once('(')?;
+    if !is_valid_tool_name(name) {
+        return None;
     }
 
-    None
+    let mut args = HashMap::new();
+
+    // Parse key=value pairs separated by commas
+    for pair in args_str.split(',') {
+        let pair = pair.trim();
+        if let Some((key, value_str)) = pair.split_once('=') {
+            let key = key.trim().to_string();
+            let value = parse_value(value_str.trim());
+            args.insert(key, value);
+        }
+    }
+
+    Some((name.to_string(), args))
+}
+
+fn is_valid_tool_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    matches!(chars.next(), Some(c) if c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
 /// Parse a value string into a JSON Value
@@ -194,8 +193,12 @@ fn parse_value(s: &str) -> Value {
     let s = s.trim();
 
     // Remove surrounding quotes if present
-    if s.starts_with('"') && s.ends_with('"') || s.starts_with('\'') && s.ends_with('\'') {
-        return Value::String(s[1..s.len() - 1].to_string());
+    if let Some(inner) = s
+        .strip_prefix('"')
+        .and_then(|rest| rest.strip_suffix('"'))
+        .or_else(|| s.strip_prefix('\'').and_then(|rest| rest.strip_suffix('\'')))
+    {
+        return Value::String(inner.to_string());
     }
 
     // Try to parse as boolean
@@ -236,6 +239,76 @@ mod tests {
     fn test_parse_tool_call_with_quotes() {
         let result = parse_tool_call(r#"grep(pattern="TODO", path="src/")"#);
         assert!(result.is_some());
+    }
+
+    #[test]
+    fn test_parse_tool_call_valid_forms() {
+        let (name, args) = parse_tool_call("checkpoint_probe()").unwrap();
+        assert_eq!(name, "checkpoint_probe");
+        assert!(args.is_empty());
+
+        let (name, args) =
+            parse_tool_call(r#"bash(command="printf 'if true\n' > broken.sh")"#).unwrap();
+        assert_eq!(name, "bash");
+        assert_eq!(
+            args.get("command"),
+            Some(&Value::String(r"printf 'if true\n' > broken.sh".to_string()))
+        );
+
+        let (name, args) = parse_tool_call("  list_files(path='.', recursive=true)  ").unwrap();
+        assert_eq!(name, "list_files");
+        assert_eq!(args.get("path"), Some(&Value::String(".".to_string())));
+        assert_eq!(args.get("recursive"), Some(&Value::Bool(true)));
+    }
+
+    #[test]
+    fn test_parse_tool_call_rejects_inverted_parens_without_panicking() {
+        for input in [
+            "1) explain fn main(",
+            ":) check foo(",
+            ")(",
+            "a)(b",
+            "read_file)",
+            "read_file(",
+        ] {
+            assert_eq!(parse_tool_call(input), None, "expected None for {input:?}");
+        }
+    }
+
+    #[test]
+    fn test_parse_tool_call_rejects_non_call_prose() {
+        for input in [
+            r#"why does foo(x=") crash?"#,
+            "read_file(path='src/main.rs') fails on binary files",
+            "explain read_file(path='src/main.rs')",
+            "bash (help)",
+            "()",
+            "123(x=1)",
+        ] {
+            assert_eq!(parse_tool_call(input), None, "expected None for {input:?}");
+        }
+    }
+
+    #[test]
+    fn test_parse_tool_call_single_quote_values_do_not_panic() {
+        let (name, args) = parse_tool_call(r#"foo(x=")"#).unwrap();
+        assert_eq!(name, "foo");
+        assert_eq!(args.get("x"), Some(&Value::String("\"".to_string())));
+
+        let (name, args) = parse_tool_call("foo(x=')").unwrap();
+        assert_eq!(name, "foo");
+        assert_eq!(args.get("x"), Some(&Value::String("'".to_string())));
+    }
+
+    #[test]
+    fn test_parse_value_single_and_empty_quotes() {
+        assert_eq!(parse_value("\""), Value::String("\"".to_string()));
+        assert_eq!(parse_value("'"), Value::String("'".to_string()));
+        assert_eq!(parse_value("\"\""), Value::String(String::new()));
+        assert_eq!(parse_value("''"), Value::String(String::new()));
+        assert_eq!(parse_value("\"'"), Value::String("\"'".to_string()));
+        assert_eq!(parse_value("  \"hello\"  "), Value::String("hello".to_string()));
+        assert_eq!(parse_value("  'hello'  "), Value::String("hello".to_string()));
     }
 
     #[test]
