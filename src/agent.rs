@@ -1095,8 +1095,13 @@ impl Agent {
             return Some(("make".to_string(), 180, VerifyKind::Check));
         }
 
-        // 3. Per-file checker for the most recently written file that has one.
-        pending.iter().rev().find_map(|p| per_file_verifier(p))
+        // 3. Per-file checker for the most recently written existing file that has one.
+        // Deleted files cannot be passed to a per-file interpreter or syntax checker.
+        pending
+            .iter()
+            .rev()
+            .filter(|p| p.is_file())
+            .find_map(|p| per_file_verifier(p))
     }
 
     /// The verify-before-done gate. Called when the model produces a final
@@ -1179,10 +1184,11 @@ impl Agent {
                     return GateOutcome::Accept(Some(unverified_note("source files could not be inspected")));
                 }
             };
-            let mut result = match self.invoke_tool(tool, args).await {
-                Ok(text) => text,
-                Err(e) => format!("Error: {:#}", e),
+            let (exec_ok, mut result) = match self.invoke_tool(tool, args).await {
+                Ok(text) => (true, text),
+                Err(e) => (false, format!("Error: {:#}", e)),
             };
+            let mut snapshot_ok = true;
             match source_snapshot(&self.config.abs_codebase_path()) {
                 Ok(after) if after != before => {
                     let changes = shell_changes(&relative_snapshot(&root, before.clone()), &relative_snapshot(&root, after));
@@ -1190,25 +1196,33 @@ impl Agent {
                     self.refresh_verification();
                     *pending = self.pending_verification();
                     result = "Error: the verifier changed source files; rerun against the final contents".into();
+                    snapshot_ok = false;
                 }
                 Err(_) => {
                     self.session.verification.as_mut().unwrap().scan_incomplete = true;
                     self.recovery_ready = false;
                     result = "Error: source files could not be inspected after verification".into();
+                    snapshot_ok = false;
                 }
                 _ => {}
             }
             let dur = timer.elapsed_ms();
             let safe_command = crate::security::redact(&command, self.config.api_key.as_deref());
             info!("verify-gate ran `{}`", safe_command);
+            let passed = exec_ok
+                && snapshot_ok
+                && match kind {
+                    VerifyKind::Check => true,
+                    VerifyKind::Run => verifier_passed(VerifyKind::Run, &result),
+                };
             let check = Check {
                 command: self.receipt_text(&command),
                 origin: CheckOrigin::Gate,
-                passed: verifier_passed(kind, &result),
+                passed,
                 duration_ms: dur,
             };
             self.with_receipt(|r| r.record_check(check));
-            if verifier_passed(kind, &result) {
+            if passed {
                 self.gate_failure = None;
                 pending.retain(|path| !covered.contains(path));
                 self.set_pending_verification(pending);
@@ -2182,19 +2196,28 @@ mod tests {
     #[test]
     fn choose_verifier_per_file_kinds() {
         // No project manifests in a bare temp root → per-file checkers.
-        let agent = agent_rooted_at(fresh_temp_dir("perfile"), false);
-        let (cmd, _t, kind) = agent.choose_verifier(&[pb("/proj/b.py"), pb("/proj/a.py")]).unwrap();
+        let dir = fresh_temp_dir("perfile");
+        for name in ["b.py", "a.py", "x.sh", "x.js"] {
+            std::fs::write(dir.join(name), "").unwrap();
+        }
+        let agent = agent_rooted_at(dir.clone(), false);
+        let (cmd, _t, kind) = agent.choose_verifier(&[dir.join("b.py"), dir.join("a.py")]).unwrap();
         // Most recent first: a.py is last in the list.
         assert!(cmd.starts_with("python3 ") && cmd.contains("a.py"), "got: {cmd}");
         assert_eq!(kind, VerifyKind::Run);
 
-        let (cmd, _t, kind) = agent.choose_verifier(&[pb("/proj/x.sh")]).unwrap();
+        let (cmd, _t, kind) = agent.choose_verifier(&[dir.join("x.sh")]).unwrap();
         assert!(cmd.starts_with("sh -n "), "got: {cmd}");
         assert_eq!(kind, VerifyKind::Check);
 
-        let (cmd, _t, kind) = agent.choose_verifier(&[pb("/proj/x.js")]).unwrap();
+        let (cmd, _t, kind) = agent.choose_verifier(&[dir.join("x.js")]).unwrap();
         assert!(cmd.starts_with("node --check "), "got: {cmd}");
         assert_eq!(kind, VerifyKind::Check);
+
+        // Deleted / nonexistent standalone files have no per-file verifier.
+        assert!(agent.choose_verifier(&[dir.join("deleted.py")]).is_none());
+        assert!(agent.choose_verifier(&[dir.join("deleted.sh")]).is_none());
+        assert!(agent.choose_verifier(&[dir.join("deleted.js")]).is_none());
     }
 
     #[test]
@@ -3435,6 +3458,195 @@ mod tests {
         ));
 
         let _ = std::fs::remove_dir_all(&parent);
+    }
+
+    #[tokio::test]
+    async fn verify_gate_accepts_deleted_standalone_scripts_without_retrying() {
+        let dir = fresh_temp_dir("delete-standalone");
+        std::fs::write(dir.join("old.sh"), "echo bye\n").unwrap();
+        std::fs::write(dir.join("old.py"), "print('bye')\n").unwrap();
+        let responses = vec![
+            response(
+                "",
+                vec![
+                    ToolCall {
+                        id: "1".into(),
+                        name: "delete_file".into(),
+                        arguments: json!({ "path": "old.sh" }),
+                    },
+                    ToolCall {
+                        id: "2".into(),
+                        name: "delete_file".into(),
+                        arguments: json!({ "path": "old.py" }),
+                    },
+                ],
+            ),
+            // Only one final response: any verify-gate retry would fail the scripted mock.
+            response("Removed the unused scripts.", vec![]),
+        ];
+        let mut agent = scripted_agent(dir.clone(), responses);
+
+        let reply = agent.run_turn("delete old scripts").await.unwrap();
+        assert!(reply.starts_with("Removed the unused scripts."), "got: {reply}");
+        assert!(reply.contains("could not verify"), "got: {reply}");
+        assert!(
+            !agent
+                .conversation
+                .get_messages()
+                .iter()
+                .any(|m| m.content.contains("[verify]") || m.content.contains("does not exist")),
+            "deleted standalone scripts must not trigger a retry loop"
+        );
+        let receipt = agent.take_receipt().unwrap();
+        assert!(
+            receipt.checks.is_empty(),
+            "must not run sh -n or python3 on deleted files: {:?}",
+            receipt.checks
+        );
+    }
+
+    #[tokio::test]
+    async fn verify_gate_checks_existing_script_while_skipping_deleted_script() {
+        let dir = fresh_temp_dir("delete-plus-edit");
+        std::fs::write(dir.join("a_live.sh"), "echo initial\n").unwrap();
+        // `z_deleted.sh` sorts after `a_live.sh`, so `iter().rev()` sees it first.
+        std::fs::write(dir.join("z_deleted.sh"), "echo gone\n").unwrap();
+        let responses = vec![
+            response(
+                "",
+                vec![
+                    ToolCall {
+                        id: "1".into(),
+                        name: "delete_file".into(),
+                        arguments: json!({ "path": "z_deleted.sh" }),
+                    },
+                    write_call("2", "a_live.sh", "if true\n"),
+                ],
+            ),
+            // Premature finish: gate must skip z_deleted.sh and fail on a_live.sh.
+            response("Done.", vec![]),
+            response("", vec![write_call("3", "a_live.sh", "echo ok\n")]),
+            // Now a_live.sh passes and is cleared; z_deleted.sh is accepted unverified without retrying.
+            response("Fixed a_live.sh and deleted z_deleted.sh.", vec![]),
+        ];
+        let mut agent = scripted_agent(dir.clone(), responses);
+
+        let reply = agent.run_turn("update scripts").await.unwrap();
+        assert!(
+            reply.starts_with("Fixed a_live.sh and deleted z_deleted.sh."),
+            "got: {reply}"
+        );
+        assert!(reply.contains("could not verify"), "got: {reply}");
+        let msgs = agent.conversation.get_messages();
+        let verify_msgs: Vec<_> = msgs
+            .iter()
+            .filter(|m| m.content.contains("[verify]"))
+            .collect();
+        assert_eq!(verify_msgs.len(), 1, "expected exactly one retry for a_live.sh");
+        assert!(
+            verify_msgs[0].content.contains("a_live.sh")
+                && !verify_msgs[0].content.contains("z_deleted.sh"),
+            "retry should target a_live.sh only, got: {}",
+            verify_msgs[0].content
+        );
+        assert_eq!(agent.pending_verification(), vec![dir.join("z_deleted.sh")]);
+    }
+
+    #[tokio::test]
+    async fn verify_gate_runs_project_verifier_for_deleted_files() {
+        // 1. Cargo project: deleting a `.rs` file still runs `cargo check` and clears it on pass.
+        let cargo_dir = fresh_temp_dir("delete-cargo");
+        std::fs::create_dir_all(cargo_dir.join("src")).unwrap();
+        std::fs::write(
+            cargo_dir.join("Cargo.toml"),
+            "[package]\nname = \"deltest\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        std::fs::write(cargo_dir.join("src/lib.rs"), "pub mod old;\n").unwrap();
+        std::fs::write(cargo_dir.join("src/old.rs"), "pub fn helper() {}\n").unwrap();
+
+        let mut agent = scripted_agent(cargo_dir.clone(), vec![]);
+        std::fs::remove_file(cargo_dir.join("src/old.rs")).unwrap();
+        assert_eq!(
+            agent
+                .choose_verifier(&[cargo_dir.join("src/old.rs")])
+                .map(|(cmd, _, kind)| (cmd, kind)),
+            Some(("cargo check".to_string(), VerifyKind::Check))
+        );
+
+        // `src/lib.rs` still references `mod old;` -> `cargo check` must run and fail.
+        let mut pending = vec![cargo_dir.join("src/old.rs")];
+        let mut budget = 2;
+        let outcome = agent.run_verify_gate(&mut pending, &mut budget, &mut None).await;
+        assert!(matches!(outcome, GateOutcome::Retry(_)), "expected cargo check to fail");
+        assert!(pending.contains(&cargo_dir.join("src/old.rs")));
+
+        // Remove the stale `pub mod old;` reference -> `cargo check` passes and clears the deleted file.
+        std::fs::write(cargo_dir.join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
+        let outcome = agent.run_verify_gate(&mut pending, &mut budget, &mut None).await;
+        assert!(matches!(outcome, GateOutcome::Accept(None)), "expected clean cargo check pass");
+        assert!(pending.is_empty());
+
+        // 2. Explicit `--verify-cmd`: deleting a standalone `.py` file still runs the override.
+        let ov_dir = fresh_temp_dir("delete-override");
+        std::fs::write(ov_dir.join("old.py"), "print(1)\n").unwrap();
+        let mut agent = scripted_agent(ov_dir.clone(), vec![]);
+        std::fs::remove_file(ov_dir.join("old.py")).unwrap();
+        agent.set_verify_cmd(Some("exit 1".into()));
+        let mut pending = vec![ov_dir.join("old.py")];
+        let mut budget = 2;
+        assert!(matches!(
+            agent.run_verify_gate(&mut pending, &mut budget, &mut None).await,
+            GateOutcome::Retry(_)
+        ));
+        assert_eq!(pending, vec![ov_dir.join("old.py")]);
+
+        agent.set_verify_cmd(Some("true".into()));
+        assert!(matches!(
+            agent.run_verify_gate(&mut pending, &mut budget, &mut None).await,
+            GateOutcome::Accept(None)
+        ));
+        assert!(pending.is_empty());
+    }
+
+    #[tokio::test]
+    async fn verify_gate_exit_zero_check_passes_despite_error_or_timeout_stdout() {
+        let dir = fresh_temp_dir("exit0-stdout");
+        std::fs::write(dir.join("run.sh"), "echo ok\n").unwrap();
+        let mut agent = scripted_agent(dir.clone(), vec![]);
+
+        // Passing exit-0 checks whose stdout starts with "Error" or contains "timed out after".
+        for cmd in [
+            "printf 'Error count: 0\\ntest timed out after handling ... ok\\n'",
+            "printf 'Error: 0 failures\\n'",
+            "printf 'test slow_timed_out_after ... ok\\n'",
+        ] {
+            agent.set_verify_cmd(Some(cmd.into()));
+            agent.start_receipt();
+            let mut pending = vec![dir.join("run.sh")];
+            let mut budget = 1;
+            let outcome = agent.run_verify_gate(&mut pending, &mut budget, &mut None).await;
+            assert!(
+                matches!(outcome, GateOutcome::Accept(None)),
+                "exit-0 check `{cmd}` should pass cleanly"
+            );
+            assert!(pending.is_empty(), "pending should be cleared for `{cmd}`");
+            let receipt = agent.current_receipt.as_ref().unwrap();
+            assert_eq!(receipt.checks.len(), 1);
+            assert!(receipt.checks[0].passed, "receipt should record pass for `{cmd}`");
+        }
+
+        // A non-zero exit must still fail even if its output looks harmless.
+        agent.set_verify_cmd(Some("printf 'all ok\\n'; exit 1".into()));
+        agent.start_receipt();
+        let mut pending = vec![dir.join("run.sh")];
+        let mut budget = 1;
+        let outcome = agent.run_verify_gate(&mut pending, &mut budget, &mut None).await;
+        assert!(matches!(outcome, GateOutcome::Retry(_)));
+        assert_eq!(pending, vec![dir.join("run.sh")]);
+        let receipt = agent.current_receipt.as_ref().unwrap();
+        assert_eq!(receipt.checks.len(), 1);
+        assert!(!receipt.checks[0].passed);
     }
 }
 
