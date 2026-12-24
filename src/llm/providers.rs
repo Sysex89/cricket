@@ -422,7 +422,7 @@ impl LLMProvider for OllamaProvider {
                 "temperature": request.temperature,
                 "num_predict": request.max_tokens
             },
-            "stream": request.stream
+            "stream": false
         });
 
         if !request.tools.is_empty() {
@@ -870,6 +870,95 @@ fn finalize_tool_accum(accum: Vec<ToolAccum>) -> Vec<ToolCall> {
         .collect()
 }
 
+/// Stateful line-buffered decoder for OpenAI/Mistral SSE streams.
+///
+/// Buffers raw bytes until `\n` (which never appears inside a multi-byte UTF-8
+/// sequence) so multi-byte characters split across TCP/HTTP chunks are never
+/// corrupted, and flushes any trailing unterminated line at EOF.
+#[derive(Default)]
+struct OpenAiSseDecoder {
+    buffer: Vec<u8>,
+    content: String,
+    model: Option<String>,
+    finish_reason: Option<String>,
+    usage: Option<Usage>,
+    tool_accum: Vec<ToolAccum>,
+}
+
+impl OpenAiSseDecoder {
+    fn push_chunk(&mut self, chunk: &[u8], sink: &mut (dyn TokenSink + Send)) {
+        self.buffer.extend_from_slice(chunk);
+        while let Some(nl) = self.buffer.iter().position(|&b| b == b'\n') {
+            let line_bytes: Vec<u8> = self.buffer.drain(..=nl).collect();
+            let line = String::from_utf8_lossy(&line_bytes);
+            self.process_line(&line, sink);
+        }
+    }
+
+    fn finish(mut self, sink: &mut (dyn TokenSink + Send)) -> LLMResponse {
+        if !self.buffer.is_empty() {
+            let line_bytes = std::mem::take(&mut self.buffer);
+            let line = String::from_utf8_lossy(&line_bytes);
+            self.process_line(&line, sink);
+        }
+
+        let mut tool_calls = finalize_tool_accum(self.tool_accum);
+        if tool_calls.is_empty() {
+            tool_calls = extract_tool_calls_from_text(&self.content);
+        }
+
+        LLMResponse {
+            content: self.content,
+            model: self.model.unwrap_or_else(|| "unknown".to_string()),
+            finish_reason: self.finish_reason,
+            usage: self.usage,
+            tool_calls,
+        }
+    }
+
+    fn process_line(&mut self, raw_line: &str, sink: &mut (dyn TokenSink + Send)) {
+        let line = raw_line.trim();
+        let data = match line.strip_prefix("data:") {
+            Some(d) => d.trim(),
+            None => return,
+        };
+        if data == "[DONE]" {
+            return;
+        }
+        let json: Value = match serde_json::from_str(data) {
+            Ok(v) => v,
+            Err(_) => return,
+        };
+
+        if let Some(m) = json.get("model").and_then(|v| v.as_str()) {
+            self.model = Some(m.to_string());
+        }
+        if let Some(u) = parse_openai_usage(&json) {
+            self.usage = Some(u);
+        }
+        if let Some(choice) = json
+            .get("choices")
+            .and_then(|v| v.as_array())
+            .and_then(|c| c.first())
+        {
+            if let Some(fr) = choice.get("finish_reason").and_then(|v| v.as_str()) {
+                self.finish_reason = Some(fr.to_string());
+            }
+            if let Some(delta) = choice.get("delta") {
+                if let Some(text) = delta.get("content").and_then(|v| v.as_str()) {
+                    if !text.is_empty() {
+                        self.content.push_str(text);
+                        sink.on_text(text);
+                    }
+                }
+                if let Some(tcs) = delta.get("tool_calls").and_then(|v| v.as_array()) {
+                    accumulate_tool_call_deltas(tcs, &mut self.tool_accum);
+                }
+            }
+        }
+    }
+}
+
 /// Stream an OpenAI/Mistral SSE response, emitting content deltas to `sink` and
 /// assembling the final response (content, tool calls, usage).
 async fn stream_openai_compatible(
@@ -904,71 +993,99 @@ async fn stream_openai_compatible(
     }
 
     let mut stream = response.bytes_stream();
-    let mut buffer = String::new();
-    let mut content = String::new();
-    let mut model = String::from("unknown");
-    let mut finish_reason: Option<String> = None;
-    let mut usage: Option<Usage> = None;
-    let mut tool_accum: Vec<ToolAccum> = Vec::new();
+    let mut decoder = OpenAiSseDecoder::default();
 
     while let Some(chunk) = stream.next().await {
         let chunk = chunk.map_err(|error| {
             safe_transport_error(error, endpoint, explicit_key, "Error reading stream chunk")
         })?;
-        buffer.push_str(&String::from_utf8_lossy(&chunk));
+        decoder.push_chunk(&chunk, sink);
+    }
 
-        while let Some(nl) = buffer.find('\n') {
-            let line: String = buffer.drain(..=nl).collect();
-            let line = line.trim();
-            let data = match line.strip_prefix("data:") {
-                Some(d) => d.trim(),
-                None => continue,
-            };
-            if data == "[DONE]" {
-                continue;
-            }
-            let json: Value = match serde_json::from_str(data) {
-                Ok(v) => v,
-                Err(_) => continue,
-            };
+    Ok(decoder.finish(sink))
+}
 
-            if let Some(m) = json.get("model").and_then(|v| v.as_str()) {
-                model = m.to_string();
-            }
-            if let Some(u) = parse_openai_usage(&json) {
-                usage = Some(u);
-            }
-            if let Some(choice) = json.get("choices").and_then(|v| v.as_array()).and_then(|c| c.first()) {
-                if let Some(fr) = choice.get("finish_reason").and_then(|v| v.as_str()) {
-                    finish_reason = Some(fr.to_string());
-                }
-                if let Some(delta) = choice.get("delta") {
-                    if let Some(text) = delta.get("content").and_then(|v| v.as_str()) {
-                        if !text.is_empty() {
-                            content.push_str(text);
-                            sink.on_text(text);
-                        }
-                    }
-                    if let Some(tcs) = delta.get("tool_calls").and_then(|v| v.as_array()) {
-                        accumulate_tool_call_deltas(tcs, &mut tool_accum);
-                    }
-                }
-            }
+/// Stateful line-buffered decoder for Ollama NDJSON streams.
+#[derive(Default)]
+struct OllamaNdjsonDecoder {
+    buffer: Vec<u8>,
+    content: String,
+    model: Option<String>,
+    finish_reason: Option<String>,
+    usage: Option<Usage>,
+    tool_calls: Vec<ToolCall>,
+}
+
+impl OllamaNdjsonDecoder {
+    fn push_chunk(&mut self, chunk: &[u8], sink: &mut (dyn TokenSink + Send)) {
+        self.buffer.extend_from_slice(chunk);
+        while let Some(nl) = self.buffer.iter().position(|&b| b == b'\n') {
+            let line_bytes: Vec<u8> = self.buffer.drain(..=nl).collect();
+            let line = String::from_utf8_lossy(&line_bytes);
+            self.process_line(&line, sink);
         }
     }
 
-    let mut tool_calls = finalize_tool_accum(tool_accum);
-    if tool_calls.is_empty() {
-        tool_calls = extract_tool_calls_from_text(&content);
+    fn finish(mut self, sink: &mut (dyn TokenSink + Send)) -> LLMResponse {
+        if !self.buffer.is_empty() {
+            let line_bytes = std::mem::take(&mut self.buffer);
+            let line = String::from_utf8_lossy(&line_bytes);
+            self.process_line(&line, sink);
+        }
+
+        if self.tool_calls.is_empty() {
+            self.tool_calls = extract_tool_calls_from_text(&self.content);
+        }
+
+        LLMResponse {
+            content: self.content,
+            model: self.model.unwrap_or_else(|| "unknown".to_string()),
+            finish_reason: self.finish_reason,
+            usage: self.usage,
+            tool_calls: self.tool_calls,
+        }
     }
 
-    Ok(LLMResponse {
-        content,
-        model,
-        finish_reason,
-        usage,
-        tool_calls,
-    })
+    fn process_line(&mut self, raw_line: &str, sink: &mut (dyn TokenSink + Send)) {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            return;
+        }
+        let json: Value = match serde_json::from_str(line) {
+            Ok(v) => v,
+            Err(_) => return,
+        };
+
+        if let Some(m) = json.get("model").and_then(|v| v.as_str()) {
+            self.model = Some(m.to_string());
+        }
+        if let Some(message) = json.get("message").and_then(|v| v.as_object()) {
+            if let Some(text) = message.get("content").and_then(|v| v.as_str()) {
+                if !text.is_empty() {
+                    self.content.push_str(text);
+                    sink.on_text(text);
+                }
+            }
+            let calls = parse_openai_tool_calls(message);
+            if !calls.is_empty() {
+                self.tool_calls.extend(calls);
+            }
+        }
+        if json.get("done").and_then(|v| v.as_bool()).unwrap_or(false) {
+            self.finish_reason = Some("stop".to_string());
+            let prompt = json.get("prompt_eval_count").and_then(|v| v.as_u64());
+            let completion = json.get("eval_count").and_then(|v| v.as_u64());
+            if prompt.is_some() || completion.is_some() {
+                let prompt = prompt.unwrap_or(0) as usize;
+                let completion = completion.unwrap_or(0) as usize;
+                self.usage = Some(Usage {
+                    prompt_tokens: prompt,
+                    completion_tokens: completion,
+                    total_tokens: prompt + completion,
+                });
+            }
+        }
+    }
 }
 
 /// Stream an Ollama response (newline-delimited JSON objects), emitting content
@@ -1004,73 +1121,16 @@ async fn stream_ollama(
     }
 
     let mut stream = response.bytes_stream();
-    let mut buffer = String::new();
-    let mut content = String::new();
-    let mut model = String::from("unknown");
-    let mut finish_reason: Option<String> = None;
-    let mut usage: Option<Usage> = None;
-    let mut tool_calls: Vec<ToolCall> = Vec::new();
+    let mut decoder = OllamaNdjsonDecoder::default();
 
     while let Some(chunk) = stream.next().await {
         let chunk = chunk.map_err(|error| {
             safe_transport_error(error, endpoint, explicit_key, "Error reading stream chunk")
         })?;
-        buffer.push_str(&String::from_utf8_lossy(&chunk));
-
-        while let Some(nl) = buffer.find('\n') {
-            let line: String = buffer.drain(..=nl).collect();
-            let line = line.trim();
-            if line.is_empty() {
-                continue;
-            }
-            let json: Value = match serde_json::from_str(line) {
-                Ok(v) => v,
-                Err(_) => continue,
-            };
-
-            if let Some(m) = json.get("model").and_then(|v| v.as_str()) {
-                model = m.to_string();
-            }
-            if let Some(message) = json.get("message").and_then(|v| v.as_object()) {
-                if let Some(text) = message.get("content").and_then(|v| v.as_str()) {
-                    if !text.is_empty() {
-                        content.push_str(text);
-                        sink.on_text(text);
-                    }
-                }
-                let calls = parse_openai_tool_calls(message);
-                if !calls.is_empty() {
-                    tool_calls = calls;
-                }
-            }
-            if json.get("done").and_then(|v| v.as_bool()).unwrap_or(false) {
-                finish_reason = Some("stop".to_string());
-                let prompt = json.get("prompt_eval_count").and_then(|v| v.as_u64());
-                let completion = json.get("eval_count").and_then(|v| v.as_u64());
-                if prompt.is_some() || completion.is_some() {
-                    let prompt = prompt.unwrap_or(0) as usize;
-                    let completion = completion.unwrap_or(0) as usize;
-                    usage = Some(Usage {
-                        prompt_tokens: prompt,
-                        completion_tokens: completion,
-                        total_tokens: prompt + completion,
-                    });
-                }
-            }
-        }
+        decoder.push_chunk(&chunk, sink);
     }
 
-    if tool_calls.is_empty() {
-        tool_calls = extract_tool_calls_from_text(&content);
-    }
-
-    Ok(LLMResponse {
-        content,
-        model,
-        finish_reason,
-        usage,
-        tool_calls,
-    })
+    Ok(decoder.finish(sink))
 }
 
 /// Parse the OpenAI-style `usage` object.
@@ -1124,8 +1184,7 @@ fn parse_openai_tool_calls(message: &serde_json::Map<String, Value>) -> Vec<Tool
 /// Recognizes objects shaped like `{"name": ..., "arguments": {...}}` (and the
 /// `tool`/`args`/`parameters`/`input` aliases), either singly or in an array.
 pub fn extract_tool_calls_from_text(content: &str) -> Vec<ToolCall> {
-    let candidate = isolate_tool_call_json(content);
-    let Some(candidate) = candidate else {
+    let Some((candidate, has_marker)) = isolate_tool_call_json(content) else {
         return Vec::new();
     };
 
@@ -1138,7 +1197,7 @@ pub fn extract_tool_calls_from_text(content: &str) -> Vec<ToolCall> {
     match parsed {
         Value::Array(items) => {
             for (i, item) in items.iter().enumerate() {
-                if let Some(tc) = normalize_text_tool_call(item, i) {
+                if let Some(tc) = normalize_text_tool_call(item, i, has_marker) {
                     out.push(tc);
                 }
             }
@@ -1147,11 +1206,11 @@ pub fn extract_tool_calls_from_text(content: &str) -> Vec<ToolCall> {
             // Could be {"tool_calls": [...]} or a single call.
             if let Some(arr) = map.get("tool_calls").and_then(|v| v.as_array()) {
                 for (i, item) in arr.iter().enumerate() {
-                    if let Some(tc) = normalize_text_tool_call(item, i) {
+                    if let Some(tc) = normalize_text_tool_call(item, i, true) {
                         out.push(tc);
                     }
                 }
-            } else if let Some(tc) = normalize_text_tool_call(&parsed, 0) {
+            } else if let Some(tc) = normalize_text_tool_call(&parsed, 0, has_marker) {
                 out.push(tc);
             }
         }
@@ -1160,13 +1219,16 @@ pub fn extract_tool_calls_from_text(content: &str) -> Vec<ToolCall> {
     out
 }
 
-/// Find the JSON substring most likely to contain tool calls.
-fn isolate_tool_call_json(content: &str) -> Option<String> {
+/// Find the JSON substring most likely to contain tool calls, along with
+/// whether Mistral's explicit `[TOOL_CALLS]` marker was present.
+fn isolate_tool_call_json(content: &str) -> Option<(String, bool)> {
     let mut text = content.trim();
+    let mut has_marker = false;
 
     // Strip Mistral's tool-call marker if present.
     if let Some(idx) = text.find("[TOOL_CALLS]") {
         text = text[idx + "[TOOL_CALLS]".len()..].trim();
+        has_marker = true;
     }
 
     // Prefer a fenced code block (```json ... ``` or ``` ... ```).
@@ -1175,26 +1237,27 @@ fn isolate_tool_call_json(content: &str) -> Option<String> {
         let after = after.strip_prefix("json").unwrap_or(after);
         let after = after.trim_start_matches(|c| c == '\n' || c == '\r' || c == ' ');
         if let Some(end) = after.find("```") {
-            return Some(after[..end].trim().to_string());
+            return Some((after[..end].trim().to_string(), has_marker));
         }
     }
 
     // Otherwise, take the outermost JSON array or object span.
     let arr = span(text, '[', ']');
     let obj = span(text, '{', '}');
-    match (arr, obj) {
+    let candidate = match (arr, obj) {
         (Some(a), Some(o)) => {
             // Whichever appears first.
             if a.0 <= o.0 {
-                Some(text[a.0..=a.1].to_string())
+                text[a.0..=a.1].to_string()
             } else {
-                Some(text[o.0..=o.1].to_string())
+                text[o.0..=o.1].to_string()
             }
         }
-        (Some(a), None) => Some(text[a.0..=a.1].to_string()),
-        (None, Some(o)) => Some(text[o.0..=o.1].to_string()),
-        (None, None) => None,
-    }
+        (Some(a), None) => text[a.0..=a.1].to_string(),
+        (None, Some(o)) => text[o.0..=o.1].to_string(),
+        (None, None) => return None,
+    };
+    Some((candidate, has_marker))
 }
 
 /// Byte span from the first `open` to the last `close` (inclusive).
@@ -1209,32 +1272,75 @@ fn span(text: &str, open: char, close: char) -> Option<(usize, usize)> {
 }
 
 /// Normalize a loosely-shaped JSON object into a ToolCall.
-fn normalize_text_tool_call(value: &Value, index: usize) -> Option<ToolCall> {
+///
+/// Requires explicit tool-call structure so ordinary JSON objects that happen
+/// to contain `"name"` (e.g. `package.json` or user records) are not hijacked:
+/// either an explicit argument key whose value decodes to a JSON object, or an
+/// explicit wrapper/marker (`[TOOL_CALLS]`, `{"tool_calls": ...}`, `"function"`,
+/// or `"tool"`).
+fn normalize_text_tool_call(
+    value: &Value,
+    index: usize,
+    explicit_context: bool,
+) -> Option<ToolCall> {
     let obj = value.as_object()?;
 
     // Some models nest under "function".
-    let (name_src, args_src) = if let Some(f) = obj.get("function").and_then(|v| v.as_object()) {
-        (f, f)
+    let (has_function_wrapper, name_src, args_src) =
+        if let Some(f) = obj.get("function").and_then(|v| v.as_object()) {
+            (true, f, f)
+        } else {
+            (false, obj, obj)
+        };
+
+    let (name, has_tool_key) = if let Some(n) = name_src
+        .get("name")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+    {
+        (n.to_string(), false)
+    } else if let Some(t) = name_src
+        .get("tool")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+    {
+        (t.to_string(), true)
     } else {
-        (obj, obj)
+        return None;
     };
 
-    let name = name_src
-        .get("name")
-        .or_else(|| name_src.get("tool"))
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty())?
-        .to_string();
+    let has_explicit_marker = explicit_context || has_function_wrapper || has_tool_key;
 
-    let arguments = ["arguments", "args", "parameters", "input"]
+    let explicit_args = ["arguments", "args", "parameters", "input"]
         .iter()
-        .find_map(|k| args_src.get(*k))
-        .map(|v| match v {
-            // Arguments may themselves be a JSON string.
-            Value::String(s) => serde_json::from_str(s).unwrap_or(Value::String(s.clone())),
-            other => other.clone(),
-        })
-        .unwrap_or_else(|| json!({}));
+        .find_map(|k| args_src.get(*k));
+
+    let arguments = match explicit_args {
+        Some(raw) => {
+            let parsed = match raw {
+                // Arguments may themselves be a JSON string.
+                Value::String(s) => {
+                    if s.trim().is_empty() && has_explicit_marker {
+                        json!({})
+                    } else {
+                        serde_json::from_str::<Value>(s).ok()?
+                    }
+                }
+                Value::Null if has_explicit_marker => json!({}),
+                other => other.clone(),
+            };
+            if !parsed.is_object() {
+                return None;
+            }
+            parsed
+        }
+        None => {
+            if !has_explicit_marker {
+                return None;
+            }
+            json!({})
+        }
+    };
 
     Some(ToolCall {
         id: gen_call_id(index),
@@ -1378,6 +1484,158 @@ mod tests {
     fn fallback_ignores_json_without_tool_name() {
         let text = r#"Here is the config: {"temperature": 0.7, "model": "mistral-small"}"#;
         assert!(extract_tool_calls_from_text(text).is_empty());
+    }
+
+    #[test]
+    fn fallback_ignores_ordinary_json_with_name() {
+        let package_json = "Here is package.json:\n```json\n{\"name\": \"my-app\", \"version\": \"1.0.0\"}\n```";
+        assert!(extract_tool_calls_from_text(package_json).is_empty());
+
+        let bare_record = r#"{"name": "Alice", "role": "admin"}"#;
+        assert!(extract_tool_calls_from_text(bare_record).is_empty());
+
+        let tool_name_without_args = r#"{"name": "bash", "version": "5.2"}"#;
+        assert!(extract_tool_calls_from_text(tool_name_without_args).is_empty());
+
+        let record_array = r#"[{"name": "Alice", "age": 30}, {"name": "Bob", "age": 25}]"#;
+        assert!(extract_tool_calls_from_text(record_array).is_empty());
+
+        // Non-object argument values should not be mistaken for tool calls.
+        let non_object_args = r#"{"name": "cli", "args": ["--help"]}"#;
+        assert!(extract_tool_calls_from_text(non_object_args).is_empty());
+
+        let plain_string_input = r#"{"name": "search_box", "input": "hello"}"#;
+        assert!(extract_tool_calls_from_text(plain_string_input).is_empty());
+
+        let empty_string_input = r#"{"name": "search_box", "input": ""}"#;
+        assert!(extract_tool_calls_from_text(empty_string_input).is_empty());
+    }
+
+    #[test]
+    fn fallback_accepts_explicit_tool_call_shapes() {
+        // Explicit [TOOL_CALLS] marker allows omitted arguments.
+        let calls = extract_tool_calls_from_text(r#"[TOOL_CALLS][{"name": "git_status"}]"#);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "git_status");
+        assert_eq!(calls[0].arguments, json!({}));
+
+        // Explicit {"tool_calls": [...]} wrapper allows omitted arguments.
+        let calls = extract_tool_calls_from_text(r#"{"tool_calls": [{"name": "git_status"}]}"#);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "git_status");
+        assert_eq!(calls[0].arguments, json!({}));
+
+        // Explicit "function" wrapper allows omitted arguments.
+        let calls = extract_tool_calls_from_text(r#"{"function": {"name": "git_status"}}"#);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "git_status");
+        assert_eq!(calls[0].arguments, json!({}));
+
+        // Explicit "tool" key allows omitted arguments.
+        let calls = extract_tool_calls_from_text(r#"{"tool": "git_status"}"#);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "git_status");
+        assert_eq!(calls[0].arguments, json!({}));
+
+        // Explicit "name" + object "arguments" works without outer markers.
+        let calls = extract_tool_calls_from_text(
+            r#"{"name": "read_file", "arguments": {"path": "Cargo.toml"}}"#,
+        );
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "read_file");
+        assert_eq!(calls[0].arguments["path"], "Cargo.toml");
+    }
+
+    #[test]
+    fn openai_sse_decoder_preserves_multibyte_utf8_across_chunk_splits() {
+        let sse = "data: {\"model\":\"m\",\"choices\":[{\"delta\":{\"content\":\"café — 🚀\"},\"finish_reason\":\"stop\"}]}\n";
+        let bytes = sse.as_bytes();
+        // Split right inside the 2-byte 'é', 3-byte '—', and 4-byte '🚀' sequences.
+        let e_pos = sse.find('é').unwrap();
+        let dash_pos = sse.find('—').unwrap();
+        let rocket_pos = sse.find('🚀').unwrap();
+        let cuts = [e_pos + 1, dash_pos + 1, dash_pos + 2, rocket_pos + 2];
+
+        let mut decoder = OpenAiSseDecoder::default();
+        let mut sink = crate::llm::BufferSink::default();
+        let mut start = 0;
+        for &cut in &cuts {
+            decoder.push_chunk(&bytes[start..cut], &mut sink);
+            start = cut;
+        }
+        decoder.push_chunk(&bytes[start..], &mut sink);
+        let resp = decoder.finish(&mut sink);
+
+        assert_eq!(sink.text, "café — 🚀");
+        assert_eq!(resp.content, "café — 🚀");
+        assert!(!resp.content.contains('\u{FFFD}'));
+        assert_eq!(resp.finish_reason.as_deref(), Some("stop"));
+    }
+
+    #[test]
+    fn ollama_ndjson_decoder_preserves_multibyte_utf8_across_chunk_splits() {
+        let ndjson = "{\"model\":\"llama3\",\"message\":{\"role\":\"assistant\",\"content\":\"café — 🚀\"},\"done\":true,\"prompt_eval_count\":2,\"eval_count\":3}\n";
+        let bytes = ndjson.as_bytes();
+        let e_pos = ndjson.find('é').unwrap();
+        let dash_pos = ndjson.find('—').unwrap();
+        let rocket_pos = ndjson.find('🚀').unwrap();
+        let cuts = [e_pos + 1, dash_pos + 2, rocket_pos + 1, rocket_pos + 3];
+
+        let mut decoder = OllamaNdjsonDecoder::default();
+        let mut sink = crate::llm::BufferSink::default();
+        let mut start = 0;
+        for &cut in &cuts {
+            decoder.push_chunk(&bytes[start..cut], &mut sink);
+            start = cut;
+        }
+        decoder.push_chunk(&bytes[start..], &mut sink);
+        let resp = decoder.finish(&mut sink);
+
+        assert_eq!(sink.text, "café — 🚀");
+        assert_eq!(resp.content, "café — 🚀");
+        assert!(!resp.content.contains('\u{FFFD}'));
+        assert_eq!(resp.usage.unwrap().total_tokens, 5);
+    }
+
+    #[test]
+    fn stream_decoders_flush_unterminated_final_line_at_eof() {
+        // OpenAI SSE without trailing newline on final usage/content line.
+        let mut sse_decoder = OpenAiSseDecoder::default();
+        let mut sse_sink = crate::llm::BufferSink::default();
+        sse_decoder.push_chunk(
+            b"data: {\"model\":\"gpt-4o\",\"choices\":[{\"delta\":{\"content\":\"Hi \"}}]}\n",
+            &mut sse_sink,
+        );
+        sse_decoder.push_chunk(
+            b"data: {\"choices\":[{\"delta\":{\"content\":\"caf\xc3",
+            &mut sse_sink,
+        );
+        sse_decoder.push_chunk(
+            b"\xa9\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5,\"total_tokens\":15}}",
+            &mut sse_sink,
+        );
+        let sse_resp = sse_decoder.finish(&mut sse_sink);
+        assert_eq!(sse_sink.text, "Hi café");
+        assert_eq!(sse_resp.content, "Hi café");
+        assert_eq!(sse_resp.finish_reason.as_deref(), Some("stop"));
+        assert_eq!(sse_resp.usage.unwrap().total_tokens, 15);
+
+        // Ollama NDJSON without trailing newline on final done+usage line.
+        let mut ollama_decoder = OllamaNdjsonDecoder::default();
+        let mut ollama_sink = crate::llm::BufferSink::default();
+        ollama_decoder.push_chunk(
+            b"{\"model\":\"llama3\",\"message\":{\"role\":\"assistant\",\"content\":\"Done\"},\"done\":false}\n",
+            &mut ollama_sink,
+        );
+        ollama_decoder.push_chunk(
+            b"{\"model\":\"llama3\",\"message\":{\"role\":\"assistant\",\"content\":\"!\"},\"done\":true,\"prompt_eval_count\":6,\"eval_count\":4}",
+            &mut ollama_sink,
+        );
+        let ollama_resp = ollama_decoder.finish(&mut ollama_sink);
+        assert_eq!(ollama_sink.text, "Done!");
+        assert_eq!(ollama_resp.content, "Done!");
+        assert_eq!(ollama_resp.finish_reason.as_deref(), Some("stop"));
+        assert_eq!(ollama_resp.usage.unwrap().total_tokens, 10);
     }
 
     #[test]
@@ -1804,6 +2062,100 @@ mod tests {
             assert_eq!(resp.content, "Hi there");
             assert_eq!(resp.finish_reason.as_deref(), Some("stop"));
             assert_eq!(resp.usage.unwrap().total_tokens, 7);
+        }
+
+        #[tokio::test]
+        async fn mistral_streaming_flushes_unterminated_final_sse_line() {
+            let sse = concat!(
+                "data: {\"model\":\"m\",\"choices\":[{\"delta\":{\"content\":\"Hello\"}}]}\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":\" world\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":8,\"completion_tokens\":2,\"total_tokens\":10}}",
+            );
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_raw(sse.as_bytes().to_vec(), "text/event-stream"),
+                )
+                .mount(&server)
+                .await;
+
+            let provider = MistralProvider {
+                client: Client::new(),
+                config: cfg(&server.uri(), Provider::Mistral),
+            };
+            let mut sink = BufferSink::default();
+            let resp = provider
+                .chat_stream(LLMRequest::default(), &mut sink)
+                .await
+                .unwrap();
+
+            assert_eq!(sink.text, "Hello world");
+            assert_eq!(resp.content, "Hello world");
+            assert_eq!(resp.finish_reason.as_deref(), Some("stop"));
+            assert_eq!(resp.usage.unwrap().total_tokens, 10);
+        }
+
+        #[tokio::test]
+        async fn ollama_streaming_flushes_unterminated_final_line_and_accumulates_tool_calls() {
+            let body = concat!(
+                "{\"model\":\"llama3\",\"message\":{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"call_1\",\"function\":{\"name\":\"read_file\",\"arguments\":{\"path\":\"a.rs\"}}}]},\"done\":false}\n",
+                "{\"model\":\"llama3\",\"message\":{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"call_2\",\"function\":{\"name\":\"grep\",\"arguments\":{\"pattern\":\"fn\"}}}]},\"done\":false}\n",
+                "{\"model\":\"llama3\",\"message\":{\"role\":\"assistant\",\"content\":\"\"},\"done\":true,\"prompt_eval_count\":9,\"eval_count\":4}",
+            );
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_raw(body.as_bytes().to_vec(), "application/x-ndjson"),
+                )
+                .mount(&server)
+                .await;
+
+            let provider = OllamaProvider {
+                client: Client::new(),
+                config: cfg(&server.uri(), Provider::Ollama),
+            };
+            let mut sink = BufferSink::default();
+            let resp = provider
+                .chat_stream(LLMRequest::default(), &mut sink)
+                .await
+                .unwrap();
+
+            assert_eq!(resp.tool_calls.len(), 2);
+            assert_eq!(resp.tool_calls[0].id, "call_1");
+            assert_eq!(resp.tool_calls[0].name, "read_file");
+            assert_eq!(resp.tool_calls[0].arguments["path"], "a.rs");
+            assert_eq!(resp.tool_calls[1].id, "call_2");
+            assert_eq!(resp.tool_calls[1].name, "grep");
+            assert_eq!(resp.tool_calls[1].arguments["pattern"], "fn");
+            assert_eq!(resp.finish_reason.as_deref(), Some("stop"));
+            assert_eq!(resp.usage.unwrap().total_tokens, 13);
+        }
+
+        #[tokio::test]
+        async fn ollama_chat_forces_stream_false() {
+            use wiremock::matchers::body_partial_json;
+
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(body_partial_json(json!({"stream": false})))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "model": "llama3",
+                    "message": { "role": "assistant", "content": "single json" },
+                    "done": true
+                })))
+                .expect(1)
+                .mount(&server)
+                .await;
+
+            let provider = OllamaProvider {
+                client: Client::new(),
+                config: cfg(&server.uri(), Provider::Ollama),
+            };
+            let mut req = LLMRequest::default();
+            req.stream = true;
+            let resp = provider.chat(req).await.unwrap();
+            assert_eq!(resp.content, "single json");
         }
     }
 }
