@@ -1477,24 +1477,27 @@ impl Agent {
             return;
         }
 
-        let split = body.len() - self.keep_recent;
-        let older = &body[..split];
-
         // Keep the recent tail, but don't let it start with an orphaned tool
         // result (providers reject a tool message without its preceding call).
-        let mut recent = body[split..].to_vec();
-        while recent.first().map(|m| m.role == "tool").unwrap_or(false) {
-            recent.remove(0);
+        // Advance `split` past any leading tool results so they are included in
+        // `older` and summarized rather than dropped between the two slices.
+        let mut split = body.len() - self.keep_recent;
+        while split < body.len() && body[split].role == "tool" {
+            split += 1;
         }
 
         // If the tail was nothing but orphaned tool results — e.g. a burst of
-        // parallel tool calls all landed past the split — stripping empties it.
-        // Compacting now would discard those just-arrived results wholesale and
-        // summarize the turn mid-flight, so skip this round; better to sit
-        // briefly over the threshold than to nuke the tail.
-        if recent.is_empty() {
+        // parallel tool calls all landed past the split — advancing empties it.
+        // Compacting now would summarize the turn mid-flight while those
+        // just-arrived results are still waiting for a model response, so skip
+        // this round; better to sit briefly over the threshold than to lose
+        // the tail.
+        if split == body.len() {
             return;
         }
+
+        let older = &body[..split];
+        let recent = body[split..].to_vec();
 
         if older.len() < 2 {
             obs::log_compaction(older.len(), timer.elapsed_ms(), false);
@@ -2107,6 +2110,96 @@ mod tests {
             .position(|m| m.content.contains("[Summary of earlier conversation]"))
             .expect("a summary should have been injected");
         assert!(task_idx < sum_idx, "the task must come before the summary");
+    }
+
+    #[tokio::test]
+    async fn compaction_summarizes_orphaned_leading_tool_results() {
+        // When the keep_recent split lands in the middle of a tool-result batch,
+        // leading `role == "tool"` messages past the split must be folded into
+        // `older` and passed to `summarize()` rather than silently dropped, and
+        // `recent` must still start with a non-tool message.
+        let mock = Arc::new(MockProvider {
+            responses: Mutex::new(VecDeque::from(vec![response(
+                "SUMMARY: captured all tool outputs.",
+                vec![],
+            )])),
+            seen: Mutex::new(Vec::new()),
+        });
+        let mut agent = Agent::new(Config::default(), mock.clone()).unwrap();
+        agent.set_auto_save(false);
+
+        let pad = "padding ".repeat(600);
+        let calls: Vec<ToolCall> = (0..6)
+            .map(|i| ToolCall {
+                id: format!("c{i}"),
+                name: "read_file".to_string(),
+                arguments: json!({ "path": format!("file_{i}.rs") }),
+            })
+            .collect();
+
+        // Pinned user task + 13 body messages. With default keep_recent == 8,
+        // the initial split is at body[5], which is tool result #4, followed by
+        // tool result #5 (body[6]) and 6 non-tool messages (body[7..13]).
+        let mut seeded = vec![
+            Message::new("user", "ORIGINAL TASK: investigate bug"),
+            Message::assistant_tool_calls("", calls),
+        ];
+        for i in 0..6 {
+            seeded.push(Message::tool_result(
+                &format!("c{i}"),
+                "read_file",
+                &format!("ORPHAN_TOOL_OUTPUT_{i} {pad}"),
+            ));
+        }
+        seeded.push(Message::new("assistant", "Analysis after tools"));
+        seeded.push(Message::new("user", "Now fix it"));
+        seeded.push(Message::new("assistant", "Working on fix"));
+        seeded.push(Message::new("user", "How is it going?"));
+        seeded.push(Message::new("assistant", "Almost done"));
+        seeded.push(Message::new("user", "Great"));
+
+        agent.conversation.set_messages(seeded);
+        assert!(agent.conversation.estimated_tokens() >= 6000);
+
+        agent.maybe_compact().await;
+
+        // Summarizer ran once and received the orphaned leading tool results
+        // (indices 4 and 5) in its transcript instead of dropping them.
+        let seen = mock.seen.lock().unwrap();
+        assert_eq!(seen.len(), 1, "expected a single summarization call");
+        let transcript = &seen[0]
+            .iter()
+            .find(|m| m.role == "user")
+            .expect("summarization request should include user transcript")
+            .content;
+        for i in 0..6 {
+            let marker = format!("ORPHAN_TOOL_OUTPUT_{i}");
+            assert!(
+                transcript.contains(&marker),
+                "summarization transcript must include {marker}"
+            );
+        }
+        drop(seen);
+
+        // Compacted history keeps the pinned task, injects the summary, and
+        // starts `recent` at the first non-tool message (no orphaned tool).
+        let after = agent.conversation.get_messages();
+        let sum_idx = after
+            .iter()
+            .position(|m| m.content.contains("[Summary of earlier conversation]"))
+            .expect("summary message should be present");
+        let recent = &after[sum_idx + 1..];
+        assert_eq!(recent.len(), 6, "all 6 trailing non-tool messages should remain");
+        assert_ne!(
+            recent[0].role, "tool",
+            "recent tail must not start with an orphaned tool message"
+        );
+        assert_eq!(recent[0].role, "assistant");
+        assert_eq!(recent[0].content, "Analysis after tools");
+        assert!(
+            recent.iter().all(|m| m.role != "tool"),
+            "no orphaned tool messages should remain in recent"
+        );
     }
 
     #[test]
