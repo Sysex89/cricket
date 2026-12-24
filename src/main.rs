@@ -2,7 +2,7 @@ use anyhow::{Context, Result};
 use clap::{Parser, ValueEnum};
 use dirs;
 use env_logger;
-use log::{debug, error, info};
+use log::{debug, error, info, warn};
 use rustyline::{DefaultEditor, Result as RLResult};
 use std::io::IsTerminal;
 use std::path::PathBuf;
@@ -340,7 +340,9 @@ async fn run_interactive_mode(agent: &mut Agent, receipt_format: ReceiptFormat) 
         match readline {
             RLResult::Ok(line) => {
                 rl.add_history_entry(line.as_str())?;
-                rl.save_history(&history_file)?;
+                if let Err(e) = rl.save_history(&history_file) {
+                    warn!("Could not save history: {}", e);
+                }
 
                 if line.trim().is_empty() {
                     continue;
@@ -410,21 +412,25 @@ async fn run_interactive_mode(agent: &mut Agent, receipt_format: ReceiptFormat) 
                 // Process the command
                 let was_plan = agent.plan_mode();
                 let response = agent.execute_command(&line).await;
-                match response {
+                let turn_succeeded = match response {
                     Ok(output) => {
                         // Streamed answers are already printed and return empty.
                         if !output.is_empty() {
                             println!("{}", output);
                         }
+                        true
                     }
                     Err(e) => {
                         error!("Error: {}", e);
+                        false
                     }
-                }
+                };
                 emit_receipt(agent, receipt_format);
 
                 // After producing a plan, offer to carry it out.
-                if was_plan && agent.plan_mode() && prompt_yes_no("\nExecute this plan now?") {
+                if should_offer_plan_execution(was_plan, agent.plan_mode(), turn_succeeded)
+                    && prompt_yes_no("\nExecute this plan now?")
+                {
                     agent.set_plan_mode(false);
                     println!("Switching to execution mode...");
                     match agent
@@ -466,6 +472,12 @@ fn emit_receipt(agent: &mut Agent, format: ReceiptFormat) {
         },
         ReceiptFormat::Off => {}
     }
+}
+
+/// Offer to execute a plan only when the turn started and remained in plan
+/// mode and succeeded.
+fn should_offer_plan_execution(was_plan: bool, is_plan: bool, turn_succeeded: bool) -> bool {
+    turn_succeeded && was_plan && is_plan
 }
 
 /// Prompt the user for a yes/no answer, defaulting to no.
@@ -510,4 +522,19 @@ fn print_help() {
     println!("checks run (ok/FAIL), files still unverified, and tokens used.");
     println!("Choose its format at startup with --receipt text|json|off.");
     println!();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::should_offer_plan_execution;
+
+    #[test]
+    fn offers_plan_execution_only_when_plan_turn_succeeded() {
+        assert!(should_offer_plan_execution(true, true, true));
+        assert!(!should_offer_plan_execution(true, true, false));
+        assert!(!should_offer_plan_execution(true, false, true));
+        assert!(!should_offer_plan_execution(false, true, true));
+        assert!(!should_offer_plan_execution(false, false, true));
+        assert!(!should_offer_plan_execution(false, false, false));
+    }
 }

@@ -172,8 +172,8 @@ impl Config {
             ));
         }
 
-        // Validate temperature
-        if self.temperature < 0.0 || self.temperature > 1.0 {
+        // Validate temperature (rejects NaN, infinities, and out-of-range values)
+        if !(0.0..=1.0).contains(&self.temperature) {
             return Err(anyhow::anyhow!(
                 "Temperature must be between 0.0 and 1.0, got: {}",
                 self.temperature
@@ -573,6 +573,34 @@ mod tests {
             ..Default::default()
         };
         assert!(config.get_system_prompt().contains("four-space indentation"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn validate_rejects_nan_infinite_and_out_of_range_temperatures() {
+        let dir = temp_dir("temp-validate");
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -0.1, 1.1] {
+            let config = Config {
+                codebase_path: dir.clone(),
+                temperature: bad,
+                ..Default::default()
+            };
+            assert!(
+                config.validate().is_err(),
+                "expected temperature {bad:?} to be rejected"
+            );
+        }
+        for good in [0.0, 0.2, 1.0] {
+            let config = Config {
+                codebase_path: dir.clone(),
+                temperature: good,
+                ..Default::default()
+            };
+            assert!(
+                config.validate().is_ok(),
+                "expected temperature {good:?} to be accepted"
+            );
+        }
         std::fs::remove_dir_all(&dir).ok();
     }
 }

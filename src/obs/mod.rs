@@ -1,8 +1,8 @@
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
-use std::path::PathBuf;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 #[derive(Clone, Debug)]
 struct ObsConfig {
@@ -11,7 +11,7 @@ struct ObsConfig {
 }
 
 static OBS_CONFIG: OnceLock<ObsConfig> = OnceLock::new();
-static OBS_FILE: OnceLock<Mutex<File>> = OnceLock::new();
+static OBS_FILE: OnceLock<Option<Mutex<File>>> = OnceLock::new();
 
 fn get_config() -> &'static ObsConfig {
     OBS_CONFIG.get_or_init(|| {
@@ -51,23 +51,33 @@ fn dirs_like_path() -> PathBuf {
     PathBuf::from("cricket-obs.jsonl")
 }
 
+fn open_obs_file(path: &Path) -> Option<File> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            let _ = fs::create_dir_all(parent);
+        }
+    }
+    match OpenOptions::new().create(true).append(true).open(path) {
+        Ok(file) => Some(file),
+        Err(e) => {
+            log::warn!(
+                "Could not open observability log {}: {}",
+                path.display(),
+                e
+            );
+            None
+        }
+    }
+}
+
 fn get_file() -> Option<&'static Mutex<File>> {
     let cfg = get_config();
     if !cfg.enabled {
         return None;
     }
-    Some(OBS_FILE.get_or_init(|| {
-        // ensure parent dir exists
-        if let Some(parent) = cfg.path.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        let file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&cfg.path)
-            .expect("failed to open obs log file");
-        Mutex::new(file)
-    }))
+    OBS_FILE
+        .get_or_init(|| open_obs_file(&cfg.path).map(Mutex::new))
+        .as_ref()
 }
 
 fn now_ts() -> u64 {
@@ -276,7 +286,16 @@ pub fn log_latency(operation: &str, duration_ms: u64) {
 mod tests {
     use super::*;
     use std::env;
-    use std::fs;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::Duration;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = env::temp_dir().join(format!("cricket-obs-{}-{}-{}", tag, std::process::id(), n));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
 
     #[test]
     fn disabled_by_default() {
@@ -290,5 +309,22 @@ mod tests {
         let t = Timer::start();
         std::thread::sleep(Duration::from_millis(1));
         assert!(t.elapsed_ms() >= 0);
+    }
+
+    #[test]
+    fn open_obs_file_returns_none_for_directory_without_panicking() {
+        let dir = temp_dir("dir-path");
+        assert!(open_obs_file(&dir).is_none());
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn open_obs_file_succeeds_on_valid_file_path() {
+        let dir = temp_dir("valid-file");
+        let path = dir.join("nested").join("obs.jsonl");
+        let file = open_obs_file(&path);
+        assert!(file.is_some());
+        assert!(path.is_file());
+        fs::remove_dir_all(&dir).ok();
     }
 }
