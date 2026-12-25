@@ -1,0 +1,1456 @@
+//! Full-screen alternate-buffer `ratatui` TUI frontend for interactive TTY
+//! sessions.
+//!
+//! Includes:
+//! - Panic-safe [`TerminalGuard`] (raw mode, alternate screen, bracketed paste,
+//!   mouse capture) with clean suspend/resume for TTY auth/setup wizards.
+//! - Dirty-gated async event loop driving [`crate::agent::Agent`] on a
+//!   background Tokio task so scrolling, collapsible blocks, approval modals,
+//!   and `Ctrl-C` cancellation remain responsive mid-turn.
+//! - Comprehensive headless [`ratatui::backend::TestBackend`] tests.
+
+pub mod app;
+pub mod markdown;
+pub mod render;
+
+use anyhow::{Context, Result};
+use crossterm::event::{
+    self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+    Event,
+};
+use crossterm::execute;
+use crossterm::terminal::{
+    disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
+};
+use ratatui::backend::CrosstermBackend;
+use ratatui::Terminal;
+use std::io::{self, Stdout, Write};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Once};
+use std::time::Duration;
+use tokio::sync::mpsc;
+
+use crate::agent::Agent;
+use crate::catalog::{self, CatalogProvider};
+use crate::commands::{self, AuthAction, LocalTarget, ModelAction, PlanAction, SetupAction, SlashCommand};
+use crate::config;
+use crate::local;
+use crate::obs;
+use crate::receipt::ReceiptFormat;
+use crate::session;
+use crate::tui::app::{NoticeKind, TuiAction, TuiApp};
+use crate::ui;
+
+static PANIC_HOOK_INSTALLED: Once = Once::new();
+
+/// Unconditionally restore terminal state (idempotent; safe in `Drop` and panic
+/// hooks).
+pub fn restore_terminal_state() {
+    let mut out = io::stdout();
+    let _ = execute!(
+        out,
+        DisableMouseCapture,
+        DisableBracketedPaste,
+        LeaveAlternateScreen
+    );
+    let _ = disable_raw_mode();
+    let _ = execute!(out, crossterm::cursor::Show);
+    let _ = out.flush();
+}
+
+/// Panic-safe RAII guard managing raw mode, alternate screen, bracketed paste,
+/// and mouse capture for the full-screen TUI.
+pub struct TerminalGuard {
+    terminal: Terminal<CrosstermBackend<Stdout>>,
+    active: bool,
+}
+
+impl TerminalGuard {
+    /// Enter alternate-screen raw mode and install a panic hook that restores
+    /// the terminal before printing any panic payload.
+    pub fn enter() -> Result<Self> {
+        PANIC_HOOK_INSTALLED.call_once(|| {
+            let prev = std::panic::take_hook();
+            std::panic::set_hook(Box::new(move |info| {
+                restore_terminal_state();
+                prev(info);
+            }));
+        });
+
+        enable_raw_mode().context("Failed to enable terminal raw mode")?;
+        let mut stdout = io::stdout();
+        if let Err(e) = execute!(
+            stdout,
+            EnterAlternateScreen,
+            EnableBracketedPaste,
+            EnableMouseCapture
+        ) {
+            restore_terminal_state();
+            return Err(e).context("Failed to enter alternate screen");
+        }
+
+        let backend = CrosstermBackend::new(stdout);
+        let mut terminal = match Terminal::new(backend) {
+            Ok(t) => t,
+            Err(e) => {
+                restore_terminal_state();
+                return Err(e).context("Failed to initialize ratatui terminal");
+            }
+        };
+        let _ = terminal.clear();
+
+        Ok(Self {
+            terminal,
+            active: true,
+        })
+    }
+
+    pub fn terminal_mut(&mut self) -> &mut Terminal<CrosstermBackend<Stdout>> {
+        &mut self.terminal
+    }
+
+    /// Temporarily leave alternate screen and raw mode so external TTY flows
+    /// (such as `/auth login` masked paste or `/setup`) can use the normal
+    /// terminal cleanly.
+    pub fn suspend(&mut self) -> Result<()> {
+        if !self.active {
+            return Ok(());
+        }
+        restore_terminal_state();
+        self.active = false;
+        Ok(())
+    }
+
+    /// Re-enter alternate screen, raw mode, bracketed paste, and force a full
+    /// terminal redraw.
+    pub fn resume(&mut self) -> Result<()> {
+        if self.active {
+            return Ok(());
+        }
+        enable_raw_mode().context("Failed to re-enable raw mode")?;
+        execute!(
+            io::stdout(),
+            EnterAlternateScreen,
+            EnableBracketedPaste,
+            EnableMouseCapture
+        )
+        .context("Failed to re-enter alternate screen")?;
+        self.terminal.clear()?;
+        self.active = true;
+        Ok(())
+    }
+}
+
+impl Drop for TerminalGuard {
+    fn drop(&mut self) {
+        if self.active {
+            restore_terminal_state();
+            self.active = false;
+        }
+    }
+}
+
+/// Stoppable blocking thread that reads `crossterm` events and forwards them to
+/// the async TUI loop without blocking Tokio worker threads.
+struct InputReader {
+    stop: Arc<AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl InputReader {
+    fn spawn(tx: mpsc::UnboundedSender<Event>) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_flag = Arc::clone(&stop);
+        let handle = std::thread::spawn(move || {
+            while !stop_flag.load(Ordering::Relaxed) {
+                match event::poll(Duration::from_millis(50)) {
+                    Ok(true) => match event::read() {
+                        Ok(ev) => {
+                            if tx.send(ev).is_err() {
+                                break;
+                            }
+                        }
+                        Err(_) => break,
+                    },
+                    Ok(false) => {}
+                    Err(_) => break,
+                }
+            }
+        });
+        Self {
+            stop,
+            handle: Some(handle),
+        }
+    }
+
+    fn stop_and_join(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+impl Drop for InputReader {
+    fn drop(&mut self) {
+        self.stop_and_join();
+    }
+}
+
+/// Outcome returned by an async background agent task.
+enum BgTaskOutcome {
+    TurnFinished {
+        agent: Agent,
+        result: Result<String>,
+        was_plan: bool,
+    },
+    ShellFinished {
+        agent: Agent,
+        result: Result<(i32, String)>,
+    },
+    CompactFinished {
+        agent: Agent,
+        result: Result<String>,
+    },
+    ModelSwitchFinished {
+        agent: Agent,
+        result: Result<String>,
+    },
+    ModelDiscoverFinished {
+        agent: Agent,
+        result: Result<Vec<catalog::DiscoveredModel>>,
+    },
+    LocalProbeFinished {
+        agent: Agent,
+        target: LocalTarget,
+        outcome: commands::LocalProbeOutcome,
+        requested_num_ctx: usize,
+    },
+}
+
+/// Run the full-screen `ratatui` TUI interactive session.
+pub async fn run_tui(
+    mut agent: Agent,
+    receipt_format: ReceiptFormat,
+    original_root: &Path,
+    explicit_api_key: Option<&str>,
+    explicit_judge_key: Option<&str>,
+    worktree_branch: Option<String>,
+    startup_warnings: Vec<String>,
+) -> Result<Agent> {
+    let (event_tx, mut event_rx) = ui::event_channel();
+    agent.set_event_sender(Some(event_tx));
+
+    let mut app = TuiApp::new(
+        agent.config().codebase_path.clone(),
+        agent.telemetry_snapshot(),
+        worktree_branch,
+    );
+    let existing = agent.conversation_messages();
+    if !existing.is_empty() {
+        app.load_messages(&existing);
+    }
+    for w in startup_warnings {
+        app.push_notice(NoticeKind::Warning, w);
+    }
+
+    let mut guard = TerminalGuard::enter()?;
+    let (mut input_tx, mut input_rx) = mpsc::unbounded_channel::<Event>();
+    let mut reader = InputReader::spawn(input_tx.clone());
+
+    let mut agent_slot: Option<Agent> = Some(agent);
+    let mut active_cancel = agent_slot.as_ref().unwrap().cancel_token();
+    let mut bg_task: Option<tokio::task::JoinHandle<BgTaskOutcome>> = None;
+    let mut spinner_interval = tokio::time::interval(Duration::from_millis(120));
+    spinner_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    let run_result: Result<()> = loop {
+        // Dirty-gated redraw: only paint when state has changed.
+        if app.is_dirty() {
+            if let Err(e) = guard.terminal_mut().draw(|frame| render::draw(frame, &mut app)) {
+                break Err(e).context("Failed to draw TUI frame");
+            }
+            app.clear_dirty();
+        }
+
+        // Wait reactively for input events, agent events, task completion, or
+        // spinner ticks (spinner ticks only wake when `app.is_busy()`).
+        tokio::select! {
+            Some(ev) = input_rx.recv() => {
+                let action = match ev {
+                    Event::Key(key) => {
+                        // Ignore key release/repeat if terminal reports them
+                        if key.kind == crossterm::event::KeyEventKind::Release {
+                            TuiAction::None
+                        } else {
+                            app.handle_key(key)
+                        }
+                    }
+                    Event::Paste(text) => {
+                        app.handle_paste(&text);
+                        TuiAction::None
+                    }
+                    Event::Mouse(mouse) => {
+                        app.handle_mouse(mouse);
+                        TuiAction::None
+                    }
+                    Event::Resize(_, _) => {
+                        app.mark_dirty();
+                        TuiAction::None
+                    }
+                    _ => TuiAction::None,
+                };
+
+                match action {
+                    TuiAction::None => {}
+                    TuiAction::Quit => break Ok(()),
+                    TuiAction::CancelTurn => {
+                        active_cancel.cancel();
+                        app.push_notice(NoticeKind::Warning, "Cancelling active turn (^C)…");
+                    }
+                    TuiAction::SubmitPrompt(prompt) => {
+                        if let Some(mut owned) = agent_slot.take() {
+                            active_cancel = owned.cancel_token();
+                            active_cancel.reset();
+                            let was_plan = owned.plan_mode();
+                            app.busy = true;
+                            bg_task = Some(tokio::spawn(async move {
+                                let result = owned.execute_command(&prompt).await;
+                                BgTaskOutcome::TurnFinished {
+                                    agent: owned,
+                                    result,
+                                    was_plan,
+                                }
+                            }));
+                        }
+                    }
+                    TuiAction::RunShell(cmd) => {
+                        if let Some(owned) = agent_slot.take() {
+                            active_cancel = owned.cancel_token();
+                            active_cancel.reset();
+                            let cancel = active_cancel.clone();
+                            app.busy = true;
+                            bg_task = Some(tokio::spawn(async move {
+                                let result = tokio::select! {
+                                    biased;
+                                    _ = cancel.cancelled() => Err(anyhow::anyhow!("Shell command interrupted (^C)")),
+                                    res = owned.run_user_shell(&cmd) => res,
+                                };
+                                BgTaskOutcome::ShellFinished {
+                                    agent: owned,
+                                    result,
+                                }
+                            }));
+                        }
+                    }
+                    TuiAction::SelectModel(spec) => {
+                        if let Some(mut owned) = agent_slot.take() {
+                            let root_buf = original_root.to_path_buf();
+                            let key_owned = explicit_api_key.map(str::to_string);
+                            app.busy = true;
+                            bg_task = Some(tokio::spawn(async move {
+                                let res = match catalog::resolve_model_target(
+                                    &spec,
+                                    owned.config().provider,
+                                    owned.config().api_url.as_deref(),
+                                ) {
+                                    Ok(target) => {
+                                        owned
+                                            .switch_model(target, &root_buf, key_owned.as_deref())
+                                            .await
+                                    }
+                                    Err(e) => Err(e),
+                                };
+                                BgTaskOutcome::ModelSwitchFinished {
+                                    agent: owned,
+                                    result: res,
+                                }
+                            }));
+                        }
+                    }
+                    TuiAction::SelectLocalTarget(target) => {
+                        if let Some(mut owned) = agent_slot.take() {
+                            let root_buf = original_root.to_path_buf();
+                            let key_owned = explicit_api_key.map(str::to_string);
+                            app.busy = true;
+                            bg_task = Some(tokio::spawn(async move {
+                                let res = owned
+                                    .switch_model(target, &root_buf, key_owned.as_deref())
+                                    .await;
+                                BgTaskOutcome::ModelSwitchFinished {
+                                    agent: owned,
+                                    result: res,
+                                }
+                            }));
+                        }
+                    }
+                    TuiAction::ResumeSession(id) => {
+                        if let Some(agent_ref) = agent_slot.as_mut() {
+                            match session::Session::load(&id) {
+                                Ok(loaded) => {
+                                    let count = loaded.messages.len();
+                                    match agent_ref.resume(loaded) {
+                                        Ok(()) => {
+                                            app.load_messages(&agent_ref.conversation_messages());
+                                            app.telemetry = agent_ref.telemetry_snapshot();
+                                            app.push_notice(
+                                                NoticeKind::Info,
+                                                format!("Resumed session {id} ({count} messages)."),
+                                            );
+                                        }
+                                        Err(e) => app.push_notice(
+                                            NoticeKind::Error,
+                                            format!("Could not resume session {id}: {e:#}"),
+                                        ),
+                                    }
+                                }
+                                Err(e) => app.push_notice(
+                                    NoticeKind::Error,
+                                    format!("Could not load session {id}: {e:#}"),
+                                ),
+                            }
+                        }
+                    }
+                    TuiAction::RunSlashCommand(cmd) => {
+                        if app.busy {
+                            app.push_notice(
+                                NoticeKind::Warning,
+                                "Wait for the active turn to finish or press Ctrl-C first.",
+                            );
+                        } else if let Some(owned) = agent_slot.take() {
+                            let dispatch = handle_tui_slash_command(
+                                cmd,
+                                owned,
+                                &mut app,
+                                &mut guard,
+                                &mut reader,
+                                &mut input_tx,
+                                &mut input_rx,
+                                original_root,
+                                explicit_api_key,
+                                explicit_judge_key,
+                            )
+                            .await;
+                            match dispatch {
+                                Ok(SlashDispatch::Done(returned_agent)) => {
+                                    app.telemetry = returned_agent.telemetry_snapshot();
+                                    agent_slot = Some(returned_agent);
+                                }
+                                Ok(SlashDispatch::Spawned(handle)) => {
+                                    app.busy = true;
+                                    bg_task = Some(handle);
+                                }
+                                Ok(SlashDispatch::Quit(returned_agent)) => {
+                                    agent_slot = Some(returned_agent);
+                                    break Ok(());
+                                }
+                                Err((returned_agent, e)) => {
+                                    app.push_notice(NoticeKind::Error, format!("{e:#}"));
+                                    agent_slot = Some(returned_agent);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Some(agent_event) = event_rx.recv() => {
+                // In TUI mode, respect `--receipt off` by omitting ReceiptReady entries
+                // while still logging obs when the turn finishes.
+                match agent_event {
+                    ui::AgentEvent::ReceiptReady { .. } if receipt_format == ReceiptFormat::Off => {}
+                    other => app.apply_agent_event(other),
+                }
+            }
+            outcome = async {
+                match bg_task.as_mut() {
+                    Some(handle) => Some(handle.await),
+                    None => std::future::pending().await,
+                }
+            } => {
+                bg_task = None;
+                // Drain any buffered AgentEvents emitted before task completion.
+                while let Ok(ev) = event_rx.try_recv() {
+                    match ev {
+                        ui::AgentEvent::ReceiptReady { .. } if receipt_format == ReceiptFormat::Off => {}
+                        other => app.apply_agent_event(other),
+                    }
+                }
+                match outcome {
+                    Some(Ok(BgTaskOutcome::TurnFinished { mut agent, result, was_plan })) => {
+                        if let Some(receipt) = agent.take_receipt() {
+                            obs::log_receipt(&receipt.to_json());
+                        }
+                        let turn_succeeded = result.is_ok();
+                        if let Ok(ref text) = result {
+                            // Direct tool calls return output text without an AssistantMessage event.
+                            if !text.trim().is_empty()
+                                && !matches!(
+                                    app.entries.last(),
+                                    Some(crate::tui::app::TranscriptEntry::Assistant { .. })
+                                        | Some(crate::tui::app::TranscriptEntry::Receipt(_))
+                                )
+                            {
+                                app.push_notice(NoticeKind::Info, text.clone());
+                            }
+                        }
+                        app.busy = false;
+                        app.telemetry = agent.telemetry_snapshot();
+                        app.refresh_git_branch();
+                        if turn_succeeded && was_plan && agent.plan_mode() {
+                            app.push_notice(
+                                NoticeKind::Info,
+                                "Plan complete. Run /plan off and send a message to execute the plan.",
+                            );
+                        }
+                        agent_slot = Some(agent);
+                        app.mark_dirty();
+                    }
+                    Some(Ok(BgTaskOutcome::ShellFinished { agent, result })) => {
+                        app.busy = false;
+                        match result {
+                            Ok((code, output)) => {
+                                let mut msg = output;
+                                if code != 0 {
+                                    if !msg.is_empty() && !msg.ends_with('\n') {
+                                        msg.push('\n');
+                                    }
+                                    msg.push_str(&format!("[exit status {code}]"));
+                                }
+                                if msg.is_empty() {
+                                    msg = "(no output)".to_string();
+                                }
+                                app.push_notice(
+                                    if code == 0 { NoticeKind::Info } else { NoticeKind::Warning },
+                                    msg,
+                                );
+                            }
+                            Err(e) => app.push_notice(NoticeKind::Error, format!("Shell error: {e:#}")),
+                        }
+                        app.telemetry = agent.telemetry_snapshot();
+                        app.refresh_git_branch();
+                        agent_slot = Some(agent);
+                    }
+                    Some(Ok(BgTaskOutcome::CompactFinished { agent, result })) => {
+                        app.busy = false;
+                        match result {
+                            Ok(msg) => app.push_notice(NoticeKind::Info, msg),
+                            Err(e) => app.push_notice(NoticeKind::Error, format!("Compaction failed: {e:#}")),
+                        }
+                        app.telemetry = agent.telemetry_snapshot();
+                        agent_slot = Some(agent);
+                    }
+                    Some(Ok(BgTaskOutcome::ModelSwitchFinished { agent, result })) => {
+                        app.busy = false;
+                        match result {
+                            Ok(msg) => app.push_notice(NoticeKind::Info, msg),
+                            Err(e) => app.push_notice(NoticeKind::Error, format!("Model switch failed: {e:#}")),
+                        }
+                        app.telemetry = agent.telemetry_snapshot();
+                        agent_slot = Some(agent);
+                    }
+                    Some(Ok(BgTaskOutcome::ModelDiscoverFinished { agent, result })) => {
+                        app.busy = false;
+                        match result {
+                            Ok(models) => {
+                                let cp = CatalogProvider::from_config(
+                                    agent.config().provider,
+                                    agent.config().api_url.as_deref(),
+                                );
+                                app.open_model_picker(cp, &agent.config().model, &models);
+                            }
+                            Err(e) => app.push_notice(
+                                NoticeKind::Error,
+                                format!("Model discovery failed: {e:#}"),
+                            ),
+                        }
+                        agent_slot = Some(agent);
+                    }
+                    Some(Ok(BgTaskOutcome::LocalProbeFinished {
+                        agent,
+                        target,
+                        outcome,
+                        requested_num_ctx,
+                    })) => {
+                        app.busy = false;
+                        app.push_notice(NoticeKind::Info, outcome.report);
+                        if target != LocalTarget::Status {
+                            let choices = local::build_local_choices(
+                                outcome.ollama.as_ref(),
+                                outcome.llamacpp.as_ref(),
+                                requested_num_ctx,
+                            );
+                            if !choices.is_empty() {
+                                app.open_local_picker(choices);
+                            }
+                        }
+                        agent_slot = Some(agent);
+                    }
+                    Some(Err(join_err)) => {
+                        break Err(anyhow::anyhow!("Background agent task panicked: {join_err}"));
+                    }
+                    None => {}
+                }
+            }
+            _ = spinner_interval.tick(), if app.is_busy() => {
+                app.tick();
+            }
+        }
+    };
+
+    // Ensure reader thread stops and terminal restores before returning.
+    reader.stop_and_join();
+    drop(guard);
+
+    // Retrieve the owned Agent cleanly (cancelling any still-running background task).
+    let mut final_agent = if let Some(a) = agent_slot {
+        a
+    } else if let Some(handle) = bg_task {
+        active_cancel.cancel();
+        match handle.await {
+            Ok(BgTaskOutcome::TurnFinished { agent, .. })
+            | Ok(BgTaskOutcome::ShellFinished { agent, .. })
+            | Ok(BgTaskOutcome::CompactFinished { agent, .. })
+            | Ok(BgTaskOutcome::ModelSwitchFinished { agent, .. })
+            | Ok(BgTaskOutcome::ModelDiscoverFinished { agent, .. })
+            | Ok(BgTaskOutcome::LocalProbeFinished { agent, .. }) => agent,
+            Err(e) => return Err(anyhow::anyhow!("Background task failed on exit: {e}")),
+        }
+    } else {
+        anyhow::bail!("Agent ownership lost during TUI shutdown");
+    };
+    final_agent.set_event_sender(None);
+    run_result?;
+    Ok(final_agent)
+}
+
+enum SlashDispatch {
+    Done(Agent),
+    Spawned(tokio::task::JoinHandle<BgTaskOutcome>),
+    Quit(Agent),
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_tui_slash_command(
+    cmd: SlashCommand,
+    mut agent: Agent,
+    app: &mut TuiApp,
+    guard: &mut TerminalGuard,
+    reader: &mut InputReader,
+    input_tx: &mut mpsc::UnboundedSender<Event>,
+    input_rx: &mut mpsc::UnboundedReceiver<Event>,
+    original_root: &Path,
+    explicit_api_key: Option<&str>,
+    explicit_judge_key: Option<&str>,
+) -> std::result::Result<SlashDispatch, (Agent, anyhow::Error)> {
+    match cmd {
+        SlashCommand::Quit => return Ok(SlashDispatch::Quit(agent)),
+        SlashCommand::Help => {
+            let mut text = commands::format_help();
+            text.push_str("\nTUI shortcuts:\n");
+            text.push_str("  Ctrl-O                                         Toggle tool-call outputs\n");
+            text.push_str("  Ctrl-T                                         Toggle reasoning/thinking blocks\n");
+            text.push_str("  Shift+Enter / Alt+Enter / Ctrl-J               Insert newline in composer\n");
+            text.push_str("  PageUp / PageDown / Mouse Wheel                Scroll transcript\n");
+            text.push_str("  / and @                                        Open command / file fuzzy popups\n");
+            app.push_notice(NoticeKind::Info, text);
+        }
+        SlashCommand::About => {
+            let text = format!(
+                "Cricket v{} — CLI coding agent tuned for small & open-weights LLMs\n\
+                 Active: {} ({})  |  Workspace: {}\n\
+                 Wordmark typeface: Orbitron ExtraBold (SIL Open Font License 1.1)",
+                env!("CARGO_PKG_VERSION"),
+                agent.config().model,
+                agent.config().provider,
+                agent.config().codebase_path.display()
+            );
+            app.push_notice(NoticeKind::About, text);
+        }
+        SlashCommand::Clear => {
+            app.clear_transcript();
+        }
+        SlashCommand::Tools => {
+            let mut out = String::from("Available tools:\n");
+            for (name, desc) in agent.list_tools() {
+                out.push_str(&format!("  {name}: {desc}\n"));
+            }
+            app.push_notice(NoticeKind::Info, out.trim_end());
+        }
+        SlashCommand::Sessions => match session::list_sessions() {
+            Ok(sessions) => app.open_sessions_picker(&sessions, agent.session_id()),
+            Err(e) => app.push_notice(NoticeKind::Error, format!("Could not list sessions: {e}")),
+        },
+        SlashCommand::Resume(target) => {
+            let id = if target.eq_ignore_ascii_case("latest") {
+                match session::latest_session_id() {
+                    Some(id) => id,
+                    None => {
+                        app.push_notice(NoticeKind::Info, "No saved sessions to resume.");
+                        return Ok(SlashDispatch::Done(agent));
+                    }
+                }
+            } else {
+                target
+            };
+            match session::Session::load(&id) {
+                Ok(loaded) => {
+                    let count = loaded.messages.len();
+                    match agent.resume(loaded) {
+                        Ok(()) => {
+                            app.load_messages(&agent.conversation_messages());
+                            app.push_notice(
+                                NoticeKind::Info,
+                                format!("Resumed session {id} ({count} messages)."),
+                            );
+                        }
+                        Err(e) => app.push_notice(
+                            NoticeKind::Error,
+                            format!("Could not resume session {id}: {e:#}"),
+                        ),
+                    }
+                }
+                Err(e) => app.push_notice(
+                    NoticeKind::Error,
+                    format!("Could not load session {id}: {e:#}"),
+                ),
+            }
+        }
+        SlashCommand::Save => match agent.save_session() {
+            Ok(path) => app.push_notice(
+                NoticeKind::Info,
+                format!("Saved session to {}", path.display()),
+            ),
+            Err(e) => app.push_notice(NoticeKind::Error, format!("Could not save session: {e:#}")),
+        },
+        SlashCommand::New => match agent.new_session() {
+            Ok(()) => {
+                app.clear_transcript();
+                app.push_notice(
+                    NoticeKind::Info,
+                    format!("Started new session {}", agent.session_id()),
+                );
+            }
+            Err(e) => return Err((agent, e)),
+        },
+        SlashCommand::Compact => {
+            let handle = tokio::spawn(async move {
+                let result = agent.compact_now().await;
+                BgTaskOutcome::CompactFinished { agent, result }
+            });
+            return Ok(SlashDispatch::Spawned(handle));
+        }
+        SlashCommand::Undo => match agent.undo_last_turn() {
+            Ok(msg) => app.push_notice(NoticeKind::Info, msg),
+            Err(e) => app.push_notice(NoticeKind::Error, format!("Could not undo: {e:#}")),
+        },
+        SlashCommand::Cache => app.push_notice(NoticeKind::Info, agent.cache_report()),
+        SlashCommand::Status => app.push_notice(NoticeKind::Info, agent.status_report()),
+        SlashCommand::Permissions => {
+            app.push_notice(NoticeKind::Info, agent.permissions_report())
+        }
+        SlashCommand::Plan(action) => match action {
+            PlanAction::On => {
+                agent.set_plan_mode(true);
+                app.push_notice(
+                    NoticeKind::Info,
+                    "Plan mode ON — read-only. Describe the task; I'll propose a plan.",
+                );
+            }
+            PlanAction::Off => {
+                agent.set_plan_mode(false);
+                app.push_notice(NoticeKind::Info, "Plan mode OFF — changes are now allowed.");
+            }
+            PlanAction::Status => {
+                app.push_notice(
+                    NoticeKind::Info,
+                    format!(
+                        "Plan mode is currently {}.",
+                        if agent.plan_mode() { "ON" } else { "OFF" }
+                    ),
+                );
+            }
+        },
+        SlashCommand::Model(action) => match action {
+            ModelAction::Show | ModelAction::List => {
+                let cp = CatalogProvider::from_config(
+                    agent.config().provider,
+                    agent.config().api_url.as_deref(),
+                );
+                app.open_model_picker(cp, &agent.config().model, &[]);
+            }
+            ModelAction::Discover => {
+                let handle = tokio::spawn(async move {
+                    let result = catalog::discover_models(agent.config()).await;
+                    BgTaskOutcome::ModelDiscoverFinished { agent, result }
+                });
+                return Ok(SlashDispatch::Spawned(handle));
+            }
+            ModelAction::Select(spec) => {
+                let root_buf = original_root.to_path_buf();
+                let key_owned = explicit_api_key.map(str::to_string);
+                let handle = tokio::spawn(async move {
+                    let result = match catalog::resolve_model_target(
+                        &spec,
+                        agent.config().provider,
+                        agent.config().api_url.as_deref(),
+                    ) {
+                        Ok(target) => {
+                            agent
+                                .switch_model(target, &root_buf, key_owned.as_deref())
+                                .await
+                        }
+                        Err(e) => Err(e),
+                    };
+                    BgTaskOutcome::ModelSwitchFinished { agent, result }
+                });
+                return Ok(SlashDispatch::Spawned(handle));
+            }
+        },
+        SlashCommand::Local(target) => {
+            let ollama_base = if agent.config().provider == crate::Provider::Ollama {
+                agent
+                    .config()
+                    .api_url
+                    .as_deref()
+                    .unwrap_or(local::DEFAULT_OLLAMA_BASE_URL)
+                    .to_string()
+            } else {
+                local::DEFAULT_OLLAMA_BASE_URL.to_string()
+            };
+            let llamacpp_base = if CatalogProvider::from_config(
+                agent.config().provider,
+                agent.config().api_url.as_deref(),
+            ) == CatalogProvider::Llamacpp
+            {
+                agent
+                    .config()
+                    .api_url
+                    .as_deref()
+                    .unwrap_or(local::DEFAULT_LLAMACPP_BASE_URL)
+                    .to_string()
+            } else {
+                local::DEFAULT_LLAMACPP_BASE_URL.to_string()
+            };
+            let requested_num_ctx = agent
+                .config()
+                .num_ctx
+                .unwrap_or(crate::llm::providers::DEFAULT_OLLAMA_NUM_CTX);
+            let handle = tokio::spawn(async move {
+                let outcome = commands::probe_local_target(
+                    target,
+                    &ollama_base,
+                    &llamacpp_base,
+                    requested_num_ctx,
+                )
+                .await;
+                BgTaskOutcome::LocalProbeFinished {
+                    agent,
+                    target,
+                    outcome,
+                    requested_num_ctx,
+                }
+            });
+            return Ok(SlashDispatch::Spawned(handle));
+        }
+        SlashCommand::Auth(action) => {
+            let needs_tty = matches!(action, AuthAction::Login { .. });
+            let mutates = matches!(
+                action,
+                AuthAction::Login { .. } | AuthAction::Logout { .. }
+            );
+            if needs_tty {
+                reader.stop_and_join();
+                let _ = guard.suspend();
+            }
+            let res = commands::handle_auth_action(
+                &action,
+                agent.config().provider,
+                agent.config().api_url.as_deref(),
+                original_root,
+                &session::cricket_home(),
+                explicit_api_key,
+                explicit_judge_key,
+            )
+            .await;
+            if needs_tty {
+                let _ = guard.resume();
+                let (new_tx, new_rx) = mpsc::unbounded_channel();
+                *input_tx = new_tx;
+                *input_rx = new_rx;
+                *reader = InputReader::spawn(input_tx.clone());
+                app.mark_dirty();
+            }
+            match res {
+                Ok(msg) => {
+                    app.push_notice(NoticeKind::Info, msg);
+                    if mutates {
+                        match agent
+                            .refresh_auth(original_root, explicit_api_key, explicit_judge_key)
+                            .await
+                        {
+                            Ok(true) => app.push_notice(
+                                NoticeKind::Info,
+                                "Refreshed active session credentials.",
+                            ),
+                            Ok(false) => {}
+                            Err(e) => app.push_notice(
+                                NoticeKind::Warning,
+                                format!("Could not refresh session credentials: {e:#}"),
+                            ),
+                        }
+                    }
+                }
+                Err(e) => app.push_notice(NoticeKind::Error, format!("Auth error: {e:#}")),
+            }
+        }
+        SlashCommand::Setup(action) => match action {
+            SetupAction::Show => {
+                let loaded = config::load_user_config().ok();
+                let path = config::user_config_path();
+                app.push_notice(
+                    NoticeKind::Info,
+                    commands::format_setup_summary(
+                        agent.config(),
+                        agent.compact_threshold(),
+                        loaded.as_ref(),
+                        &path,
+                        original_root,
+                        explicit_api_key,
+                    ),
+                );
+            }
+            SetupAction::Save => {
+                let mut next = config::load_user_config().unwrap_or_default();
+                let cp = CatalogProvider::from_config(
+                    agent.config().provider,
+                    agent.config().api_url.as_deref(),
+                );
+                next.provider = Some(cp.as_str().to_string());
+                next.model = Some(agent.config().model.clone());
+                next.light_model = agent.config().light_model.clone();
+                next.api_url = agent.config().api_url.clone();
+                next.compact_threshold = Some(agent.compact_threshold());
+                next.num_ctx = agent.config().num_ctx;
+                next.max_tokens = Some(agent.config().max_tokens);
+                next.temperature = Some(agent.config().temperature);
+                next.timeout = Some(agent.config().timeout);
+                match config::save_user_config(&next) {
+                    Ok(path) => app.push_notice(
+                        NoticeKind::Info,
+                        format!("Saved defaults to {} (0o600).", path.display()),
+                    ),
+                    Err(e) => app.push_notice(
+                        NoticeKind::Error,
+                        format!("Could not save config.toml: {e:#}"),
+                    ),
+                }
+            }
+            SetupAction::Wizard => {
+                reader.stop_and_join();
+                let _ = guard.suspend();
+                let res = crate::run_interactive_setup_wizard(
+                    &mut agent,
+                    original_root,
+                    explicit_api_key,
+                    explicit_judge_key,
+                )
+                .await;
+                let _ = guard.resume();
+                let (new_tx, new_rx) = mpsc::unbounded_channel();
+                *input_tx = new_tx;
+                *input_rx = new_rx;
+                *reader = InputReader::spawn(input_tx.clone());
+                app.mark_dirty();
+                match res {
+                    Ok(()) => app.push_notice(NoticeKind::Info, "Setup updated."),
+                    Err(e) => app.push_notice(NoticeKind::Warning, format!("Setup cancelled: {e:#}")),
+                }
+            }
+        },
+    }
+    Ok(SlashDispatch::Done(agent))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use ratatui::backend::TestBackend;
+    use tokio::sync::oneshot;
+
+    use crate::tui::app::{detect_git_branch, TuiApp};
+    use crate::ui::{AgentEvent, ApprovalDecision, TelemetrySnapshot, VerifyGateStatus};
+
+    fn render_to_string(app: &mut TuiApp, width: u16, height: u16) -> String {
+        let backend = TestBackend::new(width, height);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| render::draw(frame, app))
+            .unwrap();
+        let buf = terminal.backend().buffer();
+        let mut out = String::new();
+        for y in 0..height {
+            for x in 0..width {
+                out.push_str(buf[(x, y)].symbol());
+            }
+            out.push('\n');
+        }
+        out
+    }
+
+    fn key(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    fn ctrl(c: char) -> KeyEvent {
+        KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL)
+    }
+
+    fn sample_app() -> TuiApp {
+        let mut telemetry = TelemetrySnapshot::default();
+        telemetry.model = "mistral-small-latest".to_string();
+        telemetry.provider = "Mistral".to_string();
+        telemetry.context_tokens = 25_600;
+        telemetry.context_window = 128_000;
+        telemetry.cache_hit_rate = Some(0.82);
+        telemetry.sandboxed = true;
+        telemetry.verify_status = VerifyGateStatus::Verified;
+        TuiApp::new(
+            std::path::PathBuf::from("/tmp/cricket-demo"),
+            telemetry,
+            Some("cricket/phase4".to_string()),
+        )
+    }
+
+    #[test]
+    fn welcome_card_renders_orbitron_banner_wide_and_narrow() {
+        // Wide terminal (>= 68 cols) renders multi-row Unicode quadrant Orbitron wordmark
+        let mut wide_app = sample_app();
+        let wide_screen = render_to_string(&mut wide_app, 100, 30);
+        assert!(
+            wide_screen.contains('█') || wide_screen.contains('▀') || wide_screen.contains('▄'),
+            "expected multi-row Orbitron quadrant banner on wide terminal:\n{wide_screen}"
+        );
+        assert!(wide_screen.contains("Quickstart:"), "{wide_screen}");
+
+        // Narrow terminal (< 68 cols) degrades cleanly to single-line "Cricket L I"
+        let mut narrow_app = sample_app();
+        let narrow_screen = render_to_string(&mut narrow_app, 60, 24);
+        assert!(narrow_screen.contains("Cricket L I"), "{narrow_screen}");
+    }
+
+    #[test]
+    fn dirty_gating_and_streaming_markdown_transcript_and_scrolling() {
+        let mut app = sample_app();
+        assert!(app.is_dirty());
+        let _ = render_to_string(&mut app, 90, 20);
+        app.clear_dirty();
+        assert!(!app.is_dirty());
+
+        // Idle tick must NOT dirty the app (prevents busy redraw loops)
+        app.tick();
+        assert!(!app.is_dirty());
+
+        app.apply_agent_event(AgentEvent::TurnStarted {
+            input: "Explain src/main.rs".into(),
+        });
+        assert!(app.is_dirty());
+        assert!(app.is_busy());
+        app.clear_dirty();
+
+        // Busy tick DOES mark dirty for spinner animation
+        app.tick();
+        assert!(app.is_dirty());
+        app.clear_dirty();
+
+        app.apply_agent_event(AgentEvent::TextDelta {
+            text: "# Summary\n\n".into(),
+        });
+        app.apply_agent_event(AgentEvent::TextDelta {
+            text: "Uses `ratatui` and **crossterm**.\n".into(),
+        });
+        // Add enough lines to overflow the viewport for scrolling test
+        for i in 1..=30 {
+            app.apply_agent_event(AgentEvent::TextDelta {
+                text: format!("- bullet line {i}\n"),
+            });
+        }
+        app.apply_agent_event(AgentEvent::StreamFinished {
+            had_text: true,
+            trailing_note: None,
+        });
+        app.apply_agent_event(AgentEvent::TurnFinished {
+            succeeded: true,
+            unverified: false,
+        });
+        assert!(!app.is_busy());
+
+        let bottom_screen = render_to_string(&mut app, 90, 20);
+        assert!(bottom_screen.contains("bullet line 30"), "{bottom_screen}");
+        assert!(app.follow_bottom);
+
+        // PageUp detaches from bottom and scrolls up
+        app.handle_key(key(KeyCode::PageUp));
+        app.handle_key(key(KeyCode::PageUp));
+        app.handle_key(key(KeyCode::PageUp));
+        assert!(!app.follow_bottom);
+        let top_screen = render_to_string(&mut app, 90, 20);
+        assert!(top_screen.contains("Summary"), "{top_screen}");
+        assert!(top_screen.contains("SCROLLED"), "{top_screen}");
+    }
+
+    #[test]
+    fn collapsible_tool_call_and_reasoning_blocks_toggle_via_ctrl_o_and_ctrl_t() {
+        let mut app = sample_app();
+        app.apply_agent_event(AgentEvent::TurnStarted {
+            input: "check code".into(),
+        });
+        app.apply_agent_event(AgentEvent::ReasoningDelta {
+            text: "secret thought line 1\nsecret thought line 2".into(),
+        });
+        app.apply_agent_event(AgentEvent::ToolCallStarted {
+            id: "tc1".into(),
+            name: "read_file".into(),
+            args_summary: "path=\"src/main.rs\"".into(),
+        });
+        app.apply_agent_event(AgentEvent::ToolCallFinished {
+            id: "tc1".into(),
+            name: "read_file".into(),
+            ok: true,
+            duration_ms: 42,
+            output_preview: "1:abcd|fn main() {}".into(),
+        });
+
+        // Collapsed by default: headers visible, bodies hidden
+        let collapsed = render_to_string(&mut app, 100, 24);
+        assert!(collapsed.contains("Thinking"), "{collapsed}");
+        assert!(collapsed.contains("read_file"), "{collapsed}");
+        assert!(!collapsed.contains("secret thought line 1"), "{collapsed}");
+        assert!(!collapsed.contains("fn main() {}"), "{collapsed}");
+
+        // Ctrl-T expands reasoning block
+        app.handle_key(ctrl('t'));
+        let reasoning_open = render_to_string(&mut app, 100, 24);
+        assert!(reasoning_open.contains("secret thought line 1"), "{reasoning_open}");
+        assert!(!reasoning_open.contains("fn main() {}"), "{reasoning_open}");
+
+        // Ctrl-O expands tool-call output preview
+        app.handle_key(ctrl('o'));
+        let both_open = render_to_string(&mut app, 100, 24);
+        assert!(both_open.contains("secret thought line 1"), "{both_open}");
+        assert!(both_open.contains("fn main() {}"), "{both_open}");
+
+        // Toggle back closed
+        app.handle_key(ctrl('t'));
+        app.handle_key(ctrl('o'));
+        let closed_again = render_to_string(&mut app, 100, 24);
+        assert!(!closed_again.contains("secret thought line 1"), "{closed_again}");
+        assert!(!closed_again.contains("fn main() {}"), "{closed_again}");
+    }
+
+    #[test]
+    fn approval_modal_scrolls_and_answers_y_n_a_e_over_oneshot() {
+        let long_diff: String = (1..=60)
+            .map(|i| format!("+added diff line {i}\n"))
+            .collect();
+
+        // [y] approve once + scrolling
+        let mut app = sample_app();
+        let (tx, mut rx) = oneshot::channel();
+        app.apply_agent_event(AgentEvent::ApprovalRequested {
+            header: "Approve edit?".into(),
+            tool_name: "edit_file".into(),
+            args_summary: "path=\"src/lib.rs\"".into(),
+            preview: Some(long_diff.clone()),
+            colored_preview: None,
+            session_choices: true,
+            response_tx: tx,
+        });
+        let modal_view = render_to_string(&mut app, 100, 28);
+        assert!(modal_view.contains("Approval Required"), "{modal_view}");
+        assert!(modal_view.contains("added diff line 1"), "{modal_view}");
+        assert!(modal_view.contains("[y]"), "{modal_view}");
+
+        // Scroll down inside modal
+        app.handle_key(key(KeyCode::PageDown));
+        app.handle_key(key(KeyCode::PageDown));
+        let scrolled_view = render_to_string(&mut app, 100, 28);
+        assert!(scrolled_view.contains("added diff line 25"), "{scrolled_view}");
+
+        app.handle_key(key(KeyCode::Char('y')));
+        assert_eq!(rx.try_recv().unwrap(), ApprovalDecision::ApproveOnce);
+        assert!(app.approval_modal.is_none());
+
+        // [n] deny
+        let (tx, mut rx) = oneshot::channel();
+        app.apply_agent_event(AgentEvent::ApprovalRequested {
+            header: "Approve?".into(),
+            tool_name: "bash".into(),
+            args_summary: "command=\"rm -rf foo\"".into(),
+            preview: Some("$ rm -rf foo".into()),
+            colored_preview: None,
+            session_choices: true,
+            response_tx: tx,
+        });
+        app.handle_key(key(KeyCode::Char('n')));
+        assert_eq!(rx.try_recv().unwrap(), ApprovalDecision::Deny);
+
+        // [a] approve session
+        let (tx, mut rx) = oneshot::channel();
+        app.apply_agent_event(AgentEvent::ApprovalRequested {
+            header: "Approve?".into(),
+            tool_name: "write_file".into(),
+            args_summary: "path=\"a.rs\"".into(),
+            preview: Some("+fn a() {}".into()),
+            colored_preview: None,
+            session_choices: true,
+            response_tx: tx,
+        });
+        app.handle_key(key(KeyCode::Char('a')));
+        assert_eq!(rx.try_recv().unwrap(), ApprovalDecision::ApproveAllSession);
+
+        // [e] deny with edit/feedback note
+        let (tx, mut rx) = oneshot::channel();
+        app.apply_agent_event(AgentEvent::ApprovalRequested {
+            header: "Approve?".into(),
+            tool_name: "edit_file".into(),
+            args_summary: "path=\"a.rs\"".into(),
+            preview: Some("-x\n+y".into()),
+            colored_preview: None,
+            session_choices: true,
+            response_tx: tx,
+        });
+        app.handle_key(key(KeyCode::Char('e')));
+        let fb_view = render_to_string(&mut app, 100, 28);
+        assert!(fb_view.contains("Feedback"), "{fb_view}");
+        for c in "use z instead".chars() {
+            app.handle_key(key(KeyCode::Char(c)));
+        }
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            ApprovalDecision::DenyWithFeedback("use z instead".to_string())
+        );
+    }
+
+    #[test]
+    fn slash_command_popup_and_at_file_fuzzy_popup_filter_and_select() {
+        let mut app = sample_app();
+        app.set_workspace_files_for_test(vec![
+            "Cargo.toml".into(),
+            "src/agent.rs".into(),
+            "src/main.rs".into(),
+            "src/tui/render.rs".into(),
+        ]);
+
+        // Typing "/mod" opens filtered `/` command popup matching `/model`
+        for c in "/mod".chars() {
+            app.handle_key(key(KeyCode::Char(c)));
+        }
+        assert!(app.slash_popup.is_some());
+        let slash_view = render_to_string(&mut app, 100, 28);
+        assert!(slash_view.contains("/model"), "{slash_view}");
+        let action = app.handle_key(key(KeyCode::Enter));
+        assert_eq!(
+            action,
+            TuiAction::RunSlashCommand(SlashCommand::Model(ModelAction::Show))
+        );
+
+        // Typing "inspect @trn" opens `@` fuzzy file popup matching `src/tui/render.rs`
+        for c in "inspect @trn".chars() {
+            app.handle_key(key(KeyCode::Char(c)));
+        }
+        let popup = app.file_popup.as_ref().expect("file popup should be open");
+        assert!(
+            popup.matches.iter().any(|p| p == "src/tui/render.rs"),
+            "matches: {:?}",
+            popup.matches
+        );
+        let file_view = render_to_string(&mut app, 100, 28);
+        assert!(file_view.contains("src/tui/render.rs"), "{file_view}");
+
+        // Tab inserts selected relative path
+        app.handle_key(key(KeyCode::Tab));
+        assert!(app.file_popup.is_none());
+        assert_eq!(app.composer.text(), "inspect src/tui/render.rs ");
+    }
+
+    #[test]
+    fn interactive_model_and_sessions_pickers_filter_navigate_and_select() {
+        let mut app = sample_app();
+
+        // /model picker
+        app.open_model_picker(CatalogProvider::Mistral, "mistral-small-latest", &[]);
+        let view = render_to_string(&mut app, 100, 28);
+        assert!(view.contains("Select Model"), "{view}");
+        assert!(view.contains("mistral-small-latest"), "{view}");
+
+        for c in "qwen3-coder".chars() {
+            app.handle_key(key(KeyCode::Char(c)));
+        }
+        let filtered_view = render_to_string(&mut app, 100, 28);
+        assert!(filtered_view.contains("qwen/qwen3-coder"), "{filtered_view}");
+        let action = app.handle_key(key(KeyCode::Enter));
+        assert_eq!(
+            action,
+            TuiAction::SelectModel("openrouter:qwen/qwen3-coder".to_string())
+        );
+        assert!(app.picker_modal.is_none());
+
+        // /sessions picker
+        let sessions = vec![
+            session::SessionMeta {
+                id: "sess-aaa".into(),
+                updated_at: 200,
+                message_count: 8,
+                preview: "Fix parser bug".into(),
+            },
+            session::SessionMeta {
+                id: "sess-bbb".into(),
+                updated_at: 100,
+                message_count: 3,
+                preview: "Add TUI modal".into(),
+            },
+        ];
+        app.open_sessions_picker(&sessions, "sess-aaa");
+        let sview = render_to_string(&mut app, 100, 28);
+        assert!(sview.contains("Resume Session"), "{sview}");
+        assert!(sview.contains("Fix parser bug"), "{sview}");
+        app.handle_key(key(KeyCode::Down));
+        let action = app.handle_key(key(KeyCode::Enter));
+        assert_eq!(action, TuiAction::ResumeSession("sess-bbb".to_string()));
+    }
+
+    #[test]
+    fn multiline_composer_editing_and_bracketed_paste_preserve_newlines() {
+        let mut app = sample_app();
+
+        // Type first line, insert newline with Shift+Enter, type second line
+        for c in "line one".chars() {
+            app.handle_key(key(KeyCode::Char(c)));
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT));
+        for c in "line two".chars() {
+            app.handle_key(key(KeyCode::Char(c)));
+        }
+        assert_eq!(app.composer.text(), "line one\nline two");
+        assert_eq!(app.composer.line_count(), 2);
+
+        // Bracketed paste with CRLF inserts newlines without submitting
+        app.handle_paste("\r\npasted A\npasted B");
+        assert_eq!(app.composer.text(), "line one\nline two\npasted A\npasted B");
+        assert_eq!(app.composer.line_count(), 4);
+
+        // Plain Enter submits the full multi-line prompt
+        let action = app.handle_key(key(KeyCode::Enter));
+        assert_eq!(
+            action,
+            TuiAction::SubmitPrompt("line one\nline two\npasted A\npasted B".to_string())
+        );
+        assert!(app.composer.is_empty());
+    }
+
+    #[test]
+    fn live_telemetry_footer_displays_model_worktree_sandbox_ctx_cache_and_verify() {
+        let mut app = sample_app();
+        let screen = render_to_string(&mut app, 120, 24);
+        assert!(screen.contains("mistral-small-latest"), "{screen}");
+        assert!(screen.contains("wt:cricket/phase4"), "{screen}");
+        assert!(screen.contains("SANDBOX"), "{screen}");
+        assert!(screen.contains("ctx 20%"), "{screen}");
+        assert!(screen.contains("cache 82%"), "{screen}");
+        assert!(screen.contains("verify:verified"), "{screen}");
+
+        // Update telemetry dynamically and verify redraw reflects changes
+        app.telemetry.plan_mode = true;
+        app.telemetry.verify_status = VerifyGateStatus::Pending(3);
+        app.telemetry.cache_hit_rate = None;
+        let updated = render_to_string(&mut app, 120, 24);
+        assert!(updated.contains("PLAN"), "{updated}");
+        assert!(updated.contains("verify:3 pending"), "{updated}");
+        assert!(updated.contains("cache n/a"), "{updated}");
+    }
+
+    #[test]
+    fn git_branch_detection_reads_head_without_subprocess() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".git")).unwrap();
+        std::fs::write(dir.path().join(".git/HEAD"), "ref: refs/heads/feature/tui\n").unwrap();
+        assert_eq!(
+            detect_git_branch(dir.path()).as_deref(),
+            Some("feature/tui")
+        );
+    }
+
+    #[test]
+    fn workspace_file_index_skips_ignored_dirs_and_secrets() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::create_dir_all(dir.path().join(".git")).unwrap();
+        std::fs::create_dir_all(dir.path().join("target")).unwrap();
+        std::fs::create_dir_all(dir.path().join("node_modules/pkg")).unwrap();
+        std::fs::write(dir.path().join("src/main.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(dir.path().join(".env"), "SECRET=1\n").unwrap();
+        std::fs::write(dir.path().join("key.mistral"), "secret-key\n").unwrap();
+        std::fs::write(dir.path().join(".git/config"), "[core]\n").unwrap();
+        std::fs::write(dir.path().join("target/out.bin"), "bin").unwrap();
+        std::fs::write(dir.path().join("node_modules/pkg/index.js"), "js").unwrap();
+
+        let files = crate::tui::app::collect_workspace_files(dir.path());
+        assert_eq!(files, vec!["src/main.rs".to_string()]);
+    }
+
+    #[test]
+    fn ctrl_c_cancels_when_busy_clears_composer_when_nonempty_and_quits_when_empty() {
+        let mut app = sample_app();
+
+        // Busy -> cancels active turn without quitting
+        app.busy = true;
+        assert_eq!(app.handle_key(ctrl('c')), TuiAction::CancelTurn);
+
+        // Idle with text -> clears composer
+        app.busy = false;
+        app.composer.set_text("draft text");
+        assert_eq!(app.handle_key(ctrl('c')), TuiAction::None);
+        assert!(app.composer.is_empty());
+
+        // Idle with empty composer -> quits
+        assert_eq!(app.handle_key(ctrl('c')), TuiAction::Quit);
+    }
+
+    #[test]
+    fn about_notice_and_local_picker_render_cleanly() {
+        let mut app = sample_app();
+        app.push_notice(NoticeKind::About, "Cricket v0.1.0\nActive: mistral");
+        let about_view = render_to_string(&mut app, 90, 26);
+        assert!(
+            about_view.contains('█') || about_view.contains('▀') || about_view.contains('▄'),
+            "expected Orbitron banner inside /about notice:\n{about_view}"
+        );
+        assert!(about_view.contains("Cricket v0.1.0"), "{about_view}");
+
+        let choice = crate::local::LocalChoice {
+            provider: crate::Provider::Ollama,
+            catalog_provider: CatalogProvider::Ollama,
+            model: "qwen2.5-coder:7b".to_string(),
+            api_url: Some("http://127.0.0.1:11434/api/chat".to_string()),
+            num_ctx: 16_384,
+            compact_threshold: 8_000,
+            supports_tools: Some(true),
+            warnings: Vec::new(),
+            summary_line: "ollama qwen2.5-coder:7b (16k ctx, tools)".to_string(),
+        };
+        app.open_local_picker(vec![choice]);
+        let local_view = render_to_string(&mut app, 100, 26);
+        assert!(local_view.contains("Local Models"), "{local_view}");
+        assert!(local_view.contains("ollama:qwen2.5-coder:7b"), "{local_view}");
+        match app.handle_key(key(KeyCode::Enter)) {
+            TuiAction::SelectLocalTarget(target) => {
+                assert_eq!(target.provider, crate::Provider::Ollama);
+                assert_eq!(target.model, "qwen2.5-coder:7b");
+            }
+            other => panic!("expected SelectLocalTarget, got {other:?}"),
+        }
+    }
+}

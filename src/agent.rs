@@ -12,8 +12,12 @@ use crate::hooks::HookRunner;
 use crate::judge::{JudgeConfig, JudgeMode};
 use crate::llm::providers::LLMProvider;
 use crate::llm::{
-    cancelled_error, CancelToken, Conversation, Message, RequestBuilder, StdoutSink, ToolCall,
-    ToolChoice, Usage,
+    cancelled_error, CancelToken, Conversation, Message, RequestBuilder, ToolCall, ToolChoice,
+    Usage,
+};
+use crate::ui::{
+    AgentEvent, ApprovalDecision, ChannelTokenSink, CompactionStage, EventSender, PlainFrontend,
+    PlainTokenSink, TelemetrySnapshot, VerifyGateStatus,
 };
 use crate::mcp::McpManager;
 use crate::obs;
@@ -317,6 +321,8 @@ pub struct Agent {
     judge: JudgeConfig,
     /// Connected allowlisted stdio MCP servers and deferred tool catalog.
     mcp: Option<McpManager>,
+    /// Optional async event channel decoupling Agent I/O from frontends.
+    event_tx: Option<EventSender>,
 }
 
 /// What a tool call's receipt entry needs from before the call ran.
@@ -413,7 +419,86 @@ impl Agent {
             hooks,
             judge: JudgeConfig::default(),
             mcp: None,
+            event_tx: None,
         })
+    }
+
+    /// Attach or detach an async [`EventSender`] channel for UI frontends
+    /// (`PlainFrontend` or the full-screen `ratatui` TUI).
+    pub fn set_event_sender(&mut self, tx: Option<EventSender>) {
+        self.event_tx = tx;
+    }
+
+    fn emit_event(&self, event: AgentEvent) {
+        if let Some(ref tx) = self.event_tx {
+            let _ = tx.send(event);
+        } else {
+            PlainFrontend::handle_event_stdio_sync(event);
+        }
+    }
+
+    /// Snapshot of current messages in the active conversation.
+    pub fn conversation_messages(&self) -> Vec<Message> {
+        self.conversation.get_messages()
+    }
+
+    /// Snapshot of live session telemetry for the TUI footer and observers.
+    pub fn telemetry_snapshot(&self) -> TelemetrySnapshot {
+        let cp = crate::catalog::CatalogProvider::from_config(
+            self.config.provider,
+            self.config.api_url.as_deref(),
+        );
+        let preset_ctx = crate::catalog::find_preset_for_provider(cp, &self.config.model)
+            .map(|p| p.context_window);
+        let context_window = self
+            .config
+            .num_ctx
+            .or(preset_ctx)
+            .unwrap_or(self.compact_threshold.saturating_mul(4));
+        let pending_count = self
+            .session
+            .verification
+            .as_ref()
+            .map(|v| v.pending_files.len())
+            .unwrap_or(0);
+        let verify_status = if !self.verify_enabled {
+            VerifyGateStatus::Off
+        } else if let Some(ref fail) = self.gate_failure {
+            VerifyGateStatus::Failed(fail.clone())
+        } else if pending_count > 0 {
+            VerifyGateStatus::Pending(pending_count)
+        } else if let Some(ref r) = self.last_receipt {
+            match r.status {
+                crate::receipt::ReceiptStatus::Verified => VerifyGateStatus::Verified,
+                crate::receipt::ReceiptStatus::Failed => {
+                    VerifyGateStatus::Failed("turn failed".to_string())
+                }
+                crate::receipt::ReceiptStatus::Unverified => {
+                    VerifyGateStatus::Pending(r.unverified.len().max(1))
+                }
+                crate::receipt::ReceiptStatus::NoChanges => VerifyGateStatus::Idle,
+            }
+        } else {
+            VerifyGateStatus::Idle
+        };
+
+        TelemetrySnapshot {
+            model: self.config.model.clone(),
+            provider: cp.display_name().to_string(),
+            session_id: self.session.id.clone(),
+            context_tokens: self.effective_context_tokens(),
+            compact_threshold: self.compact_threshold,
+            context_window,
+            prompt_tokens: self.total_usage.prompt_tokens,
+            completion_tokens: self.total_usage.completion_tokens,
+            cached_tokens: self.total_usage.cached_tokens,
+            cache_hit_rate: self.prefix_auditor.hit_rate(),
+            plan_mode: self.plan_mode,
+            confined: self.confine,
+            sandboxed: self.is_sandboxed(),
+            shell_enabled: self.allow_shell,
+            verify_status,
+        }
     }
 
     pub fn cancel_token(&self) -> CancelToken {
@@ -1272,6 +1357,10 @@ impl Agent {
         self.start_receipt();
         self.with_receipt(Receipt::bump_tool_calls);
         self.refresh_verification();
+        self.emit_event(AgentEvent::TurnStarted {
+            input: input.to_string(),
+        });
+        self.emit_event(AgentEvent::TelemetryUpdated(self.telemetry_snapshot()));
         let result = self.execute_direct_call(tool_name, args).await;
         self.finish_turn(result)
     }
@@ -1297,9 +1386,20 @@ impl Agent {
             }
             Decision::Allow => {}
             Decision::Ask => {
-                if self.tool_registry.is_destructive(&tool_name) && !self.approve(&tool_name, &args)
-                {
-                    return Err(anyhow::anyhow!("Skipped: user declined to run {}.", tool_name));
+                if self.tool_registry.is_destructive(&tool_name) {
+                    if let Err(feedback) = self.approve(&tool_name, &args).await {
+                        return match feedback {
+                            Some(note) => Err(anyhow::anyhow!(
+                                "Skipped: user declined to run {} with feedback: {}",
+                                tool_name,
+                                note
+                            )),
+                            None => Err(anyhow::anyhow!(
+                                "Skipped: user declined to run {}.",
+                                tool_name
+                            )),
+                        };
+                    }
                 }
             }
         }
@@ -1310,6 +1410,13 @@ impl Agent {
             arguments: serde_json::to_value(&args)?,
             parse_error: None,
         };
+        let args_summary =
+            crate::security::redact(&compact_args(&args), self.config.api_key.as_deref());
+        self.emit_event(AgentEvent::ToolCallStarted {
+            id: call.id.clone(),
+            name: tool_name.clone(),
+            args_summary,
+        });
         let probe = self.receipt_probe(&tool_name, &call.arguments);
         let timer = obs::Timer::start();
         let result = self.invoke_tool(&tool_name, args.clone()).await;
@@ -1318,6 +1425,17 @@ impl Agent {
         }
         let dur = timer.elapsed_ms();
         obs::log_tool_call(&tool_name, dur, result.is_ok(), None);
+        let preview_text = match &result {
+            Ok(t) => summarize_tool_output(t),
+            Err(e) => summarize_tool_output(&format!("Error: {:#}", e)),
+        };
+        self.emit_event(AgentEvent::ToolCallFinished {
+            id: call.id.clone(),
+            name: tool_name.clone(),
+            ok: result.is_ok(),
+            duration_ms: dur,
+            output_preview: preview_text,
+        });
         if self.is_cancelled() && result.is_err() {
             self.refresh_verification();
             return Err(cancelled_error());
@@ -1350,6 +1468,10 @@ impl Agent {
     pub async fn run_turn(&mut self, input: &str) -> Result<String> {
         self.start_receipt();
         self.refresh_verification();
+        self.emit_event(AgentEvent::TurnStarted {
+            input: input.to_string(),
+        });
+        self.emit_event(AgentEvent::TelemetryUpdated(self.telemetry_snapshot()));
         let result = self.run_turn_inner(input).await;
         if let Ok(ref answer) = result {
             if self.judge.mode != JudgeMode::Off && !answer.trim().is_empty() {
@@ -1409,6 +1531,21 @@ impl Agent {
             (Err(error), Err(save_error)) => Err(error.context(format!("{:#}", save_error))),
         };
         self.finish_receipt(result.is_err());
+        if let Some(ref receipt) = self.last_receipt {
+            self.emit_event(AgentEvent::ReceiptReady {
+                receipt: receipt.clone(),
+            });
+        }
+        self.emit_event(AgentEvent::TelemetryUpdated(self.telemetry_snapshot()));
+        if let Err(ref e) = result {
+            self.emit_event(AgentEvent::Error {
+                message: format!("{:#}", e),
+            });
+        }
+        self.emit_event(AgentEvent::TurnFinished {
+            succeeded: result.is_ok(),
+            unverified: self.last_turn_unverified,
+        });
         obs::end_turn();
         result
     }
@@ -1575,9 +1712,9 @@ impl Agent {
             match reprompt_res {
                 Ok(r) if !r.trim().is_empty() => {
                     let r = r.trim().to_string();
-                    println!("\n── reprompt ──────────────────────────────");
-                    println!("{}", r);
-                    println!("──────────────────────────────────────────\n");
+                    self.emit_event(AgentEvent::Reprompted {
+                        rewritten: r.clone(),
+                    });
                     r
                 }
                 Ok(_) => input.to_string(),
@@ -1677,16 +1814,39 @@ impl Agent {
                 .build();
 
             let cancel = self.cancel_token.clone();
+            let mut streamed_reasoning = false;
             let response = if stream_now {
-                let mut sink = StdoutSink;
-                tokio::select! {
-                    biased;
-                    _ = cancel.cancelled() => {
-                        println!();
-                        return Err(cancelled_error());
-                    }
-                    res = self.llm_provider.chat_stream(request, &mut sink) => {
-                        res.context("Failed to get response from LLM")?
+                if let Some(tx) = self.event_tx.clone() {
+                    let mut sink = ChannelTokenSink::new(tx);
+                    let res = tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => {
+                            self.emit_event(AgentEvent::StreamFinished {
+                                had_text: sink.had_text(),
+                                trailing_note: None,
+                            });
+                            return Err(cancelled_error());
+                        }
+                        res = self.llm_provider.chat_stream(request, &mut sink) => {
+                            res.context("Failed to get response from LLM")?
+                        }
+                    };
+                    streamed_reasoning = sink.had_reasoning();
+                    res
+                } else {
+                    let mut sink = PlainTokenSink::new();
+                    tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => {
+                            self.emit_event(AgentEvent::StreamFinished {
+                                had_text: sink.had_text(),
+                                trailing_note: None,
+                            });
+                            return Err(cancelled_error());
+                        }
+                        res = self.llm_provider.chat_stream(request, &mut sink) => {
+                            res.context("Failed to get response from LLM")?
+                        }
                     }
                 }
             } else {
@@ -1702,6 +1862,11 @@ impl Agent {
             self.record_usage(&response.usage);
             if let Some(reasoning) = response.reasoning.as_deref().filter(|r| !r.is_empty()) {
                 debug!("reasoning: {} chars", reasoning.chars().count());
+                if !streamed_reasoning {
+                    self.emit_event(AgentEvent::ReasoningDelta {
+                        text: reasoning.to_string(),
+                    });
+                }
             }
 
             // No tool calls => the model wants to finish. Run the verify-gate
@@ -1722,7 +1887,10 @@ impl Agent {
                     GateOutcome::Retry(observation) => {
                         self.set_pending_verification(&pending_verify);
                         if stream_now && !response.content.trim().is_empty() {
-                            println!();
+                            self.emit_event(AgentEvent::StreamFinished {
+                                had_text: true,
+                                trailing_note: None,
+                            });
                         }
                         self.push_message(Message::new("assistant", &response.content));
                         self.push_message(Message::new("user", &observation));
@@ -1740,13 +1908,17 @@ impl Agent {
                         };
                         self.push_message(Message::new("assistant", &answer));
                         if stream_now {
-                            // The model text already streamed; print only the note.
-                            match &note {
-                                Some(n) => println!("\n{}", n),
-                                None => println!(),
-                            }
+                            // The model text already streamed; terminate with optional note.
+                            self.emit_event(AgentEvent::StreamFinished {
+                                had_text: true,
+                                trailing_note: note,
+                            });
                             return Ok(String::new());
                         }
+                        self.emit_event(AgentEvent::AssistantMessage {
+                            text: answer.clone(),
+                            interim: false,
+                        });
                         return Ok(answer);
                     }
                     GateOutcome::Cancelled => return Err(cancelled_error()),
@@ -1760,10 +1932,16 @@ impl Agent {
             if stream_now {
                 // Streamed live; terminate the line if anything was printed.
                 if !response.content.trim().is_empty() {
-                    println!();
+                    self.emit_event(AgentEvent::StreamFinished {
+                        had_text: true,
+                        trailing_note: None,
+                    });
                 }
             } else if !interim.trim().is_empty() {
-                println!("{}", interim);
+                self.emit_event(AgentEvent::AssistantMessage {
+                    text: interim.to_string(),
+                    interim: true,
+                });
             }
             self.push_message(Message::assistant_tool_calls(
                 interim,
@@ -1941,11 +2119,14 @@ impl Agent {
                 continue;
             }
 
-            info!(
-                "→ {}({})",
-                call.name,
-                crate::security::redact(&compact_args(&normalized_args), api_key.as_deref())
-            );
+            let args_summary =
+                crate::security::redact(&compact_args(&normalized_args), api_key.as_deref());
+            info!("→ {}({})", call.name, args_summary);
+            self.emit_event(AgentEvent::ToolCallStarted {
+                id: call.id.clone(),
+                name: call.name.clone(),
+                args_summary,
+            });
             prepared.push(PreparedCall::Ready {
                 tool,
                 args: normalized_args,
@@ -2072,6 +2253,13 @@ impl Agent {
                     Err(msg) => format!("Error: {}", msg),
                 }
             };
+            self.emit_event(AgentEvent::ToolCallFinished {
+                id: call.id.clone(),
+                name: call.name.clone(),
+                ok: is_ok && tool_succeeded(&result_text),
+                duration_ms: dur,
+                output_preview: summarize_tool_output(&result_text),
+            });
             self.push_message(Message::tool_result(&call.id, &call.name, &result_text));
         }
 
@@ -2130,9 +2318,17 @@ impl Agent {
             }
             Decision::Allow => {}
             Decision::Ask => {
-                if self.tool_registry.is_destructive(&call.name) && !self.approve(&call.name, &args)
-                {
-                    return Err(anyhow::anyhow!("User declined to run {}.", call.name));
+                if self.tool_registry.is_destructive(&call.name) {
+                    if let Err(feedback) = self.approve(&call.name, &args).await {
+                        return match feedback {
+                            Some(note) => Err(anyhow::anyhow!(
+                                "User declined to run {} with feedback: {}",
+                                call.name,
+                                note
+                            )),
+                            None => Err(anyhow::anyhow!("User declined to run {}.", call.name)),
+                        };
+                    }
                 }
             }
         }
@@ -2150,7 +2346,14 @@ impl Agent {
             pre_res?;
         }
 
-        info!("→ {}({})", call.name, crate::security::redact(&compact_args(&args), self.config.api_key.as_deref()));
+        let args_summary =
+            crate::security::redact(&compact_args(&args), self.config.api_key.as_deref());
+        info!("→ {}({})", call.name, args_summary);
+        self.emit_event(AgentEvent::ToolCallStarted {
+            id: call.id.clone(),
+            name: call.name.clone(),
+            args_summary,
+        });
         let timer = obs::Timer::start();
         let res = self.invoke_tool(&call.name, args.clone()).await;
         if res.is_ok() {
@@ -2161,6 +2364,13 @@ impl Agent {
             Ok(mut text) => {
                 obs::log_tool_call(&call.name, dur, true, None);
                 let succeeded = tool_succeeded(&text);
+                self.emit_event(AgentEvent::ToolCallFinished {
+                    id: call.id.clone(),
+                    name: call.name.clone(),
+                    ok: succeeded,
+                    duration_ms: dur,
+                    output_preview: summarize_tool_output(&text),
+                });
                 let hook_note = if run_hooks && !self.is_cancelled() {
                     let api_key = self.config.api_key.as_deref();
                     self.hooks
@@ -2182,8 +2392,15 @@ impl Agent {
             }
             Err(e) => {
                 obs::log_tool_call(&call.name, dur, false, None);
+                let preview = format!("{:#}", e);
+                self.emit_event(AgentEvent::ToolCallFinished {
+                    id: call.id.clone(),
+                    name: call.name.clone(),
+                    ok: false,
+                    duration_ms: dur,
+                    output_preview: summarize_tool_output(&preview),
+                });
                 if run_hooks && !self.is_cancelled() {
-                    let preview = format!("{:#}", e);
                     let api_key = self.config.api_key.as_deref();
                     if let Some(note) = self
                         .hooks
@@ -2558,7 +2775,7 @@ impl Agent {
                     rule
                 ))));
             }
-            if !self.approve_verifier(tool, &args, source) {
+            if !self.approve_verifier(tool, &args, source).await {
                 return GateOutcome::Accept(Some(unverified_note(
                     "verification command was declined by the user",
                 )));
@@ -2841,30 +3058,37 @@ impl Agent {
         }
     }
 
-    /// Prompt the user to approve a destructive tool call, with optional
-    /// session-wide allow choices.
-    fn approve(&mut self, name: &str, args: &HashMap<String, Value>) -> bool {
-        match self.prompt_approval(
-            "Cricket wants to run a potentially destructive operation:",
-            name,
-            args,
-            true,
-        ) {
-            ApprovalResponse::AllowOnce => true,
-            ApprovalResponse::AllowAllSession => {
+    /// Request user approval for a destructive tool call over the async UI
+    /// channel, with optional session-wide allow choices or edit feedback.
+    async fn approve(&mut self, name: &str, args: &HashMap<String, Value>) -> std::result::Result<(), Option<String>> {
+        match self
+            .request_approval(
+                "Cricket wants to run a potentially destructive operation:",
+                name,
+                args,
+                true,
+            )
+            .await
+        {
+            ApprovalDecision::ApproveOnce => Ok(()),
+            ApprovalDecision::ApproveAllSession => {
                 self.permissions.allow_all_for_session();
-                true
+                Ok(())
             }
-            ApprovalResponse::AllowEditsSession => {
+            ApprovalDecision::ApproveEditsSession => {
                 self.permissions.allow_edits_for_session();
-                true
+                Ok(())
             }
-            ApprovalResponse::Deny => false,
+            ApprovalDecision::Deny => Err(None),
+            ApprovalDecision::DenyWithFeedback(note) => {
+                let trimmed = note.trim().to_string();
+                Err(if trimmed.is_empty() { None } else { Some(trimmed) })
+            }
         }
     }
 
-    /// Prompt the user to approve a verify-gate command when `auto_approve` is off.
-    fn approve_verifier(
+    /// Request user approval for a verify-gate command when `auto_approve` is off.
+    async fn approve_verifier(
         &self,
         tool: &str,
         args: &HashMap<String, Value>,
@@ -2878,56 +3102,64 @@ impl Agent {
         };
         let header = format!("Cricket wants to run a verification command{}:", origin);
         matches!(
-            self.prompt_approval(&header, tool, args, false),
-            ApprovalResponse::AllowOnce
+            self.request_approval(&header, tool, args, false).await,
+            ApprovalDecision::ApproveOnce
         )
     }
 
-    fn prompt_approval(
+    async fn request_approval(
         &self,
         header: &str,
         name: &str,
         args: &HashMap<String, Value>,
         session_choices: bool,
-    ) -> ApprovalResponse {
+    ) -> ApprovalDecision {
         if self.auto_approve {
-            return ApprovalResponse::AllowOnce;
+            return ApprovalDecision::ApproveOnce;
         }
 
-        use std::io::{self, IsTerminal, Write};
-        println!("\n⚠  {}", header);
-        println!("   {}({})", name, crate::security::redact(&compact_args(args), self.config.api_key.as_deref()));
-        // Show the concrete change (a diff, the new file, the full command) so
-        // the user approves what will happen, not a truncated argument list.
-        if let Some(preview) = crate::preview::render(
-            name,
-            args,
-            &self.config.abs_codebase_path(),
-            self.confine,
-            io::stdout().is_terminal(),
-        ) {
-            println!();
-            for line in crate::security::redact(&preview, self.config.api_key.as_deref()).lines() {
-                println!("   {}", line);
+        let api_key = self.config.api_key.as_deref();
+        let args_summary = crate::security::redact(&compact_args(args), api_key);
+        let root = self.config.abs_codebase_path();
+        let preview = crate::preview::render(name, args, &root, self.confine, false)
+            .map(|p| crate::security::redact(&p, api_key));
+        let colored_preview = crate::preview::render(name, args, &root, self.confine, true)
+            .map(|p| crate::security::redact(&p, api_key));
+
+        if let Some(ref tx) = self.event_tx {
+            let (response_tx, response_rx) = tokio::sync::oneshot::channel();
+            let event = AgentEvent::ApprovalRequested {
+                header: header.to_string(),
+                tool_name: name.to_string(),
+                args_summary,
+                preview,
+                colored_preview,
+                session_choices,
+                response_tx,
+            };
+            if tx.send(event).is_err() {
+                return ApprovalDecision::Deny;
             }
-            println!();
+            let cancel = self.cancel_token.clone();
+            return tokio::select! {
+                biased;
+                _ = cancel.cancelled() => ApprovalDecision::Deny,
+                res = response_rx => res.unwrap_or(ApprovalDecision::Deny),
+            };
         }
-        if session_choices {
-            print!("   Proceed? [y/N/a(ll session)/e(dits session)] ");
-        } else {
-            print!("   Proceed? [y/N] ");
-        }
-        let _ = io::stdout().flush();
 
-        let mut line = String::new();
-        if io::stdin().read_line(&mut line).is_err() {
-            return ApprovalResponse::Deny;
-        }
-        match line.trim().to_lowercase().as_str() {
-            "y" | "yes" => ApprovalResponse::AllowOnce,
-            "a" | "all" if session_choices => ApprovalResponse::AllowAllSession,
-            "e" | "edits" if session_choices => ApprovalResponse::AllowEditsSession,
-            _ => ApprovalResponse::Deny,
+        let cancel = self.cancel_token.clone();
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => ApprovalDecision::Deny,
+            decision = PlainFrontend::prompt_approval_stdio_async(
+                header.to_string(),
+                name.to_string(),
+                args_summary,
+                preview,
+                colored_preview,
+                session_choices,
+            ) => decision,
         }
     }
 
@@ -2984,6 +3216,7 @@ impl Agent {
                     u.reasoning_tokens,
                 );
             }
+            self.emit_event(AgentEvent::TelemetryUpdated(self.telemetry_snapshot()));
         }
     }
 
@@ -3067,6 +3300,14 @@ impl Agent {
                 "Masked {} stale tool observation(s), saved ~{} chars",
                 masked_count, chars_saved
             );
+            self.emit_event(AgentEvent::CompactionEvent {
+                stage: CompactionStage::ObservationMasking,
+                count: masked_count,
+                detail: format!(
+                    "Masked {} stale tool observation(s), saved ~{} chars",
+                    masked_count, chars_saved
+                ),
+            });
         }
         masked_count
     }
@@ -3187,6 +3428,15 @@ impl Agent {
             older_len,
             self.router.model_for(TaskKind::Light)
         );
+        self.emit_event(AgentEvent::CompactionEvent {
+            stage: CompactionStage::Summarization,
+            count: older_len,
+            detail: format!(
+                "Summarized {} earlier messages with {}",
+                older_len,
+                self.router.model_for(TaskKind::Light)
+            ),
+        });
         obs::log_compaction(older_len, timer.elapsed_ms(), true);
         Ok(older_len)
     }
@@ -8538,14 +8788,156 @@ for line in sys.stdin:
         assert_eq!(ollama_agent.compact_threshold(), 8_192);
         assert!(summary.contains("--jinja"), "expected --jinja warning in summary: {summary}");
     }
-}
 
-/// User response from the interactive approval prompt.
-enum ApprovalResponse {
-    AllowOnce,
-    AllowAllSession,
-    AllowEditsSession,
-    Deny,
+    #[tokio::test]
+    async fn agent_emits_typed_events_and_handles_async_oneshot_approval_and_feedback() {
+        let dir = tempfile::tempdir().unwrap();
+        let file_path = dir.path().join("notes.txt");
+        std::fs::write(&file_path, "old line\n").unwrap();
+
+        let scripted = VecDeque::from(vec![
+            // Turn 1: write_file denied with feedback
+            LLMResponse {
+                content: String::new(),
+                reasoning: Some("thinking step 1".to_string()),
+                model: "mock".to_string(),
+                finish_reason: Some("tool_calls".to_string()),
+                usage: Some(crate::llm::Usage {
+                    prompt_tokens: 500,
+                    completion_tokens: 40,
+                    total_tokens: 540,
+                    cached_tokens: 250,
+                    reasoning_tokens: 10,
+                }),
+                tool_calls: vec![ToolCall {
+                    id: "call_deny".to_string(),
+                    name: "write_file".to_string(),
+                    arguments: json!({
+                        "path": "notes.txt",
+                        "content": "wrong content\n",
+                        "overwrite": true
+                    }),
+                    parse_error: None,
+                }],
+            },
+            // Turn 2: write_file approved once
+            LLMResponse {
+                content: String::new(),
+                reasoning: None,
+                model: "mock".to_string(),
+                finish_reason: Some("tool_calls".to_string()),
+                usage: None,
+                tool_calls: vec![ToolCall {
+                    id: "call_allow".to_string(),
+                    name: "write_file".to_string(),
+                    arguments: json!({
+                        "path": "notes.txt",
+                        "content": "better content\n",
+                        "overwrite": true
+                    }),
+                    parse_error: None,
+                }],
+            },
+            // Turn 3: streamed final answer
+            LLMResponse {
+                content: "Updated notes.txt cleanly.".to_string(),
+                reasoning: None,
+                model: "mock".to_string(),
+                finish_reason: Some("stop".to_string()),
+                usage: None,
+                tool_calls: vec![],
+            },
+        ]);
+
+        let mock = Arc::new(MockProvider {
+            responses: Mutex::new(scripted),
+            seen: Mutex::new(Vec::new()),
+        });
+
+        let mut cfg = Config::default();
+        cfg.codebase_path = dir.path().to_path_buf();
+        let mut agent = Agent::new(cfg, mock.clone()).unwrap();
+        agent.set_auto_approve(false);
+        agent.set_auto_save(false);
+        agent.set_stream(true);
+        agent.set_verify(false);
+
+        let (tx, mut rx) = crate::ui::event_channel();
+        agent.set_event_sender(Some(tx));
+
+        let collector = tokio::spawn(async move {
+            let mut seen_kinds = Vec::new();
+            let mut approval_idx = 0usize;
+            while let Some(ev) = rx.recv().await {
+                match ev {
+                    crate::ui::AgentEvent::TurnStarted { .. } => seen_kinds.push("turn_started"),
+                    crate::ui::AgentEvent::ReasoningDelta { text } => {
+                        assert_eq!(text, "thinking step 1");
+                        seen_kinds.push("reasoning");
+                    }
+                    crate::ui::AgentEvent::ToolCallStarted { .. } => seen_kinds.push("tool_start"),
+                    crate::ui::AgentEvent::ToolCallFinished { .. } => seen_kinds.push("tool_end"),
+                    crate::ui::AgentEvent::ApprovalRequested {
+                        tool_name,
+                        preview,
+                        response_tx,
+                        ..
+                    } => {
+                        assert_eq!(tool_name, "write_file");
+                        assert!(preview.as_deref().unwrap_or("").contains("overwrite notes.txt"));
+                        seen_kinds.push("approval");
+                        if approval_idx == 0 {
+                            let _ = response_tx.send(crate::ui::ApprovalDecision::DenyWithFeedback(
+                                "write better content instead".to_string(),
+                            ));
+                        } else {
+                            let _ = response_tx.send(crate::ui::ApprovalDecision::ApproveOnce);
+                        }
+                        approval_idx += 1;
+                    }
+                    crate::ui::AgentEvent::TextDelta { .. } => seen_kinds.push("text_delta"),
+                    crate::ui::AgentEvent::StreamFinished { .. } => seen_kinds.push("stream_done"),
+                    crate::ui::AgentEvent::ReceiptReady { .. } => seen_kinds.push("receipt"),
+                    crate::ui::AgentEvent::TelemetryUpdated(_) => seen_kinds.push("telemetry"),
+                    crate::ui::AgentEvent::TurnFinished { succeeded, .. } => {
+                        assert!(succeeded);
+                        seen_kinds.push("turn_finished");
+                    }
+                    _ => {}
+                }
+            }
+            seen_kinds
+        });
+
+        let answer = agent.run_turn("update notes").await.unwrap();
+        assert!(answer.is_empty(), "streamed turn returns empty string");
+        agent.set_event_sender(None);
+        let kinds = collector.await.unwrap();
+
+        assert!(kinds.contains(&"turn_started"));
+        assert!(kinds.contains(&"reasoning"));
+        assert_eq!(kinds.iter().filter(|&&k| k == "approval").count(), 2);
+        assert!(kinds.contains(&"tool_start"));
+        assert!(kinds.contains(&"tool_end"));
+        assert!(kinds.contains(&"text_delta"));
+        assert!(kinds.contains(&"stream_done"));
+        assert!(kinds.contains(&"receipt"));
+        assert!(kinds.contains(&"telemetry"));
+        assert!(kinds.contains(&"turn_finished"));
+
+        // Verify feedback was fed back to the model and second write succeeded.
+        let seen = mock.seen.lock().unwrap();
+        let feedback_msg = seen[1]
+            .iter()
+            .find(|m| m.role == "tool")
+            .expect("denial feedback sent as tool message");
+        assert!(
+            feedback_msg.content.contains("write better content instead"),
+            "{}",
+            feedback_msg.content
+        );
+        assert_eq!(std::fs::read_to_string(&file_path).unwrap(), "better content\n");
+    }
 }
 
 /// Result of the verify-gate when the model tries to finish a turn.
@@ -8756,6 +9148,36 @@ fn verifier_unavailable(result: &str) -> bool {
     // Exit 127 = "command not found", phrased "exit code 127" by smoke_run and
     // "exited with code 127" by bash — both contain "code 127".
     result.contains("code 127") || result.to_lowercase().contains("command not found")
+}
+
+/// Compact multi-line preview of a tool output for UI tool-call blocks.
+fn summarize_tool_output(text: &str) -> String {
+    const MAX_LINES: usize = 24;
+    const MAX_CHARS: usize = 1_600;
+    let mut out = String::new();
+    let mut lines = 0usize;
+    let total_lines = text.lines().count();
+    for line in text.lines() {
+        if lines >= MAX_LINES || out.len() >= MAX_CHARS {
+            let remaining = total_lines.saturating_sub(lines);
+            if remaining > 0 {
+                out.push_str(&format!("\n… ({remaining} more lines)"));
+            }
+            break;
+        }
+        if lines > 0 {
+            out.push('\n');
+        }
+        if line.chars().count() > 200 {
+            let cut: String = line.chars().take(200).collect();
+            out.push_str(&cut);
+            out.push('…');
+        } else {
+            out.push_str(line);
+        }
+        lines += 1;
+    }
+    out
 }
 
 /// Render tool arguments compactly for display, truncating long values.

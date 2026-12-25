@@ -1454,6 +1454,7 @@ dependencies = [
  "bitflags 2.11.1",
  "cassowary",
  "compact_str",
+ "crossterm",
  "indoc",
  "instability",
  "itertools",

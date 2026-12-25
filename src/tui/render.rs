@@ -1,0 +1,885 @@
+//! `ratatui` rendering for [`TuiApp`]: welcome card, streaming markdown
+//! transcript, collapsible tool/reasoning blocks, multi-line composer,
+//! live telemetry footer, `/` & `@` popups, approval modal, and pickers.
+
+use ratatui::layout::{Alignment, Constraint, Direction, Layout, Position, Rect};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{
+    Block, BorderType, Borders, Clear, Padding, Paragraph, Scrollbar, ScrollbarOrientation,
+    ScrollbarState, Wrap,
+};
+use ratatui::Frame;
+
+use crate::banner;
+use crate::receipt::ReceiptStatus;
+use crate::tui::app::{
+    ApprovalModal, FilePopup, NoticeKind, PickerModal, SlashPopup, ToolRunStatus,
+    TranscriptEntry, TuiApp,
+};
+use crate::tui::markdown::{render_markdown, style_diff_line};
+use crate::ui::VerifyGateStatus;
+
+const ACCENT: Color = Color::Rgb(34, 197, 94);
+const MUTED: Color = Color::DarkGray;
+
+/// Render the full TUI frame into `frame`. Works identically on real
+/// `CrosstermBackend` and headless `TestBackend`.
+pub fn draw(frame: &mut Frame, app: &mut TuiApp) {
+    let area = frame.area();
+    if area.width < 10 || area.height < 6 {
+        let tiny = Paragraph::new("Terminal too small");
+        frame.render_widget(tiny, area);
+        return;
+    }
+
+    let composer_lines = app.composer.line_count().clamp(1, 6) as u16;
+    let composer_height = (composer_lines + 2).min(area.height.saturating_sub(4)).max(3);
+    let footer_height = if area.height >= 12 { 2 } else { 1 };
+
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Min(3),
+            Constraint::Length(composer_height),
+            Constraint::Length(footer_height),
+        ])
+        .split(area);
+
+    render_transcript(frame, chunks[0], app);
+    render_composer(frame, chunks[1], app);
+    render_footer(frame, chunks[2], app);
+
+    // Popups anchored directly above the composer
+    if let Some(ref popup) = app.slash_popup {
+        render_slash_popup(frame, chunks[1], popup);
+    } else if let Some(ref popup) = app.file_popup {
+        render_file_popup(frame, chunks[1], popup);
+    }
+
+    // Centered modals (approval has top priority)
+    if let Some(ref picker) = app.picker_modal {
+        render_picker_modal(frame, area, picker);
+    }
+    if let Some(ref modal) = app.approval_modal {
+        render_approval_modal(frame, area, modal);
+    }
+}
+
+fn render_transcript(frame: &mut Frame, area: Rect, app: &mut TuiApp) {
+    let inner_width = area.width.saturating_sub(3) as usize;
+    let mut lines: Vec<Line<'static>> = Vec::new();
+
+    if app.entries.is_empty() {
+        lines.extend(build_welcome_card(app, inner_width));
+    } else {
+        for entry in &app.entries {
+            append_entry_lines(&mut lines, entry, app, inner_width);
+            lines.push(Line::from(""));
+        }
+    }
+
+    let viewport_height = area.height.saturating_sub(2);
+    let total_lines = estimate_wrapped_lines(&lines, inner_width.max(1));
+    app.last_viewport_height = viewport_height;
+    app.last_total_lines = total_lines;
+
+    let max_scroll = total_lines.saturating_sub(viewport_height);
+    if app.follow_bottom {
+        app.scroll_offset = max_scroll;
+    } else if app.scroll_offset > max_scroll {
+        app.scroll_offset = max_scroll;
+    }
+
+    let mut title_spans = vec![
+        Span::styled(" Cricket ", Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)),
+        Span::styled(
+            format!("v{} ", env!("CARGO_PKG_VERSION")),
+            Style::default().fg(MUTED),
+        ),
+    ];
+    if !app.follow_bottom {
+        title_spans.push(Span::styled(
+            " [SCROLLED · Esc/End to follow] ",
+            Style::default().fg(Color::Yellow),
+        ));
+    }
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(Color::DarkGray))
+        .title(Line::from(title_spans))
+        .padding(Padding::horizontal(1));
+
+    let paragraph = Paragraph::new(lines)
+        .block(block)
+        .wrap(Wrap { trim: false })
+        .scroll((app.scroll_offset, 0));
+
+    frame.render_widget(paragraph, area);
+
+    if total_lines > viewport_height {
+        let mut sb_state = ScrollbarState::new(max_scroll as usize + 1)
+            .position(app.scroll_offset as usize);
+        let scrollbar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
+            .begin_symbol(None)
+            .end_symbol(None);
+        let sb_area = Rect {
+            x: area.x + area.width.saturating_sub(1),
+            y: area.y + 1,
+            width: 1,
+            height: area.height.saturating_sub(2),
+        };
+        frame.render_stateful_widget(scrollbar, sb_area, &mut sb_state);
+    }
+}
+
+/// Build the Orbitron `"Cricket L I"` welcome card shown on startup.
+fn build_welcome_card(app: &TuiApp, inner_width: usize) -> Vec<Line<'static>> {
+    let mut lines = Vec::new();
+    lines.push(Line::from(""));
+    let wordmark = banner::render_ratatui_banner(inner_width);
+    lines.extend(wordmark.lines);
+    lines.push(Line::from(""));
+
+    lines.push(Line::from(vec![
+        Span::styled(
+            format!("Cricket v{}", env!("CARGO_PKG_VERSION")),
+            Style::default().fg(Color::White).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled("  ·  ", Style::default().fg(MUTED)),
+        Span::styled(app.telemetry.model.clone(), Style::default().fg(ACCENT)),
+        Span::styled(
+            format!(" ({})", app.telemetry.provider),
+            Style::default().fg(MUTED),
+        ),
+    ]));
+    lines.push(Line::from(vec![
+        Span::styled("Workspace: ", Style::default().fg(MUTED)),
+        Span::raw(app.workspace_root.display().to_string()),
+    ]));
+    lines.push(Line::from(""));
+
+    lines.push(Line::from(Span::styled(
+        "Quickstart:",
+        Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+    )));
+    let hints = [
+        ("/help, /model, /sessions, /local", "interactive commands & pickers"),
+        ("@<file>", "fuzzy-attach workspace file paths"),
+        ("! <cmd>", "run direct shell command in workspace"),
+        ("Ctrl-O / Ctrl-T", "toggle tool-call / reasoning blocks"),
+        ("Shift+Enter / Ctrl-J", "insert newline (bracketed paste supported)"),
+        ("PgUp / PgDn / Wheel", "scroll transcript"),
+    ];
+    for (key, desc) in hints {
+        lines.push(Line::from(vec![
+            Span::styled("  • ", Style::default().fg(ACCENT)),
+            Span::styled(
+                format!("{key:<32} "),
+                Style::default().fg(Color::Yellow),
+            ),
+            Span::styled(desc, Style::default().fg(Color::Gray)),
+        ]));
+    }
+    lines
+}
+
+fn append_entry_lines(
+    out: &mut Vec<Line<'static>>,
+    entry: &TranscriptEntry,
+    app: &TuiApp,
+    inner_width: usize,
+) {
+    match entry {
+        TranscriptEntry::User { text } => {
+            out.push(Line::from(vec![
+                Span::styled("❯ ", Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)),
+                Span::styled(
+                    "You",
+                    Style::default().fg(Color::White).add_modifier(Modifier::BOLD),
+                ),
+            ]));
+            for line in text.lines() {
+                out.push(Line::from(vec![
+                    Span::raw("  "),
+                    Span::styled(line.to_string(), Style::default().fg(Color::White)),
+                ]));
+            }
+        }
+        TranscriptEntry::Assistant { text, streaming } => {
+            let mut hdr = vec![
+                Span::styled("◆ ", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
+                Span::styled(
+                    "Cricket",
+                    Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+                ),
+            ];
+            if *streaming {
+                hdr.push(Span::styled(
+                    format!(" {} streaming", app.spinner_glyph()),
+                    Style::default().fg(MUTED),
+                ));
+            }
+            out.push(Line::from(hdr));
+            for mut line in render_markdown(text) {
+                let mut prefixed = vec![Span::raw("  ")];
+                prefixed.append(&mut line.spans);
+                out.push(Line::from(prefixed));
+            }
+        }
+        TranscriptEntry::Reasoning { text, collapsed } => {
+            let line_count = text.lines().count().max(1);
+            let toggle = if *collapsed { "▸" } else { "▾" };
+            out.push(Line::from(vec![
+                Span::styled(
+                    format!("  {toggle} Thinking "),
+                    Style::default()
+                        .fg(Color::Magenta)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    format!("({line_count} lines · Ctrl-T)"),
+                    Style::default().fg(MUTED),
+                ),
+            ]));
+            if !*collapsed {
+                for line in text.lines() {
+                    out.push(Line::from(vec![
+                        Span::styled("    │ ", Style::default().fg(MUTED)),
+                        Span::styled(
+                            line.to_string(),
+                            Style::default()
+                                .fg(Color::Gray)
+                                .add_modifier(Modifier::ITALIC),
+                        ),
+                    ]));
+                }
+            }
+        }
+        TranscriptEntry::ToolCall {
+            name,
+            args_summary,
+            status,
+            duration_ms,
+            output_preview,
+            collapsed,
+            ..
+        } => {
+            let (icon, icon_color) = match status {
+                ToolRunStatus::Running => (app.spinner_glyph(), Color::Yellow),
+                ToolRunStatus::Success => ("✓", ACCENT),
+                ToolRunStatus::Failed => ("✗", Color::Red),
+            };
+            let toggle = if *collapsed { "▸" } else { "▾" };
+            let dur_str = duration_ms
+                .map(|ms| format!(" ({:.1}s)", ms as f64 / 1000.0))
+                .unwrap_or_default();
+            let mut header = vec![
+                Span::styled(format!("  {toggle} "), Style::default().fg(MUTED)),
+                Span::styled(format!("{icon} "), Style::default().fg(icon_color).add_modifier(Modifier::BOLD)),
+                Span::styled(
+                    name.clone(),
+                    Style::default()
+                        .fg(Color::Yellow)
+                        .add_modifier(Modifier::BOLD),
+                ),
+            ];
+            if !args_summary.is_empty() {
+                header.push(Span::styled(
+                    format!("({args_summary})"),
+                    Style::default().fg(Color::Gray),
+                ));
+            }
+            if !dur_str.is_empty() {
+                header.push(Span::styled(dur_str, Style::default().fg(MUTED)));
+            }
+            if !output_preview.is_empty() {
+                header.push(Span::styled(" [Ctrl-O]", Style::default().fg(MUTED)));
+            }
+            out.push(Line::from(header));
+
+            if !*collapsed && !output_preview.is_empty() {
+                for line in output_preview.lines() {
+                    out.push(Line::from(vec![
+                        Span::styled("    │ ", Style::default().fg(MUTED)),
+                        Span::styled(line.to_string(), Style::default().fg(Color::Gray)),
+                    ]));
+                }
+            }
+        }
+        TranscriptEntry::Receipt(receipt) => {
+            let status_color = match receipt.status {
+                ReceiptStatus::Verified => ACCENT,
+                ReceiptStatus::NoChanges => MUTED,
+                ReceiptStatus::Unverified => Color::Yellow,
+                ReceiptStatus::Failed => Color::Red,
+            };
+            let rendered = receipt.render_text(false);
+            for (idx, line) in rendered.lines().enumerate() {
+                let style = if idx == 0 {
+                    Style::default().fg(status_color)
+                } else {
+                    Style::default().fg(Color::DarkGray)
+                };
+                out.push(Line::from(Span::styled(format!("  {line}"), style)));
+            }
+        }
+        TranscriptEntry::Notice { kind, text } => {
+            if *kind == NoticeKind::About {
+                let wordmark = banner::render_ratatui_banner(inner_width);
+                out.extend(wordmark.lines);
+                out.push(Line::from(""));
+            }
+            let (label, color) = match kind {
+                NoticeKind::Info | NoticeKind::About => ("ℹ", Color::Cyan),
+                NoticeKind::Warning => ("⚠", Color::Yellow),
+                NoticeKind::Error => ("✗", Color::Red),
+                NoticeKind::Reprompt => ("↻ reprompt", Color::Magenta),
+            };
+            for (idx, line) in text.lines().enumerate() {
+                if idx == 0 {
+                    out.push(Line::from(vec![
+                        Span::styled(
+                            format!("  {label} "),
+                            Style::default().fg(color).add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(line.to_string(), Style::default().fg(color)),
+                    ]));
+                } else {
+                    out.push(Line::from(Span::styled(
+                        format!("    {line}"),
+                        Style::default().fg(Color::Gray),
+                    )));
+                }
+            }
+        }
+    }
+}
+
+fn render_composer(frame: &mut Frame, area: Rect, app: &TuiApp) {
+    let mut title_spans = Vec::new();
+    if app.busy {
+        title_spans.push(Span::styled(
+            format!(" {} Working… (Ctrl-C to cancel) ", app.spinner_glyph()),
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        ));
+    } else if app.telemetry.plan_mode {
+        title_spans.push(Span::styled(
+            " PLAN MODE (read-only) ",
+            Style::default()
+                .fg(Color::Magenta)
+                .add_modifier(Modifier::BOLD),
+        ));
+    } else {
+        title_spans.push(Span::styled(
+            " Prompt ",
+            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+        ));
+        title_spans.push(Span::styled(
+            "(Enter send · Shift+Enter newline · / commands · @ files) ",
+            Style::default().fg(MUTED),
+        ));
+    }
+
+    let border_color = if app.busy {
+        Color::Yellow
+    } else if app.telemetry.plan_mode {
+        Color::Magenta
+    } else {
+        ACCENT
+    };
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(border_color))
+        .title(Line::from(title_spans));
+
+    let inner = block.inner(area);
+    let visible_rows = inner.height.max(1) as usize;
+    let (cur_row, cur_col) = app.composer.cursor_row_col();
+    let v_scroll = if cur_row >= visible_rows {
+        (cur_row - visible_rows + 1) as u16
+    } else {
+        0
+    };
+
+    let content: Vec<Line<'static>> = if app.composer.is_empty() && !app.busy {
+        vec![Line::from(Span::styled(
+            "Ask Cricket anything, type /help, or @file…",
+            Style::default().fg(MUTED),
+        ))]
+    } else {
+        app.composer
+            .text()
+            .split('\n')
+            .map(|l| Line::from(Span::raw(l.to_string())))
+            .collect()
+    };
+
+    let para = Paragraph::new(content).block(block).scroll((v_scroll, 0));
+    frame.render_widget(para, area);
+
+    // Position terminal cursor inside the composer when no modal captures input.
+    if app.approval_modal.is_none() && app.picker_modal.is_none() && inner.width > 0 && inner.height > 0 {
+        let rel_row = cur_row.saturating_sub(v_scroll as usize);
+        let cursor_x = inner.x + (cur_col as u16).min(inner.width.saturating_sub(1));
+        let cursor_y = inner.y + (rel_row as u16).min(inner.height.saturating_sub(1));
+        frame.set_cursor_position(Position::new(cursor_x, cursor_y));
+    }
+}
+
+fn render_footer(frame: &mut Frame, area: Rect, app: &TuiApp) {
+    let t = &app.telemetry;
+
+    let mut telemetry_spans: Vec<Span<'static>> = Vec::new();
+    telemetry_spans.push(Span::styled(
+        format!(" {}", t.model),
+        Style::default().fg(Color::White).add_modifier(Modifier::BOLD),
+    ));
+    telemetry_spans.push(Span::styled(
+        format!(" ({})", t.provider),
+        Style::default().fg(MUTED),
+    ));
+
+    if let Some(ref wt) = app.worktree_branch {
+        telemetry_spans.push(Span::styled(" │ ", Style::default().fg(MUTED)));
+        telemetry_spans.push(Span::styled(
+            format!("wt:{wt}"),
+            Style::default().fg(Color::Cyan),
+        ));
+    } else if let Some(ref branch) = app.git_branch {
+        telemetry_spans.push(Span::styled(" │ ", Style::default().fg(MUTED)));
+        telemetry_spans.push(Span::styled(
+            format!("git:{branch}"),
+            Style::default().fg(Color::Cyan),
+        ));
+    }
+
+    // Isolation / mode badges
+    if t.sandboxed {
+        telemetry_spans.push(Span::styled(" │ ", Style::default().fg(MUTED)));
+        telemetry_spans.push(Span::styled(
+            "SANDBOX",
+            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+        ));
+    } else if t.confined {
+        telemetry_spans.push(Span::styled(" │ ", Style::default().fg(MUTED)));
+        telemetry_spans.push(Span::styled(
+            "CONFINE",
+            Style::default().fg(Color::Yellow),
+        ));
+    }
+    if t.plan_mode {
+        telemetry_spans.push(Span::styled(" │ ", Style::default().fg(MUTED)));
+        telemetry_spans.push(Span::styled(
+            "PLAN",
+            Style::default()
+                .fg(Color::Magenta)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+    if !t.shell_enabled {
+        telemetry_spans.push(Span::styled(" │ ", Style::default().fg(MUTED)));
+        telemetry_spans.push(Span::styled("NO-SHELL", Style::default().fg(Color::Yellow)));
+    }
+
+    // Context usage %
+    let ctx_pct = t.context_usage_percent();
+    let ctx_color = if ctx_pct >= 85 {
+        Color::Red
+    } else if ctx_pct >= 65 {
+        Color::Yellow
+    } else {
+        ACCENT
+    };
+    telemetry_spans.push(Span::styled(" │ ", Style::default().fg(MUTED)));
+    telemetry_spans.push(Span::styled(
+        format!("ctx {ctx_pct}%"),
+        Style::default().fg(ctx_color),
+    ));
+
+    // KV-cache hit %
+    telemetry_spans.push(Span::styled(" │ ", Style::default().fg(MUTED)));
+    let cache_text = match t.cache_hit_rate {
+        Some(rate) => format!("cache {:.0}%", rate * 100.0),
+        None => "cache n/a".to_string(),
+    };
+    telemetry_spans.push(Span::styled(cache_text, Style::default().fg(Color::Cyan)));
+
+    // Verification gate status
+    let v_color = match &t.verify_status {
+        VerifyGateStatus::Off | VerifyGateStatus::Idle => MUTED,
+        VerifyGateStatus::Verified => ACCENT,
+        VerifyGateStatus::Pending(_) => Color::Yellow,
+        VerifyGateStatus::Failed(_) => Color::Red,
+    };
+    let v_label = format!("verify:{}", t.verify_status.short_label());
+    telemetry_spans.push(Span::styled(" │ ", Style::default().fg(MUTED)));
+    telemetry_spans.push(Span::styled(v_label, Style::default().fg(v_color)));
+
+    let mut lines = vec![Line::from(telemetry_spans)];
+    if area.height >= 2 {
+        lines.push(Line::from(Span::styled(
+            " Ctrl-O tools · Ctrl-T thinking · PgUp/PgDn scroll · /model · /sessions · Ctrl-C cancel",
+            Style::default().fg(MUTED),
+        )));
+    }
+
+    let footer = Paragraph::new(lines);
+    frame.render_widget(footer, area);
+}
+
+fn render_slash_popup(frame: &mut Frame, composer_area: Rect, popup: &SlashPopup) {
+    let max_visible = popup.matches.len().min(8);
+    if max_visible == 0 || composer_area.y < 3 {
+        return;
+    }
+    let height = (max_visible as u16 + 2).min(composer_area.y);
+    let width = composer_area.width.min(76);
+    let rect = Rect {
+        x: composer_area.x,
+        y: composer_area.y.saturating_sub(height),
+        width,
+        height,
+    };
+
+    let start = popup
+        .selected
+        .saturating_sub(max_visible.saturating_sub(1));
+    let mut lines = Vec::new();
+    for (idx, spec) in popup
+        .matches
+        .iter()
+        .enumerate()
+        .skip(start)
+        .take(max_visible)
+    {
+        let is_sel = idx == popup.selected;
+        let row_style = if is_sel {
+            Style::default()
+                .bg(Color::Rgb(30, 58, 42))
+                .fg(Color::White)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default()
+        };
+        lines.push(Line::from(vec![
+            Span::styled(
+                format!("{:<14} ", spec.name),
+                if is_sel {
+                    row_style.fg(ACCENT)
+                } else {
+                    Style::default().fg(ACCENT)
+                },
+            ),
+            Span::styled(spec.summary.to_string(), row_style),
+        ]));
+    }
+
+    frame.render_widget(Clear, rect);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(ACCENT))
+        .title(" Commands (Tab complete · Enter run · Esc close) ");
+    frame.render_widget(Paragraph::new(lines).block(block), rect);
+}
+
+fn render_file_popup(frame: &mut Frame, composer_area: Rect, popup: &FilePopup) {
+    let max_visible = popup.matches.len().min(8);
+    if max_visible == 0 || composer_area.y < 3 {
+        return;
+    }
+    let height = (max_visible as u16 + 2).min(composer_area.y);
+    let width = composer_area.width.min(72);
+    let rect = Rect {
+        x: composer_area.x,
+        y: composer_area.y.saturating_sub(height),
+        width,
+        height,
+    };
+
+    let start = popup
+        .selected
+        .saturating_sub(max_visible.saturating_sub(1));
+    let mut lines = Vec::new();
+    for (idx, path) in popup
+        .matches
+        .iter()
+        .enumerate()
+        .skip(start)
+        .take(max_visible)
+    {
+        let is_sel = idx == popup.selected;
+        let style = if is_sel {
+            Style::default()
+                .bg(Color::Rgb(30, 58, 42))
+                .fg(Color::White)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(Color::Gray)
+        };
+        let marker = if is_sel { "▸ " } else { "  " };
+        lines.push(Line::from(Span::styled(format!("{marker}{path}"), style)));
+    }
+
+    frame.render_widget(Clear, rect);
+    let title = if popup.query.is_empty() {
+        " Files (@fuzzy · Tab/Enter insert · Esc close) ".to_string()
+    } else {
+        format!(" Files: @{} (Tab/Enter insert) ", popup.query)
+    };
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(Color::Cyan))
+        .title(title);
+    frame.render_widget(Paragraph::new(lines).block(block), rect);
+}
+
+fn render_approval_modal(frame: &mut Frame, area: Rect, modal: &ApprovalModal) {
+    let modal_area = centered_rect(84, 78, area);
+    frame.render_widget(Clear, modal_area);
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(Color::Yellow))
+        .title(Span::styled(
+            " ⚠ Approval Required ",
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        ));
+    let inner = block.inner(modal_area);
+    frame.render_widget(block, modal_area);
+
+    if inner.height < 4 || inner.width < 10 {
+        return;
+    }
+
+    let action_height = if modal.feedback_mode { 3 } else { 2 };
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(2),
+            Constraint::Min(1),
+            Constraint::Length(action_height),
+        ])
+        .split(inner);
+
+    // Header
+    let hdr = Paragraph::new(vec![
+        Line::from(Span::styled(
+            modal.header.clone(),
+            Style::default().fg(Color::White).add_modifier(Modifier::BOLD),
+        )),
+        Line::from(vec![
+            Span::styled(
+                modal.tool_name.clone(),
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!("({})", modal.args_summary),
+                Style::default().fg(Color::Gray),
+            ),
+        ]),
+    ]);
+    frame.render_widget(hdr, rows[0]);
+
+    // Scrollable diff/command preview
+    let total = modal.preview_lines.len();
+    let visible = rows[1].height.saturating_sub(2).max(1) as usize;
+    let first_shown = (modal.scroll as usize).min(total.saturating_sub(1)) + 1;
+    let last_shown = (modal.scroll as usize + visible).min(total);
+    let preview_title = if total > visible {
+        format!(" Preview (lines {first_shown}-{last_shown}/{total} · ↑/↓/PgUp/PgDn scroll) ")
+    } else {
+        " Preview ".to_string()
+    };
+    let preview_block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(MUTED))
+        .title(preview_title);
+    let diff_lines: Vec<Line<'static>> = modal
+        .preview_lines
+        .iter()
+        .map(|l| style_diff_line(l))
+        .collect();
+    let preview = Paragraph::new(diff_lines)
+        .block(preview_block)
+        .scroll((modal.scroll, 0));
+    frame.render_widget(preview, rows[1]);
+
+    // Bottom action bar or inline feedback editor
+    if modal.feedback_mode {
+        let fb_block = Block::default()
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(Color::Cyan))
+            .title(" Edit / Feedback note (Enter to send denial · Esc back) ");
+        let fb_inner = fb_block.inner(rows[2]);
+        let fb_para = Paragraph::new(modal.feedback_input.clone()).block(fb_block);
+        frame.render_widget(fb_para, rows[2]);
+        if fb_inner.width > 0 && fb_inner.height > 0 {
+            let cx = fb_inner.x
+                + (modal.feedback_input.chars().count() as u16)
+                    .min(fb_inner.width.saturating_sub(1));
+            frame.set_cursor_position(Position::new(cx, fb_inner.y));
+        }
+    } else {
+        let mut actions = vec![
+            Span::styled("[y]", Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)),
+            Span::raw(" approve once   "),
+            Span::styled("[n]", Style::default().fg(Color::Red).add_modifier(Modifier::BOLD)),
+            Span::raw(" deny   "),
+        ];
+        if modal.session_choices {
+            actions.push(Span::styled(
+                "[a]",
+                Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+            ));
+            actions.push(Span::raw(" approve session   "));
+        }
+        actions.push(Span::styled(
+            "[e]",
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        ));
+        actions.push(Span::raw(" deny with feedback"));
+
+        let bar = Paragraph::new(vec![Line::from(""), Line::from(actions)])
+            .alignment(Alignment::Center);
+        frame.render_widget(bar, rows[2]);
+    }
+}
+
+fn render_picker_modal(frame: &mut Frame, area: Rect, picker: &PickerModal) {
+    let modal_area = centered_rect(80, 72, area);
+    frame.render_widget(Clear, modal_area);
+
+    let accent = match picker.kind {
+        crate::tui::app::PickerKind::Model => Color::Cyan,
+        crate::tui::app::PickerKind::Sessions => ACCENT,
+        crate::tui::app::PickerKind::Local => Color::Yellow,
+    };
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(accent))
+        .title(Span::styled(
+            format!(" {} ", picker.title),
+            Style::default()
+                .fg(accent)
+                .add_modifier(Modifier::BOLD),
+        ));
+    let inner = block.inner(modal_area);
+    frame.render_widget(block, modal_area);
+
+    if inner.height < 4 || inner.width < 10 {
+        return;
+    }
+
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(3), Constraint::Min(1)])
+        .split(inner);
+
+    // Filter bar
+    let filter_block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(MUTED))
+        .title(" Filter ");
+    let filter_inner = filter_block.inner(rows[0]);
+    let filter_text = if picker.filter.is_empty() {
+        Line::from(Span::styled("Type to filter…", Style::default().fg(MUTED)))
+    } else {
+        Line::from(Span::raw(picker.filter.clone()))
+    };
+    frame.render_widget(Paragraph::new(filter_text).block(filter_block), rows[0]);
+
+    if filter_inner.width > 0 && filter_inner.height > 0 {
+        let cx = filter_inner.x
+            + (picker.filter.chars().count() as u16).min(filter_inner.width.saturating_sub(1));
+        frame.set_cursor_position(Position::new(cx, filter_inner.y));
+    }
+
+    // Filtered list
+    let indices = picker.filtered_indices();
+    let max_visible = rows[1].height as usize;
+    let mut lines = Vec::new();
+
+    if indices.is_empty() {
+        lines.push(Line::from(Span::styled(
+            "  No matching items.",
+            Style::default().fg(MUTED),
+        )));
+    } else {
+        let start = picker
+            .selected
+            .saturating_sub(max_visible.saturating_sub(1));
+        for (pos, &item_idx) in indices.iter().enumerate().skip(start).take(max_visible) {
+            let item = &picker.items[item_idx];
+            let is_sel = pos == picker.selected;
+            let row_bg = if is_sel {
+                Style::default()
+                    .bg(Color::Rgb(30, 58, 42))
+                    .fg(Color::White)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default()
+            };
+            let marker = if item.active { "* " } else { "  " };
+            lines.push(Line::from(vec![
+                Span::styled(marker, row_bg.fg(ACCENT)),
+                Span::styled(
+                    format!("{:<32} ", item.title),
+                    if is_sel { row_bg.fg(ACCENT) } else { Style::default().fg(Color::White) },
+                ),
+                Span::styled(
+                    item.subtitle.clone(),
+                    if is_sel { row_bg } else { Style::default().fg(Color::Gray) },
+                ),
+            ]));
+        }
+    }
+
+    frame.render_widget(Paragraph::new(lines), rows[1]);
+}
+
+fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {
+    let popup_v = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Percentage((100 - percent_y) / 2),
+            Constraint::Percentage(percent_y),
+            Constraint::Percentage((100 - percent_y) / 2),
+        ])
+        .split(r);
+
+    Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([
+            Constraint::Percentage((100 - percent_x) / 2),
+            Constraint::Percentage(percent_x),
+            Constraint::Percentage((100 - percent_x) / 2),
+        ])
+        .split(popup_v[1])[1]
+}
+
+fn estimate_wrapped_lines(lines: &[Line<'_>], width: usize) -> u16 {
+    let w = width.max(1);
+    let mut total = 0usize;
+    for line in lines {
+        let line_w: usize = line.spans.iter().map(|s| s.content.chars().count()).sum();
+        total += line_w.max(1).div_ceil(w);
+    }
+    total.min(u16::MAX as usize) as u16
+}

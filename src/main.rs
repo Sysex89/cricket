@@ -29,6 +29,8 @@ mod security;
 mod session;
 mod skills;
 mod tools;
+mod tui;
+mod ui;
 mod worktree;
 
 use agent::Agent;
@@ -95,6 +97,10 @@ struct Args {
     /// Start in interactive mode (default)
     #[arg(short, long)]
     interactive: bool,
+
+    /// Use classic plain-text REPL instead of the full-screen TUI
+    #[arg(long, env = "CRICKET_NO_TUI")]
+    no_tui: bool,
 
     /// Execute a single command and exit
     #[arg(short, long, value_name = "COMMAND")]
@@ -314,6 +320,7 @@ struct EffectiveSettings {
     verify: bool,
     verify_cmd: Option<String>,
     receipt: ReceiptFormat,
+    no_tui: bool,
 }
 
 fn parse_receipt_format(raw: &str) -> Result<ReceiptFormat> {
@@ -442,7 +449,24 @@ fn resolve_effective_settings(args: &Args, user_cfg: &UserConfig) -> Result<Effe
             .clone()
             .or_else(|| user_cfg.verify_cmd.clone()),
         receipt,
+        no_tui: args.no_tui || user_cfg.no_tui.unwrap_or(false),
     })
+}
+
+/// Strict gate controlling whether interactive mode enters the full-screen
+/// `ratatui` TUI or stays on `PlainFrontend` (`rustyline` REPL / pipe).
+fn should_use_tui(
+    stdin_is_tty: bool,
+    stdout_is_tty: bool,
+    no_tui: bool,
+    is_single_command: bool,
+    receipt_format: ReceiptFormat,
+) -> bool {
+    stdin_is_tty
+        && stdout_is_tty
+        && !no_tui
+        && !is_single_command
+        && receipt_format != ReceiptFormat::Json
 }
 
 #[tokio::main]
@@ -619,13 +643,23 @@ async fn main() -> Result<()> {
     // Best-effort local runtime metadata inspection (Ollama `/api/show` and
     // `llama-server` `/props`) for auto-scaling unpinned `compact_threshold`
     // and surfacing actionable tool/context/--jinja warnings.
+    let use_tui = should_use_tui(
+        std::io::stdin().is_terminal(),
+        std::io::stdout().is_terminal(),
+        effective.no_tui,
+        args.command.is_some(),
+        effective.receipt,
+    );
+    let mut startup_warnings = Vec::new();
     if matches!(config.provider, Provider::Ollama | Provider::Llamacpp) {
         let local_warnings = agent.sync_local_runtime_metadata().await;
-        let show_stderr = args.command.is_none() && std::io::stderr().is_terminal();
+        let show_stderr = args.command.is_none() && !use_tui && std::io::stderr().is_terminal();
         for w in local_warnings {
             warn!("{w}");
             if show_stderr {
                 eprintln!("Warning: {w}");
+            } else if use_tui {
+                startup_warnings.push(w);
             }
         }
     }
@@ -646,13 +680,18 @@ async fn main() -> Result<()> {
         info!("Resumed session {} ({} messages)", id, count);
     }
 
-    // Handle single command mode (banner strictly suppressed).
+    // Handle single command mode (always PlainFrontend; banner strictly suppressed).
     if let Some(command) = args.command {
         info!(
             "Executing command: {}",
             security::redact(&command, config.api_key.as_deref())
         );
+        let (tx, rx) = ui::event_channel();
+        agent.set_event_sender(Some(tx));
+        let frontend = ui::PlainFrontend::spawn_stdio(rx);
         let result = agent.execute_command(&command).await;
+        agent.set_event_sender(None);
+        let _ = frontend.await;
         match result {
             // Streamed answers are already on stdout and come back empty.
             Ok(response) => {
@@ -687,19 +726,37 @@ async fn main() -> Result<()> {
 
     let interactive = args.interactive || args.command.is_none();
     if interactive {
-        let res = run_interactive_mode(
-            &mut agent,
-            effective.receipt,
-            &original_path,
-            args.api_key.as_deref(),
-            args.judge_api_key.as_deref(),
-        )
-        .await;
-        drop(agent);
-        if let Some(wt) = &active_worktree {
-            eprintln!("{}", wt.finish());
+        if use_tui {
+            let wt_branch = active_worktree.as_ref().map(|wt| wt.branch.clone());
+            let res = tui::run_tui(
+                agent,
+                effective.receipt,
+                &original_path,
+                args.api_key.as_deref(),
+                args.judge_api_key.as_deref(),
+                wt_branch,
+                startup_warnings,
+            )
+            .await;
+            if let Some(wt) = &active_worktree {
+                eprintln!("{}", wt.finish());
+            }
+            res?;
+        } else {
+            let res = run_interactive_mode(
+                &mut agent,
+                effective.receipt,
+                &original_path,
+                args.api_key.as_deref(),
+                args.judge_api_key.as_deref(),
+            )
+            .await;
+            drop(agent);
+            if let Some(wt) = &active_worktree {
+                eprintln!("{}", wt.finish());
+            }
+            res?;
         }
-        res?;
     }
 
     Ok(())
@@ -1336,7 +1393,7 @@ fn save_agent_defaults_to_config(agent: &Agent) {
 /// Guided interactive `/setup` flow for provider selection, authentication
 /// (OpenRouter OAuth PKCE or masked key paste), model selection, and optional
 /// `config.toml` persistence.
-async fn run_interactive_setup_wizard(
+pub(crate) async fn run_interactive_setup_wizard(
     agent: &mut Agent,
     original_root: &Path,
     explicit_api_key: Option<&str>,
@@ -1470,6 +1527,9 @@ async fn run_interactive_setup_wizard(
 async fn run_command_cancellable(agent: &mut Agent, input: &str) -> Result<String> {
     let token = agent.cancel_token();
     token.reset();
+    let (tx, rx) = ui::event_channel();
+    agent.set_event_sender(Some(tx));
+    let frontend = ui::PlainFrontend::spawn_stdio(rx);
     let watcher = tokio::spawn(async move {
         if tokio::signal::ctrl_c().await.is_ok() {
             token.cancel();
@@ -1477,6 +1537,8 @@ async fn run_command_cancellable(agent: &mut Agent, input: &str) -> Result<Strin
     });
     let result = agent.execute_command(input).await;
     watcher.abort();
+    agent.set_event_sender(None);
+    let _ = frontend.await;
     result
 }
 
@@ -1775,5 +1837,32 @@ mod tests {
         assert_eq!(eff_llama.provider, Provider::Llamacpp);
         assert_eq!(eff_llama.api_url, None);
         assert_eq!(eff_llama.num_ctx, Some(16_384));
+    }
+
+    #[test]
+    fn tui_eligibility_and_no_tui_flag_preserve_plain_contracts() {
+        // Interactive TTY defaults to full-screen TUI
+        assert!(should_use_tui(true, true, false, false, ReceiptFormat::Text));
+        assert!(should_use_tui(true, true, false, false, ReceiptFormat::Off));
+
+        // --no-tui, -c, non-TTY pipes, and --receipt json stay strictly on PlainFrontend
+        assert!(!should_use_tui(true, true, true, false, ReceiptFormat::Text));
+        assert!(!should_use_tui(true, true, false, true, ReceiptFormat::Text));
+        assert!(!should_use_tui(false, true, false, false, ReceiptFormat::Text));
+        assert!(!should_use_tui(true, false, false, false, ReceiptFormat::Text));
+        assert!(!should_use_tui(true, true, false, false, ReceiptFormat::Json));
+
+        // CLI --no-tui flag and config.toml no_tui = true both resolve to effective.no_tui
+        let args_no_tui = Args::try_parse_from(["cricket", "--no-tui"]).unwrap();
+        let eff_cli = resolve_effective_settings(&args_no_tui, &UserConfig::default()).unwrap();
+        assert!(eff_cli.no_tui);
+
+        let args_default = Args::try_parse_from(["cricket"]).unwrap();
+        let cfg_no_tui = UserConfig {
+            no_tui: Some(true),
+            ..Default::default()
+        };
+        let eff_cfg = resolve_effective_settings(&args_default, &cfg_no_tui).unwrap();
+        assert!(eff_cfg.no_tui);
     }
 }

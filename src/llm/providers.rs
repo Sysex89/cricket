@@ -1902,6 +1902,7 @@ impl OpenAiSseDecoder {
                 if let Some(r) = extract_reasoning_field(delta, &["reasoning_content", "reasoning"])
                 {
                     self.reasoning.push_str(r);
+                    sink.on_reasoning(r);
                 }
                 if let Some(text) = delta.get("content").and_then(|v| v.as_str()) {
                     if !text.is_empty() {
@@ -2013,6 +2014,7 @@ impl OllamaNdjsonDecoder {
                 extract_reasoning_field(message, &["thinking", "reasoning_content", "reasoning"])
             {
                 self.reasoning.push_str(r);
+                sink.on_reasoning(r);
             }
             if let Some(text) = message.get("content").and_then(|v| v.as_str()) {
                 if !text.is_empty() {

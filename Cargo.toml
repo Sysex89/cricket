@@ -62,8 +62,8 @@ toml = "0.8"
 # Pure-Rust font rasterization & SVG outline extraction for the Orbitron wordmark
 ab_glyph = "0.2"
 
-# Styled text types for the wordmark (full TUI backend arrives in Phase 4)
-ratatui = { version = "0.29", default-features = false }
+# Styled text types and full-screen TUI backend
+ratatui = { version = "0.29", default-features = false, features = ["crossterm"] }
 # Raw-mode masked secret input (also used by Phase 4 full-screen TUI)
 crossterm = "0.28"
 

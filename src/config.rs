@@ -88,6 +88,8 @@ pub struct UserConfig {
     pub verify_cmd: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub receipt: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub no_tui: Option<bool>,
 }
 
 /// Path to the user configuration file (`$CRICKET_HOME/config.toml`).
@@ -1351,6 +1353,7 @@ mod tests {
             verify: Some(true),
             verify_cmd: Some("cargo test".to_string()),
             receipt: Some("text".to_string()),
+            no_tui: Some(false),
         };
 
         let saved_path = save_user_config_in(&dir, &original).unwrap();

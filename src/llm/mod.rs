@@ -45,13 +45,16 @@ pub fn cancelled_error() -> anyhow::Error {
     anyhow::anyhow!("Cancelled by user (Ctrl-C)")
 }
 
-/// Receives streamed assistant text as it arrives from a provider.
+/// Receives streamed assistant text (and optional reasoning deltas) as they
+/// arrive from a provider.
 pub trait TokenSink: Send {
     fn on_text(&mut self, delta: &str);
+    fn on_reasoning(&mut self, _delta: &str) {}
 }
 
 /// A [`TokenSink`] that writes deltas straight to stdout, flushing each one so
 /// output appears live.
+#[allow(dead_code)]
 pub struct StdoutSink;
 
 impl TokenSink for StdoutSink {
