@@ -1687,6 +1687,165 @@ fn gdscript_ident_tokens_with_col(code: &str) -> impl Iterator<Item = (usize, &s
     out.into_iter()
 }
 
+/// Maximum number of syntax issues included in a post-edit warning.
+const MAX_SYNTAX_ISSUES: usize = 5;
+
+/// A syntax error or missing token reported by Tree-sitter.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SyntaxIssue {
+    /// 1-based line number.
+    pub line: usize,
+    /// 1-based column number (byte offset on line + 1).
+    pub column: usize,
+    /// Short description (e.g. `syntax error` or `missing ';'`).
+    pub detail: String,
+}
+
+/// Collect bounded, deduplicated 1-indexed syntax errors (`ERROR` / `MISSING`
+/// nodes) for a supported Tree-sitter language. Returns `(issues, total_found)`.
+pub fn find_syntax_issues(
+    lang: Language,
+    content: &str,
+    max_issues: usize,
+) -> (Vec<SyntaxIssue>, usize) {
+    if content.len() as u64 > MAX_PARSE_FILE_BYTES {
+        return (Vec::new(), 0);
+    }
+    let Some(ts_lang) = lang.ts_language() else {
+        return (Vec::new(), 0);
+    };
+    let mut parser = Parser::new();
+    if parser.set_language(&ts_lang).is_err() {
+        return (Vec::new(), 0);
+    }
+    let Some(tree) = parser.parse(content, None) else {
+        return (Vec::new(), 0);
+    };
+    let root = tree.root_node();
+    if !root.has_error() {
+        return (Vec::new(), 0);
+    }
+
+    let mut issues = Vec::new();
+    let mut seen: HashSet<(usize, usize)> = HashSet::new();
+    let mut total_found = 0usize;
+
+    let mut cursor = root.walk();
+    'walk: loop {
+        let node = cursor.node();
+        let mut descend = node.has_error();
+
+        if node.is_missing() {
+            let pos = node.start_position();
+            let line = pos.row + 1;
+            let column = pos.column + 1;
+            if seen.insert((line, column)) {
+                total_found += 1;
+                if issues.len() < max_issues {
+                    let kind = node.kind().replace('\n', "\\n");
+                    let detail = if kind.is_empty() {
+                        "missing token".to_string()
+                    } else {
+                        format!("missing '{}'", kind)
+                    };
+                    issues.push(SyntaxIssue {
+                        line,
+                        column,
+                        detail,
+                    });
+                }
+            }
+            descend = false;
+        } else if node.is_error() {
+            let pos = node.start_position();
+            let line = pos.row + 1;
+            let column = pos.column + 1;
+            if seen.insert((line, column)) {
+                total_found += 1;
+                if issues.len() < max_issues {
+                    issues.push(SyntaxIssue {
+                        line,
+                        column,
+                        detail: "syntax error".to_string(),
+                    });
+                }
+            }
+            // Skip descending into an ERROR node's children to prevent cascading noise.
+            descend = false;
+        }
+
+        if descend && cursor.goto_first_child() {
+            continue;
+        }
+        loop {
+            if cursor.goto_next_sibling() {
+                break;
+            }
+            if !cursor.goto_parent() {
+                break 'walk;
+            }
+        }
+    }
+
+    if total_found == 0 {
+        total_found = 1;
+        if max_issues > 0 {
+            issues.push(SyntaxIssue {
+                line: 1,
+                column: 1,
+                detail: "syntax error".to_string(),
+            });
+        }
+    }
+
+    (issues, total_found)
+}
+
+/// Parse post-edit file content with Tree-sitter for supported languages and
+/// return a concise, line-numbered actionable warning if syntax errors exist.
+pub fn check_syntax(path: &Path, content: &str) -> Option<String> {
+    let lang = Language::from_path(path)?;
+    let (issues, total_found) = find_syntax_issues(lang, content, MAX_SYNTAX_ISSUES);
+    if issues.is_empty() {
+        return None;
+    }
+
+    let lines: Vec<&str> = content.lines().collect();
+    let display_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_else(|| path.to_str().unwrap_or("file"));
+
+    let mut out = format!(
+        "[syntax warning] Tree-sitter detected syntax error(s) in {}:",
+        display_name
+    );
+    for issue in &issues {
+        let snippet = lines
+            .get(issue.line.saturating_sub(1))
+            .map(|l| l.trim())
+            .filter(|l| !l.is_empty())
+            .map(|l| {
+                if l.chars().count() > 80 {
+                    let cut: String = l.chars().take(77).collect();
+                    format!(" (`{}...`)", cut)
+                } else {
+                    format!(" (`{}`)", l)
+                }
+            })
+            .unwrap_or_default();
+        out.push_str(&format!(
+            "\n  - line {}, col {}: {}{}",
+            issue.line, issue.column, issue.detail, snippet
+        ));
+    }
+    if total_found > issues.len() {
+        out.push_str(&format!("\n  ... (+{} more)", total_found - issues.len()));
+    }
+    out.push_str("\nFix the syntax error(s) before finishing.");
+    Some(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1967,5 +2126,44 @@ pub fn valid_after() -> i32 { 2 }
         let broken_names: Vec<&str> = broken_parsed.symbols.iter().map(|s| s.name.as_str()).collect();
         assert!(broken_names.contains(&"valid_before"), "got: {broken_names:?}");
         assert!(broken_names.contains(&"valid_after"), "got: {broken_names:?}");
+    }
+
+    #[test]
+    fn check_syntax_reports_errors_for_all_supported_languages_and_is_silent_on_valid_code() {
+        let valid_cases = [
+            ("ok.rs", "pub fn add(a: i32, b: i32) -> i32 { a + b }\n"),
+            ("ok.py", "def add(a, b):\n    return a + b\n"),
+            ("ok.js", "export function add(a, b) { return a + b; }\n"),
+            ("ok.ts", "export function add(a: number, b: number): number { return a + b; }\n"),
+            ("ok.tsx", "export const El = () => <div>ok</div>;\n"),
+            ("ok.go", "package main\nfunc add(a, b int) int { return a + b }\n"),
+            ("ok.c", "int add(int a, int b) { return a + b; }\n"),
+            ("ok.cpp", "int add(int a, int b) { return a + b; }\n"),
+            ("notes.txt", "not a source file {{(\n"),
+        ];
+        for (name, src) in valid_cases {
+            assert!(
+                check_syntax(Path::new(name), src).is_none(),
+                "expected no syntax warning for valid {name}"
+            );
+        }
+
+        let broken_cases = [
+            ("bad.rs", "fn main() {\n    let x = ;\n}\n"),
+            ("bad.py", "def broken(\n    return 1\n"),
+            ("bad.js", "function f(a, ) {\n    const x = ;\n}\n"),
+            ("bad.ts", "function f(a: number): {\n    return a;\n}\n"),
+            ("bad.go", "package main\nfunc main() {\n    x := (\n}\n"),
+            ("bad.c", "int main( { return 0; }\n"),
+            ("bad.cpp", "class Foo { int x = ; };\n"),
+        ];
+        for (name, src) in broken_cases {
+            let warn = check_syntax(Path::new(name), src)
+                .unwrap_or_else(|| panic!("expected syntax warning for broken {name}"));
+            assert!(warn.contains("[syntax warning]"), "{name}: {warn}");
+            assert!(warn.contains(name), "{name}: {warn}");
+            assert!(warn.contains("line "), "{name}: {warn}");
+            assert!(warn.contains("col "), "{name}: {warn}");
+        }
     }
 }

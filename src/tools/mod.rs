@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use crate::llm::ToolSpec;
 
+pub mod agent_tools;
 pub mod ast;
 pub mod docs_tools;
 pub mod file_tools;

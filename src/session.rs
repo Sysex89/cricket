@@ -96,6 +96,83 @@ pub struct VerificationState {
     pub untracked_changes: bool,
 }
 
+/// Status of a single item in a persisted plan checklist.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlanItemStatus {
+    Pending,
+    InProgress,
+    Done,
+}
+
+/// One actionable step in a persisted [`PlanChecklist`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanItem {
+    pub task: String,
+    pub status: PlanItemStatus,
+}
+
+/// Structured multi-step plan checklist persisted across Stage 2 compaction
+/// and `--resume`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanChecklist {
+    #[serde(default)]
+    pub items: Vec<PlanItem>,
+}
+
+impl PlanChecklist {
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
+    pub fn has_unfinished(&self) -> bool {
+        self.items
+            .iter()
+            .any(|item| item.status != PlanItemStatus::Done)
+    }
+
+    pub fn done_count(&self) -> usize {
+        self.items
+            .iter()
+            .filter(|item| item.status == PlanItemStatus::Done)
+            .count()
+    }
+
+    /// Render a compact markdown checklist suitable for pinning across compaction.
+    pub fn render(&self) -> String {
+        let mut out = format!(
+            "[Active plan checklist ({}/{} done)]",
+            self.done_count(),
+            self.items.len()
+        );
+        for item in &self.items {
+            let mark = match item.status {
+                PlanItemStatus::Done => "x",
+                PlanItemStatus::InProgress => "~",
+                PlanItemStatus::Pending => " ",
+            };
+            out.push_str(&format!("\n- [{}] {}", mark, item.task));
+        }
+        out
+    }
+}
+
+/// Off-index git tree snapshot captured before and after a mutating turn so
+/// `/undo` can revert shell/codegen changes cleanly and survive `--resume`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitUndoEntry {
+    pub before_tree: String,
+    pub after_tree: String,
+}
+
+/// Validate a git object SHA (40 hex chars for SHA-1 or 64 hex chars for SHA-256).
+pub fn is_valid_git_sha(sha: &str) -> bool {
+    matches!(sha.len(), 40 | 64)
+        && sha
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
 /// A saved conversation that can be resumed later. The base system prompt is
 /// not stored (it is rebuilt per request), only the actual exchange.
 #[derive(Debug, Serialize, Deserialize)]
@@ -109,6 +186,12 @@ pub struct Session {
     /// None means unknown/unrecorded verification, never a verified workspace.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verification: Option<VerificationState>,
+    /// Active structured plan checklist persisted across compaction and resume.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<PlanChecklist>,
+    /// Persisted off-index git tree undo entries (most recent last).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub git_undo_stack: Vec<GitUndoEntry>,
     #[serde(skip)]
     storage: Option<SessionStorage>,
 }
@@ -214,6 +297,8 @@ impl Session {
             model: model.to_string(),
             messages: Vec::new(),
             verification: None,
+            plan: None,
+            git_undo_stack: Vec::new(),
             storage: None,
         })
     }
@@ -506,20 +591,39 @@ mod tests {
         session
             .messages
             .push(Message::new("user", "read Cargo.toml"));
-        session.messages.push(Message::assistant_tool_calls(
-            "",
-            vec![ToolCall {
-                id: "call00001".to_string(),
-                name: "read_file".to_string(),
-                arguments: json!({ "path": "Cargo.toml" }),
-                parse_error: None,
-            }],
-        ));
+        session.messages.push(
+            Message::assistant_tool_calls(
+                "",
+                vec![ToolCall {
+                    id: "call00001".to_string(),
+                    name: "read_file".to_string(),
+                    arguments: json!({ "path": "Cargo.toml" }),
+                    parse_error: None,
+                }],
+            )
+            .with_reasoning(Some("Check manifest first.".to_string())),
+        );
         session.messages.push(Message::tool_result(
             "call00001",
             "read_file",
             "[package]...",
         ));
+        session.plan = Some(PlanChecklist {
+            items: vec![
+                PlanItem {
+                    task: "Inspect Cargo.toml".to_string(),
+                    status: PlanItemStatus::Done,
+                },
+                PlanItem {
+                    task: "Run tests".to_string(),
+                    status: PlanItemStatus::InProgress,
+                },
+            ],
+        });
+        session.git_undo_stack.push(GitUndoEntry {
+            before_tree: "a".repeat(40),
+            after_tree: "b".repeat(40),
+        });
 
         let serialized = serde_json::to_string_pretty(&session).unwrap();
         let restored: Session = serde_json::from_str(&serialized).unwrap();
@@ -529,9 +633,15 @@ mod tests {
         assert_eq!(restored.messages.len(), 3);
         assert_eq!(restored.messages[1].tool_calls[0].name, "read_file");
         assert_eq!(
+            restored.messages[1].reasoning.as_deref(),
+            Some("Check manifest first.")
+        );
+        assert_eq!(
             restored.messages[2].tool_call_id.as_deref(),
             Some("call00001")
         );
+        assert_eq!(restored.plan, session.plan);
+        assert_eq!(restored.git_undo_stack, session.git_undo_stack);
     }
 
     #[test]

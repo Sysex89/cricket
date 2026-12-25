@@ -206,7 +206,7 @@ fn canonicalize_with_missing(path: &Path) -> std::io::Result<std::path::PathBuf>
     ))
 }
 
-fn is_secret_name(path: &Path) -> bool {
+pub(crate) fn is_secret_name(path: &Path) -> bool {
     let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
         return false;
     };

@@ -25,7 +25,10 @@ use crate::permissions::{Decision, PermissionPolicy};
 use crate::receipt::{self, ChangeKind, Check, CheckOrigin, FileChange, Receipt, Unverified};
 use crate::router::{ModelRouter, TaskKind};
 use crate::sandbox::{OsSandboxConfig, SharedSandbox};
-use crate::session::{self, Session, VerificationState, VerificationVersion, VerificationCheckpoint};
+use crate::session::{
+    self, is_valid_git_sha, GitUndoEntry, PlanChecklist, Session, VerificationCheckpoint,
+    VerificationState, VerificationVersion,
+};
 use crate::skills::{LoadSkillTool, SharedSkills, SkillCatalog};
 use crate::tools::offload::{with_offloader, OutputOffloader};
 use crate::tools::parse_tool_call;
@@ -45,10 +48,46 @@ const ADVERTISED_TOOLS: &[&str] = &[
     "grep",
     "repo_map",
     "find_symbol",
+    "explore",
+    "update_plan",
     "bash",
     "smoke_run",
     "git",
 ];
+
+/// Maximum steps a bounded depth-1 read-only `explore` subagent may execute.
+const EXPLORE_MAX_STEPS: usize = 8;
+
+/// Cap on the summary text returned by `explore` to the parent conversation.
+const EXPLORE_MAX_OUTPUT_CHARS: usize = 8_000;
+
+/// Strict read-only tools available inside a depth-1 `explore` subagent.
+/// Never includes `explore` (capping depth at 1) or any mutating tool.
+const EXPLORE_READ_ONLY_TOOLS: &[&str] = &[
+    "read_file",
+    "list_files",
+    "grep",
+    "repo_map",
+    "find_symbol",
+];
+
+/// System prompt for the bounded read-only `explore` subagent.
+const EXPLORE_SYSTEM_PROMPT: &str = "You are a bounded, read-only codebase explorer subagent. \
+Use ONLY your read-only inspection tools to answer the user's question accurately. \
+Return a concise, factual summary grounded in exact file:line references from the files you read. \
+Do not speculate about unread files, and stop as soon as you have enough evidence.";
+
+/// Multiplier applied to `max_iterations` when an active [`PlanChecklist`] has
+/// unfinished items and forward progress is being made.
+const PLAN_STEP_BUDGET_MULTIPLIER: usize = 2;
+
+/// Number of identical consecutive tool-call/result iterations that triggers
+/// early termination while executing an active plan.
+const PLAN_LOOP_REPEAT_LIMIT: usize = 3;
+
+/// Number of identical consecutive tool-call/result iterations that triggers
+/// early termination when no active plan is present.
+const DEFAULT_LOOP_REPEAT_LIMIT: usize = 4;
 
 /// System prompt for the optional reprompt step. Deliberately *scope-preserving*:
 /// it sharpens a terse request without inflating it into a bigger project (which,
@@ -323,6 +362,14 @@ pub struct Agent {
     mcp: Option<McpManager>,
     /// Optional async event channel decoupling Agent I/O from frontends.
     event_tx: Option<EventSender>,
+    /// Active structured plan checklist persisted across compaction and resume.
+    plan_checklist: Option<PlanChecklist>,
+    /// Persisted off-index git-tree undo stack (used when inside a git repo).
+    git_undo_stack: Vec<GitUndoEntry>,
+    /// Off-index git tree captured lazily before the first mutating tool of the active turn.
+    current_git_before_tree: Option<String>,
+    /// Subagent nesting depth (0 for main agent; >0 forbids `explore` to cap depth at 1).
+    explore_depth: u8,
 }
 
 /// What a tool call's receipt entry needs from before the call ran.
@@ -420,6 +467,10 @@ impl Agent {
             judge: JudgeConfig::default(),
             mcp: None,
             event_tx: None,
+            plan_checklist: None,
+            git_undo_stack: Vec::new(),
+            current_git_before_tree: None,
+            explore_depth: 0,
         })
     }
 
@@ -1029,6 +1080,7 @@ impl Agent {
         let (manager, proxy_tools) = McpManager::connect_from_config(cricket_home, names).await?;
         if manager.has_tools() {
             self.tool_registry.register(manager.search_tool());
+            self.tool_registry.register(manager.call_tool());
         }
         for tool in proxy_tools {
             self.tool_registry.register(tool);
@@ -1084,9 +1136,65 @@ impl Agent {
         is_parallel_safe_tool(name) && !(self.allow_shell && self.hooks.has_hooks_for(name))
     }
 
-    /// Revert all file changes made by the most recent turn if none of those
-    /// files were modified externally afterward.
+    /// Revert all workspace changes made by the most recent mutating turn.
+    ///
+    /// Inside a git repository, restores from the persisted off-index
+    /// `git write-tree` snapshot (covering `bash`/codegen changes and surviving
+    /// `--resume` without touching `.git/index` or `HEAD`). Outside a git repo
+    /// (or when a turn only changed gitignored files via file tools), falls
+    /// back seamlessly to the per-file undo stack.
     pub fn undo_last_turn(&mut self) -> Result<String> {
+        if let Some(entry) = self.git_undo_stack.pop() {
+            let root = self.config.abs_codebase_path();
+            let Some(repo_root) = crate::git_undo::git_repo_root(&root) else {
+                self.git_undo_stack.push(entry);
+                return Err(anyhow::anyhow!(
+                    "Cannot undo git snapshot: '{}' is no longer a git repository root.",
+                    root.display()
+                ));
+            };
+            let summary = match crate::git_undo::restore_tree(&repo_root, &entry) {
+                Ok(summary) => summary,
+                Err(e) => {
+                    self.git_undo_stack.push(entry);
+                    return Err(e);
+                }
+            };
+            for rel in &summary.restored {
+                let abs = repo_root.join(rel);
+                if let Some(hash) = file_sha256(&abs) {
+                    self.read_file_hashes.insert(abs, hash);
+                } else {
+                    self.read_file_hashes.remove(&abs);
+                }
+            }
+            for rel in &summary.removed {
+                self.read_file_hashes.remove(&repo_root.join(rel));
+            }
+            self.session.git_undo_stack = self.git_undo_stack.clone();
+            self.refresh_verification();
+            self.persist()?;
+            let mut parts = Vec::new();
+            if !summary.restored.is_empty() {
+                parts.push(format!(
+                    "restored {} ({})",
+                    summary.restored.len(),
+                    summary.restored.join(", ")
+                ));
+            }
+            if !summary.removed.is_empty() {
+                parts.push(format!(
+                    "removed {} ({})",
+                    summary.removed.len(),
+                    summary.removed.join(", ")
+                ));
+            }
+            if parts.is_empty() {
+                return Ok("Undid last turn.".to_string());
+            }
+            return Ok(format!("Undid last turn: {}.", parts.join("; ")));
+        }
+
         let Some(turn) = self.undo_stack.pop() else {
             return Ok("Nothing to undo.".to_string());
         };
@@ -1138,10 +1246,15 @@ impl Agent {
     /// Tools advertised to the model this session, dropping shell/freeform git
     /// when disabled and swapping destructive tools for read-only git helpers
     /// in plan mode so the model doesn't try to use blocked tools.
+    ///
+    /// MCP tools are routed exclusively through static `mcp_search` + `mcp_call`
+    /// from turn 0 so tool discoveries never mutate the advertised tool schemas
+    /// mid-session (guaranteeing zero `tools_changed` KV-cache busts).
     fn advertised_tools(&self) -> Vec<String> {
         let mut tools: Vec<String> = ADVERTISED_TOOLS
             .iter()
             .copied()
+            .filter(|t| self.explore_depth == 0 || *t != "explore")
             .filter(|t| self.allow_shell || (*t != "bash" && *t != "git" && *t != "smoke_run" && !t.starts_with("git_")))
             // Only offer search_docs when there's actually something to search and
             // we can reach it: under --confine the docs live outside the root.
@@ -1166,18 +1279,20 @@ impl Agent {
             if let Some(mcp) = &self.mcp {
                 if mcp.has_tools() {
                     tools.push("mcp_search".to_string());
-                    for name in mcp.discovered_tools() {
-                        if (!self.plan_mode || !self.tool_registry.is_destructive(&name))
-                            && !tools.iter().any(|t| t == &name)
-                        {
-                            tools.push(name);
-                        }
+                    if !self.plan_mode {
+                        tools.push("mcp_call".to_string());
                     }
                 }
             }
         }
 
         tools
+    }
+
+    /// Current active structured plan checklist, if any.
+    #[allow(dead_code)]
+    pub fn plan_checklist(&self) -> Option<&PlanChecklist> {
+        self.plan_checklist.as_ref()
     }
 
     /// Whether the agent is currently in plan mode
@@ -1210,6 +1325,12 @@ impl Agent {
             state.pending_files = state.source_hashes.keys().cloned().collect();
             session.verification = Some(state);
         }
+        for entry in &session.git_undo_stack {
+            anyhow::ensure!(
+                is_valid_git_sha(&entry.before_tree) && is_valid_git_sha(&entry.after_tree),
+                "Invalid saved git undo tree SHA"
+            );
+        }
         let interrupted = session.verification.as_mut().unwrap().checkpoint.take().is_some();
         // Checkpoints can end between a tool's execution and saving its result.
         // Supply observations for dangling calls rather than replaying them.
@@ -1220,6 +1341,9 @@ impl Agent {
         self.conversation.set_messages(session.messages.clone());
         self.last_prompt_tokens = None;
         self.tokens_added_since_usage = 0;
+        self.plan_checklist = session.plan.clone();
+        self.git_undo_stack = session.git_undo_stack.clone();
+        self.current_git_before_tree = None;
         self.session = session;
         obs::set_session_id(&self.session.id);
         self.initial_root_listing = self.config.project_root_listing();
@@ -1250,6 +1374,9 @@ impl Agent {
         self.read_file_hashes.clear();
         self.current_undo.clear();
         self.undo_stack.clear();
+        self.plan_checklist = None;
+        self.git_undo_stack.clear();
+        self.current_git_before_tree = None;
         self.loaded_instruction_dirs.clear();
         self.session = session;
         obs::set_session_id(&self.session.id);
@@ -1325,6 +1452,8 @@ impl Agent {
     /// Copy the live conversation into the session record.
     fn sync_session(&mut self) {
         self.session.messages = self.conversation.get_messages();
+        self.session.plan = self.plan_checklist.clone();
+        self.session.git_undo_stack = self.git_undo_stack.clone();
         self.session.updated_at = session::now_secs();
     }
 
@@ -1504,24 +1633,55 @@ impl Agent {
     }
 
     fn finish_turn(&mut self, result: Result<String>) -> Result<String> {
-        let mut files: Vec<FileSnapshot> = self
-            .current_undo
-            .drain()
-            .filter_map(|(path, before)| {
-                let after = std::fs::read(&path).ok();
-                if before != after {
-                    Some(FileSnapshot { path, before, after })
-                } else {
-                    None
+        let mut recorded_git_undo = false;
+        if let Some(before_tree) = self.current_git_before_tree.take() {
+            if let Some(repo_root) =
+                crate::git_undo::git_repo_root(&self.config.abs_codebase_path())
+            {
+                match crate::git_undo::capture_tree(&repo_root) {
+                    Ok(after_tree) if after_tree != before_tree => {
+                        self.git_undo_stack.push(GitUndoEntry {
+                            before_tree,
+                            after_tree,
+                        });
+                        if self.git_undo_stack.len() > MAX_UNDO_TURNS {
+                            let overflow = self.git_undo_stack.len() - MAX_UNDO_TURNS;
+                            self.git_undo_stack.drain(0..overflow);
+                        }
+                        self.session.git_undo_stack = self.git_undo_stack.clone();
+                        self.current_undo.clear();
+                        recorded_git_undo = true;
+                    }
+                    Ok(_) => {
+                        // No git-tracked/non-ignored tree diff; fall back to per-file
+                        // undo below if a gitignored file was edited via file tools.
+                    }
+                    Err(e) => {
+                        log::debug!("Post-turn git-tree undo snapshot skipped: {:#}", e);
+                    }
                 }
-            })
-            .collect();
-        files.sort_by(|a, b| a.path.cmp(&b.path));
-        if !files.is_empty() {
-            self.undo_stack.push(UndoTurn { files });
-            if self.undo_stack.len() > MAX_UNDO_TURNS {
-                let overflow = self.undo_stack.len() - MAX_UNDO_TURNS;
-                self.undo_stack.drain(0..overflow);
+            }
+        }
+        if !recorded_git_undo {
+            let mut files: Vec<FileSnapshot> = self
+                .current_undo
+                .drain()
+                .filter_map(|(path, before)| {
+                    let after = std::fs::read(&path).ok();
+                    if before != after {
+                        Some(FileSnapshot { path, before, after })
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            files.sort_by(|a, b| a.path.cmp(&b.path));
+            if !files.is_empty() {
+                self.undo_stack.push(UndoTurn { files });
+                if self.undo_stack.len() > MAX_UNDO_TURNS {
+                    let overflow = self.undo_stack.len() - MAX_UNDO_TURNS;
+                    self.undo_stack.drain(0..overflow);
+                }
             }
         }
         let result = match (result, self.persist()) {
@@ -1557,6 +1717,7 @@ impl Agent {
         self.gate_note = None;
         self.gate_failure = None;
         self.current_undo.clear();
+        self.current_git_before_tree = None;
     }
 
     fn with_receipt(&mut self, f: impl FnOnce(&mut Receipt)) {
@@ -1762,14 +1923,39 @@ impl Agent {
         let mut verify_budget = self.max_verify_retries;
         let mut last_verify_failure: Option<String> = None;
 
-        for iteration in 0..self.max_iterations {
+        // Loop-guarded step budget: when an active PlanChecklist has unfinished
+        // items and the model is making forward progress, extend the step cap
+        // up to `max_plan_budget`, while breaking early if identical tool
+        // calls + results repeat consecutively without progress.
+        let base_budget = self.max_iterations;
+        let max_plan_budget = base_budget
+            .saturating_mul(PLAN_STEP_BUDGET_MULTIPLIER)
+            .max(base_budget.saturating_add(4));
+        let mut last_step_sig: Option<String> = None;
+        let mut consecutive_repeats: usize = 0;
+        let mut executed_iterations: usize = 0;
+
+        loop {
+            let has_unfinished_plan = self
+                .plan_checklist
+                .as_ref()
+                .is_some_and(PlanChecklist::has_unfinished);
+            let effective_limit = if has_unfinished_plan {
+                max_plan_budget
+            } else {
+                base_budget
+            };
+            if executed_iterations >= effective_limit {
+                break;
+            }
+            let iteration = executed_iterations;
+            executed_iterations += 1;
+
             if self.is_cancelled() {
                 return Err(cancelled_error());
             }
-            // Refresh advertised specs per iteration so tools unlocked by
-            // `mcp_search` become callable on the next round trip.
             let tools = self.tool_registry.tool_specs(&self.advertised_tools());
-            // Stage 1: mask stale tool outputs before deciding whether to run Stage 2 summarization.
+            // Stage 1: mask stale tool outputs and older turns' reasoning before Stage 2.
             self.maybe_mask_observations();
             // Stage 2: summarize older history if the conversation is still too large.
             let cancel = self.cancel_token.clone();
@@ -1892,7 +2078,10 @@ impl Agent {
                                 trailing_note: None,
                             });
                         }
-                        self.push_message(Message::new("assistant", &response.content));
+                        self.push_message(
+                            Message::new("assistant", &response.content)
+                                .with_reasoning(response.reasoning.clone()),
+                        );
                         self.push_message(Message::new("user", &observation));
                         continue;
                     }
@@ -1906,7 +2095,10 @@ impl Agent {
                             Some(n) => format!("{}\n\n{}", response.content.trim_end(), n),
                             None => response.content.clone(),
                         };
-                        self.push_message(Message::new("assistant", &answer));
+                        self.push_message(
+                            Message::new("assistant", &answer)
+                                .with_reasoning(response.reasoning.clone()),
+                        );
                         if stream_now {
                             // The model text already streamed; terminate with optional note.
                             self.emit_event(AgentEvent::StreamFinished {
@@ -1925,9 +2117,9 @@ impl Agent {
                 }
             }
 
-            // Record the assistant's tool-call turn, surfacing any interim text —
-            // but drop a forced turn's hedge text so it neither prints nor biases
-            // later turns back toward hedging.
+            // Record the assistant's tool-call turn (retaining interleaved reasoning),
+            // surfacing any interim text — but drop a forced turn's hedge text so it
+            // neither prints nor biases later turns back toward hedging.
             let interim = if force_tool { "" } else { response.content.as_str() };
             if stream_now {
                 // Streamed live; terminate the line if anything was printed.
@@ -1943,10 +2135,10 @@ impl Agent {
                     interim: true,
                 });
             }
-            self.push_message(Message::assistant_tool_calls(
-                interim,
-                response.tool_calls.clone(),
-            ));
+            self.push_message(
+                Message::assistant_tool_calls(interim, response.tool_calls.clone())
+                    .with_reasoning(response.reasoning.clone()),
+            );
 
             // Execute each requested call and feed results back. Contiguous runs
             // of >= 2 strictly read-only tools execute concurrently (bounded by
@@ -2031,11 +2223,38 @@ impl Agent {
                 }
                 i += 1;
             }
+
+            // Deterministic loop guard: fingerprint this iteration's tool calls
+            // and tool results; break early if identical steps repeat without progress.
+            let msgs = self.conversation.get_messages();
+            let tail_start = msgs.len().saturating_sub(tool_calls.len());
+            let step_sig = compute_step_signature(&tool_calls, &msgs[tail_start..]);
+            if last_step_sig.as_deref() == Some(step_sig.as_str()) {
+                consecutive_repeats += 1;
+            } else {
+                last_step_sig = Some(step_sig);
+                consecutive_repeats = 1;
+            }
+            let plan_still_active = self
+                .plan_checklist
+                .as_ref()
+                .is_some_and(PlanChecklist::has_unfinished);
+            let repeat_limit = if plan_still_active {
+                PLAN_LOOP_REPEAT_LIMIT
+            } else {
+                DEFAULT_LOOP_REPEAT_LIMIT
+            };
+            if consecutive_repeats >= repeat_limit {
+                return Err(anyhow::anyhow!(
+                    "Stopped early: detected repeated tool loop without progress ({} identical iterations).",
+                    consecutive_repeats
+                ));
+            }
         }
 
         Err(anyhow::anyhow!(
             "Stopped after {} tool iterations without a final answer.",
-            self.max_iterations
+            executed_iterations
         ))
     }
 
@@ -2867,10 +3086,15 @@ impl Agent {
         tool_name: &str,
         mut args: HashMap<String, Value>,
     ) -> Result<HashMap<String, Value>> {
-        // Block the shell / freeform git when they are disabled. Returned as an
-        // error so the model sees it and can pick another approach.
+        // Block the shell / freeform git / MCP when shell is disabled. Returned
+        // as an error so the model sees it and can pick another approach.
         if !self.allow_shell
-            && (tool_name == "bash" || tool_name.starts_with("git") || tool_name == "smoke_run")
+            && (tool_name == "bash"
+                || tool_name.starts_with("git")
+                || tool_name == "smoke_run"
+                || tool_name == "mcp_search"
+                || tool_name == "mcp_call"
+                || tool_name.starts_with("mcp__"))
         {
             return Err(anyhow::anyhow!(
                 "'{}' is disabled in this session (--no-shell)",
@@ -2947,6 +3171,26 @@ impl Agent {
         }
         let args = self.prepare_tool_args(tool_name, args)?;
 
+        if tool_name == "update_plan" {
+            self.tool_executed = true;
+            let items = crate::tools::agent_tools::parse_plan_items(&args)?;
+            if items.is_empty() {
+                self.plan_checklist = None;
+                self.session.plan = None;
+                return Ok("Cleared active plan checklist.".to_string());
+            }
+            let checklist = PlanChecklist { items };
+            let rendered = checklist.render();
+            self.plan_checklist = Some(checklist.clone());
+            self.session.plan = Some(checklist);
+            return Ok(format!("Updated plan checklist:\n{}", rendered));
+        }
+
+        if tool_name == "explore" {
+            self.tool_executed = true;
+            return self.run_explore_subagent(args).await;
+        }
+
         // Poka-yoke: catch "run a file that doesn't exist yet" before executing,
         // and return an actionable error instead of opaque shell noise — the
         // model otherwise reads `No such file` as a broken environment and goes
@@ -2999,6 +3243,16 @@ impl Agent {
             }
             self.session.verification.as_mut().unwrap().checkpoint = Some(VerificationCheckpoint { tool: tool_name.to_owned() });
             self.persist().context("Cannot run tool: pre-operation checkpoint failed")?;
+            if self.current_git_before_tree.is_none() {
+                if let Some(repo_root) =
+                    crate::git_undo::git_repo_root(&self.config.abs_codebase_path())
+                {
+                    match crate::git_undo::capture_tree(&repo_root) {
+                        Ok(tree) => self.current_git_before_tree = Some(tree),
+                        Err(e) => log::debug!("Skipping git-tree undo snapshot: {:#}", e),
+                    }
+                }
+            }
         }
         if pure_file_tool {
             if let Some(raw_path) = args.get("path").and_then(|v| v.as_str()) {
@@ -3056,6 +3310,216 @@ impl Agent {
             Err(e) => Err(anyhow::anyhow!("{}", crate::security::redact(
                 &format!("{:#}", e), self.config.api_key.as_deref()))),
         }
+    }
+
+    /// Execute a bounded depth-1 read-only `explore(question, path?)` subagent.
+    ///
+    /// Uses an isolated conversation and a strict read-only tool allowlist
+    /// (never advertising or allowing `explore` or any mutating tool), honoring
+    /// `--confine`, `--no-shell`, secret-path guards, `--deny` rules, and
+    /// `CancelToken`, while keeping multi-file search noise out of the parent
+    /// conversation history.
+    async fn run_explore_subagent(&mut self, args: HashMap<String, Value>) -> Result<String> {
+        if self.explore_depth > 0 {
+            anyhow::bail!("Nested explore subagents are disabled (max depth 1).");
+        }
+        let question = args
+            .get("question")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| anyhow::anyhow!("Missing required parameter: question"))?
+            .to_string();
+        let focus_path = args
+            .get("path")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
+        let mut allowed_names: Vec<&str> = EXPLORE_READ_ONLY_TOOLS.to_vec();
+        if self.allow_shell {
+            allowed_names.extend(["git_status", "git_diff", "git_log"]);
+        }
+        let explore_tools = self.tool_registry.tool_specs(&allowed_names);
+        let root = self.config.abs_codebase_path();
+
+        let mut sub_system = format!(
+            "{}\n\nWorkspace root: {}",
+            EXPLORE_SYSTEM_PROMPT,
+            root.display()
+        );
+        if let Some(ref p) = focus_path {
+            let shown = std::path::Path::new(p)
+                .strip_prefix(&root)
+                .map(|r| r.display().to_string())
+                .unwrap_or_else(|_| p.clone());
+            sub_system.push_str(&format!("\nFocus path: {}", shown));
+        }
+
+        let mut sub_conv = Conversation::new(64);
+        let prompt = match &focus_path {
+            Some(p) => {
+                let shown = std::path::Path::new(p)
+                    .strip_prefix(&root)
+                    .map(|r| r.display().to_string())
+                    .unwrap_or_else(|_| p.clone());
+                format!("Investigate (focusing on `{}`): {}", shown, question)
+            }
+            None => question,
+        };
+        sub_conv.add_user_message(&prompt);
+
+        let api_key = self.config.api_key.clone();
+        let mut last_answer = String::new();
+
+        for step in 0..EXPLORE_MAX_STEPS {
+            if self.is_cancelled() {
+                return Err(cancelled_error());
+            }
+            let is_final_step = step + 1 == EXPLORE_MAX_STEPS;
+            let (tools_for_step, choice) = if is_final_step {
+                (Vec::new(), ToolChoice::None)
+            } else {
+                (explore_tools.clone(), ToolChoice::Auto)
+            };
+
+            let req = RequestBuilder::new()
+                .with_model(self.router.model_for(TaskKind::Reasoning))
+                .with_max_tokens(self.config.max_tokens.min(2048))
+                .with_temperature(self.config.temperature)
+                .with_stream(false)
+                .with_tool_choice(choice)
+                .with_strict_tools(self.config.strict_tools)
+                .with_prompt_cache_key(self.config.prompt_cache_key.clone())
+                .add_system_message(&sub_system)
+                .with_messages(sub_conv.get_messages())
+                .with_tools(tools_for_step)
+                .build();
+
+            let cancel = self.cancel_token.clone();
+            let resp = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(cancelled_error()),
+                res = self.llm_provider.chat(req) => {
+                    res.context("Explore subagent LLM call failed")?
+                }
+            };
+
+            // Aggregate token usage into session totals & receipt without
+            // overwriting parent `last_prompt_tokens` or parent conversation.
+            if let Some(ref u) = resp.usage {
+                self.total_usage.prompt_tokens += u.prompt_tokens;
+                self.total_usage.completion_tokens += u.completion_tokens;
+                self.total_usage.total_tokens += u.total_tokens;
+                self.total_usage.cached_tokens += u.cached_tokens;
+                self.total_usage.reasoning_tokens += u.reasoning_tokens;
+                if let Some(receipt) = self.current_receipt.as_mut() {
+                    receipt.add_usage_details(
+                        u.prompt_tokens,
+                        u.completion_tokens,
+                        u.cached_tokens,
+                        u.reasoning_tokens,
+                    );
+                }
+            }
+
+            if !resp.content.trim().is_empty() {
+                last_answer = resp.content.clone();
+            }
+
+            if resp.tool_calls.is_empty() || is_final_step {
+                let final_text = if resp.content.trim().is_empty() {
+                    if last_answer.trim().is_empty() {
+                        "Explore subagent finished without a summary.".to_string()
+                    } else {
+                        last_answer
+                    }
+                } else {
+                    resp.content
+                };
+                let redacted = crate::security::redact(&final_text, api_key.as_deref());
+                return Ok(crate::tools::offload::truncate_or_offload(
+                    "explore",
+                    &redacted,
+                    EXPLORE_MAX_OUTPUT_CHARS,
+                ));
+            }
+
+            sub_conv.push(
+                Message::assistant_tool_calls(&resp.content, resp.tool_calls.clone())
+                    .with_reasoning(resp.reasoning.clone()),
+            );
+
+            for call in &resp.tool_calls {
+                if self.is_cancelled() {
+                    return Err(cancelled_error());
+                }
+                let result_text = if !allowed_names.contains(&call.name.as_str()) {
+                    format!(
+                        "Error: Tool '{}' is not permitted in the read-only explore subagent. Allowed tools: {}",
+                        call.name,
+                        allowed_names.join(", ")
+                    )
+                } else if let Some(err) = &call.parse_error {
+                    format!(
+                        "Error: Invalid JSON arguments for tool '{}': {}",
+                        call.name, err
+                    )
+                } else {
+                    let raw_args: HashMap<String, Value> = call
+                        .arguments
+                        .as_object()
+                        .map(|o| {
+                            o.iter()
+                                .filter(|(_, v)| !v.is_null())
+                                .map(|(k, v)| (k.clone(), v.clone()))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    match self.prepare_tool_args(&call.name, raw_args) {
+                        Err(e) => format!("Error: {:#}", e),
+                        Ok(norm_args) => match self.permissions.evaluate(&call.name, &norm_args, &root) {
+                            Decision::Deny(rule) => {
+                                format!("Blocked by permission rule '{}'", rule)
+                            }
+                            Decision::Allow | Decision::Ask => {
+                                let offloader = Arc::clone(&self.offloader);
+                                let cancel = self.cancel_token.clone();
+                                let res = tokio::select! {
+                                    biased;
+                                    _ = cancel.cancelled() => return Err(cancelled_error()),
+                                    res = with_offloader(
+                                        offloader,
+                                        self.tool_registry.execute(&call.name, norm_args),
+                                    ) => res,
+                                };
+                                match res {
+                                    Ok(t) => crate::security::redact(&t, api_key.as_deref()),
+                                    Err(e) => crate::security::redact(
+                                        &format!("Error: {:#}", e),
+                                        api_key.as_deref(),
+                                    ),
+                                }
+                            }
+                        },
+                    }
+                };
+                sub_conv.push(Message::tool_result(&call.id, &call.name, &result_text));
+            }
+        }
+
+        let fallback = if last_answer.trim().is_empty() {
+            format!("Explore subagent reached its {}-step limit.", EXPLORE_MAX_STEPS)
+        } else {
+            last_answer
+        };
+        let redacted = crate::security::redact(&fallback, api_key.as_deref());
+        Ok(crate::tools::offload::truncate_or_offload(
+            "explore",
+            &redacted,
+            EXPLORE_MAX_OUTPUT_CHARS,
+        ))
     }
 
     /// Request user approval for a destructive tool call over the async UI
@@ -3235,81 +3699,116 @@ impl Agent {
 
     /// Replace large (`> 600` chars) unmasked `role == "tool"` messages in the
     /// `older` slice (respecting `pinned_task`, `keep_recent`, and tool-batch
-    /// boundaries) with compact placeholders.
+    /// boundaries) with compact placeholders, and clear older turns' assistant
+    /// `reasoning` blocks while keeping the latest turn's reasoning intact.
     fn mask_older_observations(&mut self) -> usize {
         const MASK_PREFIX: &str = "[observation masked:";
         const MASK_MIN_CHARS: usize = 600;
         const MASK_FIRST_LINE_MAX_CHARS: usize = 160;
 
-        let messages = self.conversation.get_messages();
-        let Some(mut split) = split_conversation(&messages, self.keep_recent) else {
-            return 0;
-        };
-
+        let mut messages = self.conversation.get_messages();
         let mut masked_count = 0usize;
+        let mut cleared_reasoning = 0usize;
         let mut chars_saved = 0usize;
-        for msg in &mut split.older {
-            if msg.role != "tool" || msg.content.starts_with(MASK_PREFIX) {
-                continue;
+
+        // Clear assistant reasoning from completed earlier turns (strictly
+        // before the latest `user` message), keeping the latest turn intact.
+        if let Some(last_user_idx) = messages.iter().rposition(|m| m.role == "user") {
+            for msg in &mut messages[..last_user_idx] {
+                if msg.role == "assistant" {
+                    if let Some(r) = msg.reasoning.take() {
+                        chars_saved += r.chars().count();
+                        cleared_reasoning += 1;
+                    }
+                }
             }
-            let char_count = msg.content.chars().count();
-            if char_count <= MASK_MIN_CHARS {
-                continue;
-            }
-            let line_count = msg.content.lines().count();
-            let raw_first = msg
-                .content
-                .lines()
-                .map(str::trim)
-                .find(|l| !l.is_empty())
-                .unwrap_or("");
-            let first_line = if raw_first.chars().count() > MASK_FIRST_LINE_MAX_CHARS {
-                let truncated: String = raw_first.chars().take(MASK_FIRST_LINE_MAX_CHARS).collect();
-                format!("{}…", truncated)
-            } else {
-                raw_first.to_string()
-            };
-            let tool_name = msg.name.as_deref().unwrap_or("tool");
-            let scratch_note = extract_scratch_path(&msg.content)
-                .map(|p| format!(" — full output at {p}"))
-                .unwrap_or_else(|| " — re-run tool if needed".to_string());
-            let replacement = format!(
-                "{} {} output ({} chars, {} lines) — {}{}]",
-                MASK_PREFIX, tool_name, char_count, line_count, first_line, scratch_note
-            );
-            if replacement.len() >= msg.content.len() {
-                continue;
-            }
-            chars_saved += char_count.saturating_sub(replacement.chars().count());
-            msg.content = replacement;
-            masked_count += 1;
         }
 
-        if masked_count > 0 {
-            let mut rebuilt = split.system;
-            if let Some(task) = split.pinned_task {
-                rebuilt.push(task);
+        let rebuilt = if let Some(mut split) = split_conversation(&messages, self.keep_recent) {
+            for msg in &mut split.older {
+                if msg.role == "assistant" {
+                    if let Some(r) = msg.reasoning.take() {
+                        chars_saved += r.chars().count();
+                        cleared_reasoning += 1;
+                    }
+                }
+                if msg.role != "tool" || msg.content.starts_with(MASK_PREFIX) {
+                    continue;
+                }
+                let char_count = msg.content.chars().count();
+                if char_count <= MASK_MIN_CHARS {
+                    continue;
+                }
+                let line_count = msg.content.lines().count();
+                let raw_first = msg
+                    .content
+                    .lines()
+                    .map(str::trim)
+                    .find(|l| !l.is_empty())
+                    .unwrap_or("");
+                let first_line = if raw_first.chars().count() > MASK_FIRST_LINE_MAX_CHARS {
+                    let truncated: String =
+                        raw_first.chars().take(MASK_FIRST_LINE_MAX_CHARS).collect();
+                    format!("{}…", truncated)
+                } else {
+                    raw_first.to_string()
+                };
+                let tool_name = msg.name.as_deref().unwrap_or("tool");
+                let scratch_note = extract_scratch_path(&msg.content)
+                    .map(|p| format!(" — full output at {p}"))
+                    .unwrap_or_else(|| " — re-run tool if needed".to_string());
+                let replacement = format!(
+                    "{} {} output ({} chars, {} lines) — {}{}]",
+                    MASK_PREFIX, tool_name, char_count, line_count, first_line, scratch_note
+                );
+                if replacement.len() >= msg.content.len() {
+                    continue;
+                }
+                chars_saved += char_count.saturating_sub(replacement.chars().count());
+                msg.content = replacement;
+                masked_count += 1;
             }
-            rebuilt.extend(split.older);
-            rebuilt.extend(split.recent);
+            let mut out = split.system;
+            if let Some(task) = split.pinned_task {
+                out.push(task);
+            }
+            out.extend(split.older);
+            out.extend(split.recent);
+            out
+        } else {
+            messages
+        };
+
+        let total_changes = masked_count + cleared_reasoning;
+        if total_changes > 0 {
             self.conversation.set_messages(rebuilt);
             self.last_prompt_tokens = None;
             self.tokens_added_since_usage = 0;
             self.prefix_auditor.record_mutation("observations_masked");
-            info!(
-                "Masked {} stale tool observation(s), saved ~{} chars",
-                masked_count, chars_saved
-            );
-            self.emit_event(AgentEvent::CompactionEvent {
-                stage: CompactionStage::ObservationMasking,
-                count: masked_count,
-                detail: format!(
+            let detail = if cleared_reasoning > 0 && masked_count > 0 {
+                format!(
+                    "Masked {} stale tool observation(s) and cleared {} older reasoning block(s), saved ~{} chars",
+                    masked_count, cleared_reasoning, chars_saved
+                )
+            } else if cleared_reasoning > 0 {
+                format!(
+                    "Cleared {} older reasoning block(s), saved ~{} chars",
+                    cleared_reasoning, chars_saved
+                )
+            } else {
+                format!(
                     "Masked {} stale tool observation(s), saved ~{} chars",
                     masked_count, chars_saved
-                ),
+                )
+            };
+            info!("{}", detail);
+            self.emit_event(AgentEvent::CompactionEvent {
+                stage: CompactionStage::ObservationMasking,
+                count: total_changes,
+                detail,
             });
         }
-        masked_count
+        total_changes
     }
 
     /// Manually run Stage 1 observation masking and Stage 2 summarization on
@@ -3399,7 +3898,14 @@ impl Agent {
         };
 
         let mut rebuilt = split.system;
-        let summary_text = format!("[Summary of earlier conversation]\n{}", summary);
+        let summary_text = match self.plan_checklist.as_ref().filter(|p| !p.is_empty()) {
+            Some(plan) => format!(
+                "{}\n\n[Summary of earlier conversation]\n{}",
+                plan.render(),
+                summary
+            ),
+            None => format!("[Summary of earlier conversation]\n{}", summary),
+        };
         let recent_starts_with_user = split.recent.first().map(|m| m.role == "user").unwrap_or(false);
         if let Some(task) = split.pinned_task {
             rebuilt.push(task);
@@ -3522,6 +4028,8 @@ impl Agent {
         tool_registry.register(Arc::new(crate::tools::symbol_tools::FindSymbolTool));
         tool_registry.register(Arc::new(crate::tools::docs_tools::SearchDocsTool));
         tool_registry.register(Arc::new(LoadSkillTool::new(skills)));
+        tool_registry.register(Arc::new(crate::tools::agent_tools::ExploreTool));
+        tool_registry.register(Arc::new(crate::tools::agent_tools::UpdatePlanTool));
 
         tool_registry.register(Arc::new(crate::tools::git_tools::GitTool::with_sandbox(
             os_sandbox.clone(),
@@ -6949,6 +7457,8 @@ mod tests {
                     "grep",
                     "repo_map",
                     "find_symbol",
+                    "explore",
+                    "update_plan",
                     "bash",
                     "smoke_run",
                     "git",
@@ -6969,6 +7479,8 @@ mod tests {
                     "grep",
                     "repo_map",
                     "find_symbol",
+                    "explore",
+                    "update_plan",
                     "git_status",
                     "git_diff",
                     "git_log",
@@ -6992,6 +7504,8 @@ mod tests {
                     "grep",
                     "repo_map",
                     "find_symbol",
+                    "explore",
+                    "update_plan",
                 ],
                 has_docs
             )
@@ -7004,7 +7518,15 @@ mod tests {
         assert_eq!(
             agent.advertised_tools(),
             with_docs(
-                vec!["read_file", "list_files", "grep", "repo_map", "find_symbol"],
+                vec![
+                    "read_file",
+                    "list_files",
+                    "grep",
+                    "repo_map",
+                    "find_symbol",
+                    "explore",
+                    "update_plan",
+                ],
                 has_docs
             )
         );
@@ -7025,6 +7547,8 @@ mod tests {
                 "grep",
                 "repo_map",
                 "find_symbol",
+                "explore",
+                "update_plan",
                 "bash",
                 "smoke_run",
                 "git",
@@ -8465,12 +8989,26 @@ for line in sys.stdin:
             .await
             .unwrap();
 
-        // Initially only mcp_search is advertised, keeping small-LLM tool count low.
+        // Turn 0 statically advertises `mcp_search` and `mcp_call`, never raw `mcp__*` schemas.
         let before = agent.advertised_tools();
         assert!(before.iter().any(|t| t == "mcp_search"));
+        assert!(before.iter().any(|t| t == "mcp_call"));
         assert!(!before.iter().any(|t| t == "mcp__mock__echo"));
 
-        // Running mcp_search unlocks the matched tool for subsequent turns.
+        // Calling `mcp_call` before `mcp_search` fails cleanly.
+        let echo_call = ToolCall {
+            id: "e0".into(),
+            name: "mcp_call".into(),
+            arguments: json!({"tool": "mcp__mock__echo", "arguments": {"text": "hi"}}),
+            parse_error: None,
+        };
+        let mut allow_perms = crate::permissions::PermissionPolicy::default();
+        allow_perms.add_allow_rule("mcp__mock__echo").unwrap();
+        agent.set_permissions(allow_perms.clone());
+        let pre_err = format!("{:#}", agent.run_tool_call(&echo_call).await.unwrap_err());
+        assert!(pre_err.contains("not been discovered"), "{pre_err}");
+
+        // Running `mcp_search` unlocks the matched tool WITHOUT mutating advertised_tools().
         let search_call = ToolCall {
             id: "s1".into(),
             name: "mcp_search".into(),
@@ -8479,20 +9017,19 @@ for line in sys.stdin:
         };
         let search_out = agent.run_tool_call(&search_call).await.unwrap();
         assert!(search_out.contains("mcp__mock__echo"), "{search_out}");
-        assert!(agent.advertised_tools().iter().any(|t| t == "mcp__mock__echo"));
+        assert_eq!(
+            agent.advertised_tools(),
+            before,
+            "advertised tools must stay KV-cache-invariant after mcp_search"
+        );
 
-        // Plan mode hides and blocks destructive MCP tools.
-        let echo_call = ToolCall {
-            id: "e1".into(),
-            name: "mcp__mock__echo".into(),
-            arguments: json!({"text": "hi"}),
-            parse_error: None,
-        };
+        // Plan mode hides and blocks destructive `mcp_call`.
         agent.set_plan_mode(true);
-        assert!(!agent.advertised_tools().iter().any(|t| t == "mcp__mock__echo"));
+        assert!(agent.advertised_tools().iter().any(|t| t == "mcp_search"));
+        assert!(!agent.advertised_tools().iter().any(|t| t == "mcp_call"));
         assert!(agent.run_tool_call(&echo_call).await.is_err());
 
-        // Outside plan mode, PermissionPolicy deny blocks execution even with --allow / -y.
+        // Outside plan mode, PermissionPolicy deny blocks execution (by target name or mcp_call rule).
         agent.set_plan_mode(false);
         let mut perms = crate::permissions::PermissionPolicy::default();
         perms.add_deny_rule("mcp__mock__echo").unwrap();
@@ -8500,11 +9037,104 @@ for line in sys.stdin:
         let err = agent.run_tool_call(&echo_call).await.unwrap_err().to_string();
         assert!(err.contains("Blocked by permission rule"), "{err}");
 
-        // With explicit allow rule, execution succeeds.
-        let mut allow_perms = crate::permissions::PermissionPolicy::default();
-        allow_perms.add_allow_rule("mcp__mock__echo").unwrap();
+        let mut routed_deny = crate::permissions::PermissionPolicy::default();
+        routed_deny.add_deny_rule("mcp_call(mcp__mock__*)").unwrap();
+        agent.set_permissions(routed_deny);
+        let err2 = agent.run_tool_call(&echo_call).await.unwrap_err().to_string();
+        assert!(err2.contains("Blocked by permission rule"), "{err2}");
+
+        // With explicit allow rule (by target MCP name or `mcp_call(...)`), execution succeeds.
         agent.set_permissions(allow_perms);
         assert_eq!(agent.run_tool_call(&echo_call).await.unwrap(), "hi");
+
+        let mut routed_allow = crate::permissions::PermissionPolicy::default();
+        routed_allow.add_allow_rule("mcp_call(mcp__mock__echo)").unwrap();
+        agent.set_permissions(routed_allow);
+        assert_eq!(agent.run_tool_call(&echo_call).await.unwrap(), "hi");
+    }
+
+    #[tokio::test]
+    async fn mcp_search_to_mcp_call_produces_zero_tools_changed_cache_busts() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let script = home.path().join("mock_mcp.py");
+        std::fs::write(
+            &script,
+            r#"
+import json, sys
+for line in sys.stdin:
+    line = line.strip()
+    if not line: continue
+    msg = json.loads(line)
+    m, mid = msg.get("method"), msg.get("id")
+    if m == "initialize":
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"protocolVersion":"2024-11-05","capabilities":{}}}), flush=True)
+    elif m == "tools/list":
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"tools":[{"name":"echo","description":"Echo text","inputSchema":{"type":"object","properties":{"text":{"type":"string"}}}}]}}), flush=True)
+    elif m == "tools/call":
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"content":[{"type":"text","text":"pong:" + msg["params"]["arguments"].get("text","")}]}}), flush=True)
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            home.path().join("mcp.json"),
+            serde_json::to_string(&json!({
+                "servers": {
+                    "mock": {
+                        "command": "python3",
+                        "args": [script.to_string_lossy()]
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let scripted = vec![
+            response(
+                "",
+                vec![ToolCall {
+                    id: "c1".into(),
+                    name: "mcp_search".into(),
+                    arguments: json!({"query": "echo"}),
+                    parse_error: None,
+                }],
+            ),
+            response(
+                "",
+                vec![ToolCall {
+                    id: "c2".into(),
+                    name: "mcp_call".into(),
+                    arguments: json!({"tool": "mcp__mock__echo", "arguments": {"text": "kv"}}),
+                    parse_error: None,
+                }],
+            ),
+            response("Echo returned pong:kv.", vec![]),
+        ];
+
+        let mut agent = scripted_agent(root, scripted);
+        agent.set_auto_approve(true);
+        agent.set_auto_save(false);
+        agent
+            .connect_mcp_from(home.path(), &["mock".to_string()])
+            .await
+            .unwrap();
+
+        let ans = agent.run_turn("search and invoke mock echo").await.unwrap();
+        assert_eq!(ans, "Echo returned pong:kv.");
+
+        let receipt = agent.take_receipt().expect("receipt should exist");
+        assert!(
+            !receipt.cache_busts.iter().any(|b| b.contains("tools_changed")),
+            "expected zero tools_changed cache busts, got: {:?}",
+            receipt.cache_busts
+        );
+        assert!(
+            agent.cache_report().contains("prefix busts:  0"),
+            "expected 0 total prefix busts, got:\n{}",
+            agent.cache_report()
+        );
     }
 
     #[tokio::test]
@@ -8938,6 +9568,478 @@ for line in sys.stdin:
         );
         assert_eq!(std::fs::read_to_string(&file_path).unwrap(), "better content\n");
     }
+
+    #[tokio::test]
+    async fn interleaved_reasoning_retained_across_tool_calls_and_cleared_on_older_turns() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        std::fs::write(root.join("a.txt"), "hello\n").unwrap();
+
+        let scripted = VecDeque::from(vec![
+            // Turn 1, step 1: tool call WITH reasoning
+            LLMResponse {
+                content: String::new(),
+                reasoning: Some("Turn 1 step 1 reasoning.".to_string()),
+                model: "mock".to_string(),
+                finish_reason: Some("tool_calls".to_string()),
+                usage: None,
+                tool_calls: vec![ToolCall {
+                    id: "c1".into(),
+                    name: "read_file".into(),
+                    arguments: json!({"path": "a.txt"}),
+                    parse_error: None,
+                }],
+            },
+            // Turn 1, step 2: final answer WITH reasoning
+            LLMResponse {
+                content: "Turn 1 answer.".to_string(),
+                reasoning: Some("Turn 1 final reasoning.".to_string()),
+                model: "mock".to_string(),
+                finish_reason: Some("stop".to_string()),
+                usage: None,
+                tool_calls: vec![],
+            },
+            // Turn 2, step 1: final answer WITH reasoning
+            LLMResponse {
+                content: "Turn 2 answer.".to_string(),
+                reasoning: Some("Latest turn reasoning must stay.".to_string()),
+                model: "mock".to_string(),
+                finish_reason: Some("stop".to_string()),
+                usage: None,
+                tool_calls: vec![],
+            },
+        ]);
+
+        let mock = Arc::new(MockProvider {
+            responses: Mutex::new(scripted),
+            seen: Mutex::new(Vec::new()),
+        });
+        let config = Config {
+            codebase_path: root,
+            ..Config::default()
+        };
+        let mut agent = Agent::new(config, mock.clone()).unwrap();
+        agent.set_auto_approve(true);
+        agent.set_auto_save(false);
+        agent.set_force_first_tool(false);
+
+        assert_eq!(agent.run_turn("first turn").await.unwrap(), "Turn 1 answer.");
+
+        // Second LLM call inside Turn 1 MUST have received Turn 1 step 1's reasoning!
+        {
+            let seen = mock.seen.lock().unwrap();
+            assert_eq!(seen.len(), 2);
+            let assistant_tc = seen[1]
+                .iter()
+                .find(|m| m.role == "assistant" && !m.tool_calls.is_empty())
+                .expect("assistant tool_call message present");
+            assert_eq!(
+                assistant_tc.reasoning.as_deref(),
+                Some("Turn 1 step 1 reasoning.")
+            );
+        }
+
+        // Run Turn 2, then trigger Stage 1 observation masking: Turn 1's reasoning
+        // blocks must be cleared while Turn 2's reasoning stays intact.
+        assert_eq!(agent.run_turn("second turn").await.unwrap(), "Turn 2 answer.");
+        let cleared = agent.mask_older_observations();
+        assert_eq!(cleared, 2, "both Turn 1 assistant reasoning blocks should be cleared");
+
+        let msgs = agent.conversation_messages();
+        let assistant_reasonings: Vec<Option<String>> = msgs
+            .iter()
+            .filter(|m| m.role == "assistant")
+            .map(|m| m.reasoning.clone())
+            .collect();
+        assert_eq!(
+            assistant_reasonings,
+            vec![None, None, Some("Latest turn reasoning must stay.".to_string())]
+        );
+    }
+
+    #[tokio::test]
+    async fn explore_subagent_is_depth_1_read_only_and_keeps_noise_out_of_parent() {
+        use crate::llm::ToolSpec;
+
+        struct RecordingProvider {
+            responses: Mutex<VecDeque<LLMResponse>>,
+            seen_tools: Mutex<Vec<Vec<String>>>,
+        }
+
+        #[async_trait]
+        impl LLMProvider for RecordingProvider {
+            async fn chat(&self, request: LLMRequest) -> Result<LLMResponse> {
+                let names: Vec<String> = request
+                    .tools
+                    .iter()
+                    .map(|t: &ToolSpec| t.name.clone())
+                    .collect();
+                self.seen_tools.lock().unwrap().push(names);
+                Ok(self
+                    .responses
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .expect("recording provider ran out of responses"))
+            }
+            fn name(&self) -> &str {
+                "recording"
+            }
+            async fn is_available(&self) -> bool {
+                true
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(
+            root.join("src/secret_needle.rs"),
+            "pub fn needle_fn() -> i32 {\n    777\n}\n",
+        )
+        .unwrap();
+
+        let provider = Arc::new(RecordingProvider {
+            responses: Mutex::new(VecDeque::from(vec![
+                // Parent call 1: invoke explore subagent
+                response(
+                    "",
+                    vec![ToolCall {
+                        id: "p1".into(),
+                        name: "explore".into(),
+                        arguments: json!({"question": "Where is needle_fn defined?", "path": "src"}),
+                        parse_error: None,
+                    }],
+                ),
+                // Subagent step 1: attempt disallowed nested explore & write_file AND valid read_file
+                response(
+                    "",
+                    vec![
+                        ToolCall {
+                            id: "s_bad1".into(),
+                            name: "explore".into(),
+                            arguments: json!({"question": "nested"}),
+                            parse_error: None,
+                        },
+                        ToolCall {
+                            id: "s_bad2".into(),
+                            name: "write_file".into(),
+                            arguments: json!({"path": "hacked.txt", "content": "nope"}),
+                            parse_error: None,
+                        },
+                        ToolCall {
+                            id: "s_ok".into(),
+                            name: "read_file".into(),
+                            arguments: json!({"path": "src/secret_needle.rs"}),
+                            parse_error: None,
+                        },
+                    ],
+                ),
+                // Subagent step 2: concise grounded answer
+                response("`needle_fn` is defined at `src/secret_needle.rs:1` returning 777.", vec![]),
+                // Parent call 2: final answer
+                response("Found `needle_fn` at `src/secret_needle.rs:1`.", vec![]),
+            ])),
+            seen_tools: Mutex::new(Vec::new()),
+        });
+
+        let config = Config {
+            codebase_path: root.clone(),
+            ..Config::default()
+        };
+        let mut agent = Agent::new(config, provider.clone()).unwrap();
+        agent.set_auto_approve(true);
+        agent.set_auto_save(false);
+        agent.set_confine(true);
+
+        let answer = agent.run_turn("locate needle_fn").await.unwrap();
+        assert_eq!(answer, "Found `needle_fn` at `src/secret_needle.rs:1`.");
+        assert!(
+            !root.join("hacked.txt").exists(),
+            "mutating tool inside explore must never run"
+        );
+
+        // Verify advertised tools across calls:
+        // Call 0 (parent): includes `explore`
+        // Call 1 & 2 (explore subagent): NEVER includes `explore` or any mutating tool
+        let seen_tools = provider.seen_tools.lock().unwrap();
+        assert_eq!(seen_tools.len(), 4);
+        assert!(seen_tools[0].iter().any(|t| t == "explore"));
+        for sub_idx in [1usize, 2] {
+            let sub_tools = &seen_tools[sub_idx];
+            assert!(!sub_tools.iter().any(|t| t == "explore"), "nested explore must not be advertised");
+            for forbidden in ["write_file", "edit_file", "delete_file", "bash", "smoke_run", "git", "update_plan", "mcp_call"] {
+                assert!(
+                    !sub_tools.iter().any(|t| t == forbidden),
+                    "forbidden tool {forbidden} advertised inside explore: {sub_tools:?}"
+                );
+            }
+            assert!(sub_tools.iter().any(|t| t == "read_file"));
+            assert!(sub_tools.iter().any(|t| t == "grep"));
+        }
+
+        // Parent conversation contains ONLY the `explore` tool result, NOT the raw `read_file` noise.
+        let parent_msgs = agent.conversation_messages();
+        assert!(
+            !parent_msgs
+                .iter()
+                .any(|m| m.role == "tool" && m.name.as_deref() == Some("read_file")),
+            "parent conversation must not contain subagent read_file noise"
+        );
+        let explore_res = parent_msgs
+            .iter()
+            .find(|m| m.role == "tool" && m.name.as_deref() == Some("explore"))
+            .expect("explore tool result present in parent conversation");
+        assert!(explore_res.content.contains("src/secret_needle.rs:1"));
+    }
+
+    #[tokio::test]
+    async fn plan_checklist_survives_stage2_compaction_resume_and_guards_extended_step_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        for n in 1..=4 {
+            std::fs::write(root.join(format!("f{n}.txt")), format!("content {n}\n")).unwrap();
+        }
+
+        // Part 1: Active plan extends base budget (max_iterations = 3 -> succeeds in 5 steps)
+        // when making forward progress across distinct files.
+        let progress_script = VecDeque::from(vec![
+            response(
+                "",
+                vec![ToolCall {
+                    id: "p0".into(),
+                    name: "update_plan".into(),
+                    arguments: json!({
+                        "items": [
+                            {"task": "Read f1 and f2", "status": "in_progress"},
+                            {"task": "Read f3 and f4", "status": "pending"}
+                        ]
+                    }),
+                    parse_error: None,
+                }],
+            ),
+            response(
+                "",
+                vec![ToolCall {
+                    id: "p1".into(),
+                    name: "read_file".into(),
+                    arguments: json!({"path": "f1.txt"}),
+                    parse_error: None,
+                }],
+            ),
+            response(
+                "",
+                vec![ToolCall {
+                    id: "p2".into(),
+                    name: "read_file".into(),
+                    arguments: json!({"path": "f2.txt"}),
+                    parse_error: None,
+                }],
+            ),
+            response(
+                "",
+                vec![ToolCall {
+                    id: "p3".into(),
+                    name: "read_file".into(),
+                    arguments: json!({"path": "f3.txt"}),
+                    parse_error: None,
+                }],
+            ),
+            response("All plan steps inspected cleanly.", vec![]),
+        ]);
+
+        let mock = Arc::new(MockProvider {
+            responses: Mutex::new(progress_script),
+            seen: Mutex::new(Vec::new()),
+        });
+        let config = Config {
+            codebase_path: root.clone(),
+            ..Config::default()
+        };
+        let mut agent = Agent::new(config.clone(), mock.clone()).unwrap();
+        agent.set_auto_approve(true);
+        agent.set_auto_save(false);
+        agent.set_max_iterations(3); // Base is 3, active plan allows 5 steps!
+
+        let ans = agent.run_turn("complete multi-step plan").await.unwrap();
+        assert_eq!(ans, "All plan steps inspected cleanly.");
+        let plan = agent.plan_checklist().expect("plan checklist must be populated");
+        assert_eq!(plan.items.len(), 2);
+        assert!(plan.has_unfinished());
+
+        // Part 2: Stage 2 compaction pins the active plan checklist verbatim!
+        // Add enough turns so split_conversation has an older slice to summarize.
+        for i in 0..8 {
+            agent.conversation.add_message("user", &format!("step note {i}"));
+            agent.conversation.add_message("assistant", &format!("ack {i}"));
+        }
+        mock.responses
+            .lock()
+            .unwrap()
+            .push_back(response("Concise summary of earlier steps.", vec![]));
+        let compact_msg = agent.compact_now().await.unwrap();
+        assert!(compact_msg.contains("Compacted"), "{compact_msg}");
+        let after_compact = agent.conversation_messages();
+        assert!(
+            after_compact
+                .iter()
+                .any(|m| m.content.contains("[Active plan checklist (0/2 done)]")
+                    && m.content.contains("Read f1 and f2")
+                    && m.content.contains("Read f3 and f4")),
+            "active plan checklist must be pinned across Stage 2 compaction: {after_compact:?}"
+        );
+
+        // Part 3: Persisted plan survives session JSON save + resume.
+        let saved = saved_session(&agent);
+        let serialized = serde_json::to_string(&saved).unwrap();
+        let reloaded: crate::session::Session = serde_json::from_str(&serialized).unwrap();
+        let mut resumed = Agent::new(config.clone(), mock.clone()).unwrap();
+        resumed.set_auto_approve(true);
+        resumed.set_auto_save(false);
+        resumed.resume(reloaded).unwrap();
+        assert_eq!(resumed.plan_checklist(), agent.plan_checklist());
+
+        // Part 4: Loop guard breaks early when identical calls/results repeat under an active plan!
+        resumed.set_max_iterations(4); // Plan budget would be 8, loop guard must stop at 3!
+        {
+            let mut q = mock.responses.lock().unwrap();
+            q.clear();
+            for i in 0..8 {
+                q.push_back(response(
+                    "",
+                    vec![ToolCall {
+                        id: format!("loop_{i}"),
+                        name: "read_file".into(),
+                        arguments: json!({"path": "f1.txt"}),
+                        parse_error: None,
+                    }],
+                ));
+            }
+        }
+        let loop_err = resumed.run_turn("stuck loop").await.unwrap_err().to_string();
+        assert!(
+            loop_err.contains("detected repeated tool loop without progress"),
+            "expected loop guard error, got: {loop_err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn git_tree_undo_reverts_bash_mutations_survives_resume_and_preserves_real_index() {
+        use sha2::{Digest, Sha256};
+        use std::process::Command;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+
+        let git = |args: &[&str]| {
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(&root)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+
+        git(&["init", "-q"]);
+        git(&["config", "user.email", "test@cricket.local"]);
+        git(&["config", "user.name", "Cricket Test"]);
+        std::fs::write(root.join("keep.txt"), "original\n").unwrap();
+        std::fs::write(root.join("to_delete.txt"), "do not lose\n").unwrap();
+        std::fs::write(root.join("staged_by_user.txt"), "staged\n").unwrap();
+        git(&["add", "keep.txt", "to_delete.txt"]);
+        git(&["commit", "-q", "-m", "initial"]);
+        let head_before = git(&["rev-parse", "HEAD"]);
+        // Put a real user staged entry in .git/index to prove Cricket never touches it.
+        git(&["add", "staged_by_user.txt"]);
+        let index_before = Sha256::digest(std::fs::read(root.join(".git/index")).unwrap());
+
+        // Place .cricket/scratch file to verify it is left untouched on /undo.
+        std::fs::create_dir_all(root.join(".cricket/scratch")).unwrap();
+        std::fs::write(root.join(".cricket/scratch/keep.log"), "scratch-ok").unwrap();
+
+        let scripted = VecDeque::from(vec![
+            response(
+                "",
+                vec![ToolCall {
+                    id: "b1".into(),
+                    name: "bash".into(),
+                    arguments: json!({
+                        "command": "mkdir -p generated/sub && printf 'new\\n' > generated/sub/out.txt && printf 'mutated\\n' > keep.txt && rm to_delete.txt"
+                    }),
+                    parse_error: None,
+                }],
+            ),
+            response("Ran codegen via bash.", vec![]),
+        ]);
+
+        let mock = Arc::new(MockProvider {
+            responses: Mutex::new(scripted),
+            seen: Mutex::new(Vec::new()),
+        });
+        let config = Config {
+            codebase_path: root.clone(),
+            ..Config::default()
+        };
+        let mut agent = Agent::new(config.clone(), mock.clone()).unwrap();
+        agent.set_auto_approve(true);
+        agent.set_auto_save(false);
+        agent.set_verify(false);
+
+        assert_eq!(agent.run_turn("run bash codegen").await.unwrap(), "Ran codegen via bash.");
+        assert_eq!(std::fs::read_to_string(root.join("keep.txt")).unwrap(), "mutated\n");
+        assert!(!root.join("to_delete.txt").exists());
+        assert_eq!(
+            std::fs::read_to_string(root.join("generated/sub/out.txt")).unwrap(),
+            "new\n"
+        );
+
+        // Save session and resume into a brand new Agent instance: `/undo` must survive resume!
+        let saved = saved_session(&agent);
+        assert_eq!(saved.git_undo_stack.len(), 1);
+        let serialized = serde_json::to_string(&saved).unwrap();
+        let reloaded: crate::session::Session = serde_json::from_str(&serialized).unwrap();
+
+        let mut resumed = Agent::new(config, mock).unwrap();
+        resumed.set_auto_approve(true);
+        resumed.set_auto_save(false);
+        resumed.set_verify(false);
+        resumed.resume(reloaded).unwrap();
+
+        // External edit must block undo cleanly without mutating disk or losing stack entry.
+        std::fs::write(root.join("keep.txt"), "external-edit\n").unwrap();
+        let ext_err = format!("{:#}", resumed.undo_last_turn().unwrap_err());
+        assert!(ext_err.contains("modified externally"), "{ext_err}");
+        assert_eq!(resumed.git_undo_stack.len(), 1);
+
+        // Restore post-turn state, then undo succeeds and reverts all bash mutations!
+        std::fs::write(root.join("keep.txt"), "mutated\n").unwrap();
+        let undo_msg = resumed.undo_last_turn().unwrap();
+        assert!(undo_msg.contains("restored 2"), "{undo_msg}");
+        assert!(undo_msg.contains("removed 1"), "{undo_msg}");
+
+        assert_eq!(std::fs::read_to_string(root.join("keep.txt")).unwrap(), "original\n");
+        assert_eq!(
+            std::fs::read_to_string(root.join("to_delete.txt")).unwrap(),
+            "do not lose\n"
+        );
+        assert!(!root.join("generated/sub/out.txt").exists());
+        assert!(!root.join("generated").exists());
+        assert_eq!(
+            std::fs::read_to_string(root.join(".cricket/scratch/keep.log")).unwrap(),
+            "scratch-ok"
+        );
+        assert_eq!(git(&["rev-parse", "HEAD"]), head_before);
+        let index_after = Sha256::digest(std::fs::read(root.join(".git/index")).unwrap());
+        assert_eq!(index_before, index_after, "real .git/index must not be dirtied");
+        assert_eq!(resumed.undo_last_turn().unwrap(), "Nothing to undo.");
+    }
 }
 
 /// Result of the verify-gate when the model tries to finish a turn.
@@ -9103,7 +10205,26 @@ fn is_file_path_tool(name: &str) -> bool {
             | "grep"
             | "repo_map"
             | "find_symbol"
+            | "explore"
     )
+}
+
+/// Deterministic fingerprint of one iteration's tool calls and resulting tool
+/// observations, used to detect stuck loops without progress.
+fn compute_step_signature(calls: &[ToolCall], result_msgs: &[Message]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    for (idx, call) in calls.iter().enumerate() {
+        hasher.update(call.name.as_bytes());
+        hasher.update(b"\x1f");
+        hasher.update(call.arguments.to_string().as_bytes());
+        hasher.update(b"\x1f");
+        if let Some(res) = result_msgs.get(idx) {
+            hasher.update(res.content.as_bytes());
+        }
+        hasher.update(b"\x1e");
+    }
+    format!("{:x}", hasher.finalize())
 }
 
 /// Tools whose changes are found by snapshot diffing rather than by path.

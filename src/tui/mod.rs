@@ -1147,6 +1147,20 @@ mod tests {
         let closed_again = render_to_string(&mut app, 100, 24);
         assert!(!closed_again.contains("secret thought line 1"), "{closed_again}");
         assert!(!closed_again.contains("fn main() {}"), "{closed_again}");
+
+        // Resuming saved messages restores assistant reasoning blocks too
+        let mut resumed_app = sample_app();
+        resumed_app.load_messages(&[
+            crate::llm::Message::new("user", "explain"),
+            crate::llm::Message::new("assistant", "done")
+                .with_reasoning(Some("restored thinking trace".to_string())),
+        ]);
+        let resumed_collapsed = render_to_string(&mut resumed_app, 100, 24);
+        assert!(resumed_collapsed.contains("Thinking"), "{resumed_collapsed}");
+        assert!(!resumed_collapsed.contains("restored thinking trace"), "{resumed_collapsed}");
+        resumed_app.handle_key(ctrl('t'));
+        let resumed_open = render_to_string(&mut resumed_app, 100, 24);
+        assert!(resumed_open.contains("restored thinking trace"), "{resumed_open}");
     }
 
     #[test]

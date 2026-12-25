@@ -1365,7 +1365,8 @@ fn parse_ollama_response(json: &Value, _request: &LLMRequest) -> Result<LLMRespo
 }
 
 /// Serialize conversation messages into the OpenAI/Mistral chat shape,
-/// including assistant tool-call turns and tool-result messages.
+/// including assistant tool-call turns, interleaved `reasoning_content`, and
+/// tool-result messages.
 fn messages_to_openai_json(messages: &[Message]) -> Vec<Value> {
     messages
         .iter()
@@ -1394,20 +1395,31 @@ fn messages_to_openai_json(messages: &[Message]) -> Vec<Value> {
                         })
                     })
                     .collect();
-                json!({
+                let mut obj = json!({
                     "role": "assistant",
                     "content": m.content,
                     "tool_calls": calls,
-                })
+                });
+                if let Some(reasoning) = m.reasoning.as_deref().filter(|s| !s.is_empty()) {
+                    obj["reasoning_content"] = json!(reasoning);
+                }
+                obj
             } else {
-                json!({ "role": m.role, "content": m.content })
+                let mut obj = json!({ "role": m.role, "content": m.content });
+                if m.role == "assistant" {
+                    if let Some(reasoning) = m.reasoning.as_deref().filter(|s| !s.is_empty()) {
+                        obj["reasoning_content"] = json!(reasoning);
+                    }
+                }
+                obj
             }
         })
         .collect()
 }
 
 /// Serialize conversation messages into Ollama's `/api/chat` shape, where
-/// `tool_calls[].function.arguments` must be a JSON object rather than a string.
+/// `tool_calls[].function.arguments` must be a JSON object rather than a string
+/// and assistant reasoning is sent as `"thinking"`.
 fn messages_to_ollama_json(messages: &[Message]) -> Vec<Value> {
     messages
         .iter()
@@ -1442,13 +1454,23 @@ fn messages_to_ollama_json(messages: &[Message]) -> Vec<Value> {
                         })
                     })
                     .collect();
-                json!({
+                let mut obj = json!({
                     "role": "assistant",
                     "content": m.content,
                     "tool_calls": calls,
-                })
+                });
+                if let Some(reasoning) = m.reasoning.as_deref().filter(|s| !s.is_empty()) {
+                    obj["thinking"] = json!(reasoning);
+                }
+                obj
             } else {
-                json!({ "role": m.role, "content": m.content })
+                let mut obj = json!({ "role": m.role, "content": m.content });
+                if m.role == "assistant" {
+                    if let Some(reasoning) = m.reasoning.as_deref().filter(|s| !s.is_empty()) {
+                        obj["thinking"] = json!(reasoning);
+                    }
+                }
+                obj
             }
         })
         .collect()
@@ -4419,6 +4441,62 @@ mod tests {
         assert!(
             stream_msg.contains("llama-server --jinja --ctx-size 16384 -m <model.gguf>"),
             "expected fallback placeholder launch command, got: {stream_msg}"
+        );
+    }
+
+    #[test]
+    fn interleaved_reasoning_serializes_for_openai_mistral_llamacpp_and_ollama() {
+        let messages = vec![
+            Message::new("user", "inspect src"),
+            Message::assistant_tool_calls(
+                "",
+                vec![ToolCall {
+                    id: "call_1".to_string(),
+                    name: "list_files".to_string(),
+                    arguments: json!({"path": "src"}),
+                    parse_error: None,
+                }],
+            )
+            .with_reasoning(Some("First inspect src layout.".to_string())),
+            Message::tool_result("call_1", "list_files", "main.rs"),
+            Message::new("assistant", "Found main.rs.")
+                .with_reasoning(Some("Now summarize clearly.".to_string())),
+            Message::new("assistant", "No reasoning here."),
+        ];
+
+        // OpenAI / Mistral / OpenRouter / llama.cpp emit `reasoning_content`
+        let req = LLMRequest {
+            messages: messages.clone(),
+            ..Default::default()
+        };
+        let openai_payload = build_openai_payload(&req, false, "required");
+        let llama_payload = build_llamacpp_payload(&req, false);
+        for payload in [&openai_payload, &llama_payload] {
+            let msgs = payload["messages"].as_array().unwrap();
+            assert!(msgs[0].get("reasoning_content").is_none());
+            assert_eq!(msgs[1]["reasoning_content"], "First inspect src layout.");
+            assert!(msgs[1]["tool_calls"].is_array());
+            assert!(msgs[2].get("reasoning_content").is_none());
+            assert_eq!(msgs[3]["reasoning_content"], "Now summarize clearly.");
+            assert!(msgs[4].get("reasoning_content").is_none());
+        }
+
+        // Ollama emits `thinking`
+        let ollama_payload = build_ollama_payload(&req, &Config::default(), false);
+        let omsgs = ollama_payload["messages"].as_array().unwrap();
+        assert!(omsgs[0].get("thinking").is_none());
+        assert_eq!(omsgs[1]["thinking"], "First inspect src layout.");
+        assert!(omsgs[1]["tool_calls"].is_array());
+        assert!(omsgs[2].get("thinking").is_none());
+        assert_eq!(omsgs[3]["thinking"], "Now summarize clearly.");
+        assert!(omsgs[4].get("thinking").is_none());
+
+        // Token estimation includes reasoning content length
+        let without_r = vec![Message::new("assistant", "ok")];
+        let with_r = vec![Message::new("assistant", "ok")
+            .with_reasoning(Some("x".repeat(400)))];
+        assert!(
+            crate::llm::estimate_tokens(&with_r) >= crate::llm::estimate_tokens(&without_r) + 90
         );
     }
 }

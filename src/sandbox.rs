@@ -250,6 +250,106 @@ fn push_env_ro_bind(args: &mut Vec<OsString>, var_name: &str, canonical_root: &P
     }
 }
 
+/// Maximum directory recursion depth when scanning for secret files to mask in `bwrap`.
+const MAX_SECRET_SCAN_DEPTH: usize = 16;
+/// Maximum total filesystem entries inspected while scanning for secret files.
+const MAX_SECRET_SCAN_ENTRIES: usize = 20_000;
+/// Maximum number of secret file bind-mounts added to a single `bwrap` command.
+const MAX_SECRET_MASKS: usize = 512;
+
+/// Directories skipped during recursive secret scanning inside the project root.
+const SECRET_SCAN_SKIP_DIRS: &[&str] = &[".git", "target", "node_modules"];
+
+/// Recursively scan `canonical_root` for regular secret files matching
+/// [`crate::security::is_secret_name`] without following symlinks and skipping
+/// `.git`, `target`, and `node_modules`, subject to depth and entry bounds.
+fn collect_sandbox_secret_files(canonical_root: &Path) -> Result<Vec<PathBuf>> {
+    let mut secret_files = Vec::new();
+    let mut entries_seen = 0usize;
+
+    fn visit(
+        dir: &Path,
+        depth: usize,
+        is_root: bool,
+        entries_seen: &mut usize,
+        secret_files: &mut Vec<PathBuf>,
+    ) -> Result<()> {
+        if depth > MAX_SECRET_SCAN_DEPTH
+            || *entries_seen >= MAX_SECRET_SCAN_ENTRIES
+            || secret_files.len() >= MAX_SECRET_MASKS
+        {
+            return Ok(());
+        }
+
+        let read_dir = match std::fs::read_dir(dir) {
+            Ok(rd) => rd,
+            Err(e) if is_root => {
+                return Err(e).with_context(|| {
+                    format!(
+                        "cannot scan sandbox root '{}' for secret files",
+                        dir.display()
+                    )
+                });
+            }
+            Err(_) => return Ok(()),
+        };
+
+        let mut children: Vec<PathBuf> = Vec::new();
+        for entry in read_dir {
+            let entry = match entry {
+                Ok(e) => e,
+                Err(e) if is_root => {
+                    return Err(e).with_context(|| {
+                        format!(
+                            "cannot read directory entry in sandbox root '{}'",
+                            dir.display()
+                        )
+                    });
+                }
+                Err(_) => continue,
+            };
+            children.push(entry.path());
+        }
+        // Sort for deterministic traversal when bounds are reached.
+        children.sort();
+
+        for path in children {
+            if *entries_seen >= MAX_SECRET_SCAN_ENTRIES
+                || secret_files.len() >= MAX_SECRET_MASKS
+            {
+                break;
+            }
+            *entries_seen += 1;
+
+            let meta = match std::fs::symlink_metadata(&path) {
+                Ok(m) => m,
+                Err(_) => continue,
+            };
+            let ft = meta.file_type();
+            // Never follow symlinks when scanning or masking secret files.
+            if ft.is_symlink() {
+                continue;
+            }
+            if ft.is_dir() {
+                let skip = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|name| SECRET_SCAN_SKIP_DIRS.contains(&name));
+                if !skip && depth < MAX_SECRET_SCAN_DEPTH {
+                    visit(&path, depth + 1, false, entries_seen, secret_files)?;
+                }
+            } else if ft.is_file() && crate::security::is_secret_name(&path) {
+                secret_files.push(path);
+            }
+        }
+        Ok(())
+    }
+
+    visit(canonical_root, 0, true, &mut entries_seen, &mut secret_files)?;
+    secret_files.sort();
+    Ok(secret_files)
+}
+
 /// Build the `bwrap` argument list for running `program` with `program_args`
 /// confined to `cfg.root` at working directory `cwd`.
 pub fn build_bwrap_args(
@@ -337,32 +437,9 @@ pub fn build_bwrap_args(
         push_writable(extra, &mut args);
     }
 
-    // Mask existing top-level secret regular files inside the project root.
-    // Use symlink_metadata so symlinks are never followed outside the root.
-    let entries = std::fs::read_dir(&canonical_root).with_context(|| {
-        format!(
-            "cannot scan sandbox root '{}' for secret files",
-            canonical_root.display()
-        )
-    })?;
-    let mut secret_files: Vec<PathBuf> = Vec::new();
-    for entry in entries {
-        let entry = entry.with_context(|| {
-            format!(
-                "cannot read directory entry in sandbox root '{}'",
-                canonical_root.display()
-            )
-        })?;
-        let path = entry.path();
-        let meta = match std::fs::symlink_metadata(&path) {
-            Ok(m) => m,
-            Err(_) => continue,
-        };
-        if meta.file_type().is_file() && crate::security::is_secret_path(&path) {
-            secret_files.push(path);
-        }
-    }
-    secret_files.sort();
+    // Mask existing secret regular files inside the project root (recursively).
+    // Uses symlink_metadata so symlinks are never followed outside the root.
+    let secret_files = collect_sandbox_secret_files(&canonical_root)?;
     for path in secret_files {
         args.push(OsString::from("--ro-bind"));
         args.push(OsString::from("/dev/null"));
@@ -752,6 +829,116 @@ mod tests {
         assert!(stdout.contains("BLOCKED_OUTSIDE"), "got: {stdout}");
         assert_eq!(std::fs::read_to_string(root.join("created.txt")).unwrap(), "inside");
         assert!(!outside_file.exists(), "sandbox must not write outside root");
+
+        std::fs::remove_dir_all(&root).ok();
+        std::fs::remove_dir_all(&outside).ok();
+    }
+
+    #[test]
+    fn build_bwrap_args_masks_nested_secrets_and_skips_ignored_dirs_and_symlinks() {
+        let root = temp_root("bwrap-nested-secrets");
+        let outside = temp_root("bwrap-nested-outside");
+
+        // Nested secrets that MUST be masked
+        let sub_env = root.join("sub/.env");
+        let cfg_auth = root.join("config/auth.json");
+        let keys_rsa = root.join("keys/id_rsa");
+        let deep_pem = root.join("a/b/c/server.pem");
+        for p in [&sub_env, &cfg_auth, &keys_rsa, &deep_pem] {
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, "SECRET").unwrap();
+        }
+
+        // Ordinary nested files + sample files that MUST NOT be masked
+        let normal_rs = root.join("sub/app.rs");
+        let env_example = root.join("config/.env.example");
+        std::fs::write(&normal_rs, "fn main() {}").unwrap();
+        std::fs::write(&env_example, "KEY=placeholder").unwrap();
+
+        // Ignored dirs (.git, target, node_modules) that MUST be skipped
+        let git_env = root.join(".git/.env");
+        let target_auth = root.join("target/auth.json");
+        let nm_env = root.join("node_modules/pkg/.env");
+        for p in [&git_env, &target_auth, &nm_env] {
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, "IGNORED").unwrap();
+        }
+
+        // Symlinked directory & symlinked secret file pointing outside MUST NOT be followed
+        #[cfg(unix)]
+        let (linked_dir_secret, linked_file_secret) = {
+            let outside_sub = outside.join("ext");
+            std::fs::create_dir_all(&outside_sub).unwrap();
+            let outside_env = outside_sub.join(".env");
+            std::fs::write(&outside_env, "OUTSIDE").unwrap();
+            std::os::unix::fs::symlink(&outside_sub, root.join("linked_dir")).unwrap();
+            let file_link = root.join("sub/linked.pem");
+            std::os::unix::fs::symlink(&outside_env, &file_link).unwrap();
+            (root.join("linked_dir/.env"), file_link)
+        };
+
+        let cfg = OsSandboxConfig {
+            bwrap_path: PathBuf::from("/usr/bin/bwrap"),
+            root: root.clone(),
+            allow_network: false,
+            writable_paths: Vec::new(),
+        };
+        let args = build_bwrap_args(&cfg, Path::new("."), "sh", &["-c", "true"]).unwrap();
+        let root_bind_idx = find_subsequence(
+            &args,
+            &[
+                OsString::from("--bind"),
+                root.clone().into_os_string(),
+                root.clone().into_os_string(),
+            ],
+        )
+        .expect("root bind mount must be present");
+
+        for secret in [&sub_env, &cfg_auth, &keys_rsa, &deep_pem] {
+            let mask_idx = find_subsequence(
+                &args,
+                &[
+                    OsString::from("--ro-bind"),
+                    OsString::from("/dev/null"),
+                    secret.clone().into_os_string(),
+                ],
+            )
+            .unwrap_or_else(|| panic!("expected nested /dev/null mask for {}", secret.display()));
+            assert!(mask_idx > root_bind_idx);
+        }
+
+        for unmasked in [&normal_rs, &env_example, &git_env, &target_auth, &nm_env] {
+            assert!(
+                find_subsequence(
+                    &args,
+                    &[
+                        OsString::from("--ro-bind"),
+                        OsString::from("/dev/null"),
+                        unmasked.clone().into_os_string(),
+                    ],
+                )
+                .is_none(),
+                "path {} must not be masked",
+                unmasked.display()
+            );
+        }
+
+        #[cfg(unix)]
+        for link_target in [&linked_dir_secret, &linked_file_secret] {
+            assert!(
+                find_subsequence(
+                    &args,
+                    &[
+                        OsString::from("--ro-bind"),
+                        OsString::from("/dev/null"),
+                        link_target.clone().into_os_string(),
+                    ],
+                )
+                .is_none(),
+                "symlink path {} must not be followed or masked",
+                link_target.display()
+            );
+        }
 
         std::fs::remove_dir_all(&root).ok();
         std::fs::remove_dir_all(&outside).ok();

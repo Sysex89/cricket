@@ -108,6 +108,9 @@ pub struct ToolSpec {
 pub struct Message {
     pub role: String, // "system", "user", "assistant", "tool"
     pub content: String,
+    /// Optional assistant reasoning / thinking trace preserved across tool-call loops.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning: Option<String>,
     /// Tool calls requested by an assistant message (empty otherwise)
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tool_calls: Vec<ToolCall>,
@@ -124,10 +127,17 @@ impl Message {
         Message {
             role: role.to_string(),
             content: content.to_string(),
+            reasoning: None,
             tool_calls: Vec::new(),
             tool_call_id: None,
             name: None,
         }
+    }
+
+    /// Attach optional assistant reasoning/thinking text (ignoring empty strings).
+    pub fn with_reasoning(mut self, reasoning: Option<String>) -> Self {
+        self.reasoning = reasoning.filter(|s| !s.is_empty());
+        self
     }
 
     /// An assistant message that requests one or more tool calls
@@ -135,6 +145,7 @@ impl Message {
         Message {
             role: "assistant".to_string(),
             content: content.to_string(),
+            reasoning: None,
             tool_calls,
             tool_call_id: None,
             name: None,
@@ -146,6 +157,7 @@ impl Message {
         Message {
             role: "tool".to_string(),
             content: content.to_string(),
+            reasoning: None,
             tool_calls: Vec::new(),
             tool_call_id: Some(tool_call_id.to_string()),
             name: Some(name.to_string()),
@@ -342,6 +354,7 @@ pub fn estimate_tokens(messages: &[Message]) -> usize {
         .iter()
         .map(|m| {
             m.content.len()
+                + m.reasoning.as_deref().map_or(0, str::len)
                 + m.tool_calls
                     .iter()
                     .map(|t| t.name.len() + t.arguments.to_string().len())

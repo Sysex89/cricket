@@ -590,6 +590,13 @@ impl TuiApp {
                     });
                 }
                 "assistant" => {
+                    if let Some(reasoning) = msg.reasoning.as_deref().filter(|r| !r.trim().is_empty())
+                    {
+                        self.entries.push(TranscriptEntry::Reasoning {
+                            text: reasoning.to_string(),
+                            collapsed: self.reasoning_collapsed_default,
+                        });
+                    }
                     if !msg.content.trim().is_empty() {
                         self.entries.push(TranscriptEntry::Assistant {
                             text: msg.content.clone(),

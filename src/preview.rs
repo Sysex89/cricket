@@ -39,6 +39,7 @@ pub fn render(
         "git" => preview_command(args, "command").map(|c| c.replacen("$ ", "$ git ", 1))?,
         "git_commit" => preview_git_commit(args),
         "git_add" => preview_git_add(args),
+        "mcp_call" => preview_mcp_call(args),
         _ => return None,
     };
     Some(colorize(&truncate(&text), color))
@@ -189,6 +190,15 @@ fn preview_command(args: &HashMap<String, Value>, key: &str) -> Option<String> {
         text.push_str(&format!("\n(in {})", cwd));
     }
     Some(text)
+}
+
+fn preview_mcp_call(args: &HashMap<String, Value>) -> String {
+    let tool = str_arg(args, "tool").unwrap_or("<missing tool>");
+    let payload = args
+        .get("arguments")
+        .map(|v| serde_json::to_string_pretty(v).unwrap_or_else(|_| v.to_string()))
+        .unwrap_or_else(|| "{}".to_string());
+    format!("MCP tool: {}\narguments:\n{}", tool, indent(&payload))
 }
 
 fn preview_git_add(args: &HashMap<String, Value>) -> String {

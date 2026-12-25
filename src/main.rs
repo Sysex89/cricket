@@ -14,6 +14,7 @@ mod cache_audit;
 mod catalog;
 mod commands;
 mod config;
+mod git_undo;
 mod hooks;
 mod judge;
 mod llm;

@@ -210,7 +210,43 @@ impl PermissionPolicy {
     }
 
     /// Evaluate a tool call with deny-first precedence.
+    ///
+    /// For `mcp_call(tool=..., arguments=...)`, both `mcp_call(...)` rules and
+    /// direct rules targeting the underlying `mcp__<server>__<tool>` name are
+    /// honored with strict deny-first precedence.
     pub fn evaluate(
+        &self,
+        tool_name: &str,
+        args: &HashMap<String, Value>,
+        codebase_root: &Path,
+    ) -> Decision {
+        if tool_name == "mcp_call" {
+            let direct = self.evaluate_single(tool_name, args, codebase_root);
+            let target = args
+                .get("tool")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if let Some(target_tool) = target {
+                let inner_args: HashMap<String, Value> = args
+                    .get("arguments")
+                    .and_then(Value::as_object)
+                    .map(|m| m.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+                    .unwrap_or_default();
+                let routed = self.evaluate_single(target_tool, &inner_args, codebase_root);
+                return match (direct, routed) {
+                    (Decision::Deny(rule), _) => Decision::Deny(rule),
+                    (_, Decision::Deny(rule)) => Decision::Deny(rule),
+                    (Decision::Allow, _) | (_, Decision::Allow) => Decision::Allow,
+                    (Decision::Ask, Decision::Ask) => Decision::Ask,
+                };
+            }
+            return direct;
+        }
+        self.evaluate_single(tool_name, args, codebase_root)
+    }
+
+    fn evaluate_single(
         &self,
         tool_name: &str,
         args: &HashMap<String, Value>,
@@ -340,6 +376,7 @@ pub fn primary_target(
             }
         }
         "git_commit" => args.get("message")?.as_str().map(str::to_string),
+        "mcp_call" => args.get("tool")?.as_str().map(str::to_string),
         _ => None,
     }
 }

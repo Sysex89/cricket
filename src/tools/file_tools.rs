@@ -896,7 +896,12 @@ pub async fn write_file(path: &str, content: &str, overwrite: bool) -> Result<St
     fs::write(&path, content)
         .with_context(|| format!("Failed to write file: {}", path.display()))?;
 
-    Ok(format!("Successfully wrote {} bytes to {}", content.len(), path.display()))
+    let mut msg = format!("Successfully wrote {} bytes to {}", content.len(), path.display());
+    if let Some(warning) = super::ast::check_syntax(&path, content) {
+        msg.push_str("\n\n");
+        msg.push_str(&warning);
+    }
+    Ok(msg)
 }
 
 /// Apply a find-and-replace or hash-anchored edit to an existing file.
@@ -958,6 +963,10 @@ pub async fn edit_file_with_anchors(
     );
     if let Some(note) = outcome.note {
         msg.push_str(&format!(" [{}]", note));
+    }
+    if let Some(warning) = super::ast::check_syntax(&path, &outcome.updated) {
+        msg.push_str("\n\n");
+        msg.push_str(&warning);
     }
     Ok(msg)
 }
@@ -1685,6 +1694,51 @@ mod tests {
             fs::read_to_string(&file).unwrap(),
             "fn a() {\n2:aa|    let x = 4;\n    // keep literal\n}\n"
         );
+
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn post_edit_and_write_syntax_sensor_warns_on_broken_and_is_silent_on_valid() {
+        let dir = temp_dir("syntax-sensor");
+
+        // Rust: valid write is silent; broken edit appends [syntax warning] while succeeding
+        let rs_file = dir.join("lib.rs");
+        let rs_path = rs_file.to_str().unwrap();
+        let valid_write = write_file(rs_path, "pub fn ok() -> i32 {\n    42\n}\n", false)
+            .await
+            .unwrap();
+        assert!(!valid_write.contains("[syntax warning]"), "{valid_write}");
+
+        let broken_edit = edit_file(rs_path, "    42", "    let x = ;", false)
+            .await
+            .unwrap();
+        assert!(broken_edit.contains("Edited"), "{broken_edit}");
+        assert!(broken_edit.contains("[syntax warning]"), "{broken_edit}");
+        assert!(broken_edit.contains("line 2"), "{broken_edit}");
+        // File was still written so the model can see and fix it immediately.
+        assert!(fs::read_to_string(&rs_file).unwrap().contains("let x = ;"));
+
+        // Fixing the edit clears the syntax warning
+        let fixed_edit = edit_file(rs_path, "    let x = ;", "    let x = 7;\n    x", false)
+            .await
+            .unwrap();
+        assert!(!fixed_edit.contains("[syntax warning]"), "{fixed_edit}");
+
+        // Python & JS/TS broken write_file calls emit syntax warnings
+        for (fname, broken_src) in [
+            ("app.py", "def broken(\n    pass\n"),
+            ("index.js", "function f() { const a = ; }\n"),
+            ("typed.ts", "export function g(x: ): number { return x; }\n"),
+        ] {
+            let p = dir.join(fname);
+            let out = write_file(p.to_str().unwrap(), broken_src, false)
+                .await
+                .unwrap();
+            assert!(out.contains("Successfully wrote"), "{fname}: {out}");
+            assert!(out.contains("[syntax warning]"), "{fname}: {out}");
+            assert!(out.contains("line "), "{fname}: {out}");
+        }
 
         fs::remove_dir_all(&dir).ok();
     }
