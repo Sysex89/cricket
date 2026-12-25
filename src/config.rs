@@ -81,6 +81,9 @@ pub struct Config {
     pub timeout: u64,
     /// Whether to stream responses
     pub stream: bool,
+    /// Use OpenAI-style strict JSON schemas for tool definitions
+    #[serde(default)]
+    pub strict_tools: bool,
     /// Additional headers for API requests
     pub extra_headers: Vec<(String, String)>,
 }
@@ -102,6 +105,7 @@ impl fmt::Debug for Config {
             .field("temperature", &self.temperature)
             .field("timeout", &self.timeout)
             .field("stream", &self.stream)
+            .field("strict_tools", &self.strict_tools)
             .field(
                 "extra_headers",
                 &self
@@ -149,6 +153,7 @@ impl Default for Config {
             temperature: 0.2,
             timeout: 30,
             stream: false,
+            strict_tools: false,
             extra_headers: Vec::new(),
         }
     }
@@ -185,6 +190,11 @@ impl Config {
             return Err(anyhow::anyhow!(
                 "max_tokens must be greater than 0"
             ));
+        }
+
+        // Validate timeout
+        if self.timeout == 0 {
+            return Err(anyhow::anyhow!("timeout must be greater than 0"));
         }
 
         Ok(())
@@ -247,7 +257,23 @@ impl Config {
     /// tool-focused prompt more reliably and it costs fewer tokens every turn.
     /// Tool schemas are sent separately via the API's native tools field, so
     /// they are not duplicated here.
+    #[cfg(test)]
     pub fn get_system_prompt(&self) -> String {
+        self.get_system_prompt_with_listing(self.list_project_root().as_deref())
+    }
+
+    /// Snapshot of the codebase root's top-level entries for grounding the
+    /// system prompt. Exposed so callers can capture it once per session and
+    /// keep the system prompt byte-stable across turns.
+    pub fn project_root_listing(&self) -> Option<String> {
+        self.list_project_root()
+    }
+
+    /// Build the system prompt with an explicit optional root listing.
+    ///
+    /// Static base text and project instructions come FIRST and the optional
+    /// directory listing LAST so the cacheable prefix stays as long as possible.
+    pub fn get_system_prompt_with_listing(&self, listing: Option<&str>) -> String {
         let workdir = self.display_path();
         let mut prompt = format!(
             r#"You are Cricket, a CLI coding agent working in: {workdir}
@@ -262,6 +288,8 @@ Use the provided tools to inspect and modify the codebase. Work in small steps:
 - To understand an unfamiliar project, list_files at the root, then read the
   README and the manifest (Cargo.toml, package.json, etc.) before answering.
 - Read a file before editing it.
+- read_file shows lines as LINE:HASH|content; edit_file accepts either
+  old_string or start_anchor/end_anchor from that output.
 - To change an existing file, prefer edit_file (a targeted find-and-replace) over
   write_file; reserve write_file for creating new files or full rewrites.
 - When you have enough information, reply with a final answer and no tool call.
@@ -274,17 +302,17 @@ to "this project" or the codebase in general terms, do NOT ask the user to
 clarify — call list_files on the root and read the README to answer."#
         );
 
-        if let Some(listing) = self.list_project_root() {
-            prompt.push_str("\n\nThe working directory contains (top level):\n");
-            prompt.push_str(&listing);
-        }
-
         if let Some(instructions) = self.load_project_instructions() {
             prompt.push_str(
                 "\n\nProject-specific instructions (from the project's instructions file). \
                  Follow these as well:\n",
             );
             prompt.push_str(&instructions);
+        }
+
+        if let Some(listing) = listing {
+            prompt.push_str("\n\nThe working directory contains (top level):\n");
+            prompt.push_str(listing);
         }
 
         prompt
@@ -319,7 +347,10 @@ clarify — call list_files on the root and read the README to answer."#
         let mut entries: Vec<String> = Vec::new();
         for entry in std::fs::read_dir(&self.codebase_path).ok()?.flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
-            if name.starts_with('.') || crate::tools::is_ignored_dir(&name) {
+            if name.starts_with('.')
+                || crate::tools::is_ignored_dir(&name)
+                || crate::security::is_secret_path(&entry.path())
+            {
                 continue;
             }
             let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
@@ -345,11 +376,10 @@ clarify — call list_files on the root and read the README to answer."#
     /// first one found. Content is bounded so an oversized file can't dominate
     /// the prompt budget.
     fn load_project_instructions(&self) -> Option<String> {
-        const CANDIDATES: &[&str] = &["CRICKET.md", "AGENTS.md", ".cricket.md"];
         /// Cap on instruction-file characters folded into the system prompt.
         const MAX_INSTRUCTION_CHARS: usize = 8_000;
 
-        for name in CANDIDATES {
+        for name in INSTRUCTION_CANDIDATES {
             let path = self.codebase_path.join(name);
             if let Ok(content) = std::fs::read_to_string(&path) {
                 let content = content.trim();
@@ -369,6 +399,98 @@ clarify — call list_files on the root and read the README to answer."#
         }
         None
     }
+
+    /// Load nested project instruction files along the path from the codebase
+    /// root down to `target_path`, excluding the root itself (already in the
+    /// system prompt). Returns `(canonical_dir, content)` pairs ordered
+    /// top-down (closest to root first), capped at 4,000 total characters.
+    pub fn load_scoped_instructions(&self, target_path: &Path) -> Vec<(PathBuf, String)> {
+        const MAX_SCOPED_CHARS: usize = 4_000;
+
+        let root = self.abs_codebase_path();
+        let Ok(confined) = crate::sandbox::confine(&root, target_path) else {
+            return Vec::new();
+        };
+        let target_dir = if confined.is_dir() {
+            confined.as_path()
+        } else {
+            match confined.parent() {
+                Some(parent) => parent,
+                None => return Vec::new(),
+            }
+        };
+        let Ok(rel) = target_dir.strip_prefix(&root) else {
+            return Vec::new();
+        };
+        if rel.as_os_str().is_empty() {
+            return Vec::new();
+        }
+
+        let mut results = Vec::new();
+        let mut current = root.clone();
+        let mut remaining = MAX_SCOPED_CHARS;
+
+        for component in rel.components() {
+            let std::path::Component::Normal(part) = component else {
+                continue;
+            };
+            current.push(part);
+            if current == root || remaining == 0 {
+                break;
+            }
+            let Ok(canonical_dir) = std::fs::canonicalize(&current) else {
+                break;
+            };
+            if !canonical_dir.starts_with(&root) || canonical_dir == root {
+                break;
+            }
+            if let Some(content) = read_first_instruction_file(&canonical_dir) {
+                let char_count = content.chars().count();
+                if char_count > remaining {
+                    let truncated: String = content.chars().take(remaining).collect();
+                    results.push((
+                        canonical_dir,
+                        format!(
+                            "{}\n\n[instructions truncated at {} characters]",
+                            truncated, MAX_SCOPED_CHARS
+                        ),
+                    ));
+                    break;
+                }
+                remaining -= char_count;
+                results.push((canonical_dir, content));
+            }
+        }
+
+        results
+    }
+}
+
+/// Conventional project instruction filenames in priority order.
+const INSTRUCTION_CANDIDATES: &[&str] = &["CRICKET.md", "AGENTS.md", ".cricket.md"];
+
+/// Read the first non-empty regular (non-symlink, non-secret) instruction file
+/// in `dir`, matching [`INSTRUCTION_CANDIDATES`] in priority order.
+fn read_first_instruction_file(dir: &Path) -> Option<String> {
+    for name in INSTRUCTION_CANDIDATES {
+        let path = dir.join(name);
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink()
+            || !meta.file_type().is_file()
+            || crate::security::is_secret_path(&path)
+        {
+            continue;
+        }
+        if let Ok(content) = std::fs::read_to_string(&path) {
+            let content = content.trim();
+            if !content.is_empty() {
+                return Some(content.to_string());
+            }
+        }
+    }
+    None
 }
 
 impl fmt::Display for Config {
@@ -457,6 +579,23 @@ mod tests {
         assert!(prompt.contains("src/"));
         // Build-artifact and hidden dirs must not leak into the snapshot.
         assert!(!prompt.contains("target/"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn system_prompt_excludes_secret_entries() {
+        let dir = temp_dir("listing-secrets");
+        std::fs::write(dir.join("Cargo.toml"), "[package]").unwrap();
+        std::fs::write(dir.join("key.mistral"), "dummy").unwrap();
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        let config = Config {
+            codebase_path: dir.clone(),
+            ..Default::default()
+        };
+        let prompt = config.get_system_prompt();
+        assert!(prompt.contains("Cargo.toml"));
+        assert!(prompt.contains("src/"));
+        assert!(!prompt.contains("key.mistral"));
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -601,6 +740,155 @@ mod tests {
                 "expected temperature {good:?} to be accepted"
             );
         }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn validate_rejects_zero_timeout() {
+        let dir = temp_dir("timeout-validate");
+        let bad = Config {
+            codebase_path: dir.clone(),
+            timeout: 0,
+            ..Default::default()
+        };
+        let err = bad.validate().unwrap_err().to_string();
+        assert!(
+            err.contains("timeout must be greater than 0"),
+            "unexpected error: {err}"
+        );
+
+        let good = Config {
+            codebase_path: dir.clone(),
+            timeout: 1,
+            ..Default::default()
+        };
+        assert!(good.validate().is_ok());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn load_scoped_instructions_walks_nested_dirs_excluding_root() {
+        let dir = temp_dir("scoped-walk");
+        let root = std::fs::canonicalize(&dir).unwrap();
+        let pkg = root.join("packages").join("app");
+        let deep = pkg.join("src");
+        std::fs::create_dir_all(&deep).unwrap();
+
+        std::fs::write(root.join("AGENTS.md"), "root rule").unwrap();
+        std::fs::write(root.join("packages").join("AGENTS.md"), "packages rule").unwrap();
+        std::fs::write(pkg.join("CRICKET.md"), "app cricket rule").unwrap();
+        std::fs::write(pkg.join("AGENTS.md"), "app agents rule").unwrap();
+        std::fs::write(deep.join(".cricket.md"), "deep dot rule").unwrap();
+
+        let config = Config {
+            codebase_path: root.clone(),
+            ..Default::default()
+        };
+
+        // Root itself and root-level files must return nothing.
+        assert!(config.load_scoped_instructions(Path::new(".")).is_empty());
+        assert!(config.load_scoped_instructions(Path::new("Cargo.toml")).is_empty());
+
+        let scoped = config.load_scoped_instructions(Path::new("packages/app/src/main.rs"));
+        assert_eq!(scoped.len(), 3);
+        assert_eq!(scoped[0], (root.join("packages"), "packages rule".to_string()));
+        assert_eq!(scoped[1], (pkg.clone(), "app cricket rule".to_string()));
+        assert_eq!(scoped[2], (deep.clone(), "deep dot rule".to_string()));
+
+        // Passing a directory directly includes that directory.
+        let scoped_dir = config.load_scoped_instructions(Path::new("packages/app"));
+        assert_eq!(scoped_dir.len(), 2);
+        assert_eq!(scoped_dir[0].0, root.join("packages"));
+        assert_eq!(scoped_dir[1].0, pkg);
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn load_scoped_instructions_respects_precedence_and_skips_empty_or_symlink() {
+        let dir = temp_dir("scoped-precedence");
+        let root = std::fs::canonicalize(&dir).unwrap();
+        let sub = root.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+
+        // Empty CRICKET.md falls through to AGENTS.md, which beats .cricket.md.
+        std::fs::write(sub.join("CRICKET.md"), "   \n").unwrap();
+        std::fs::write(sub.join("AGENTS.md"), "agents wins").unwrap();
+        std::fs::write(sub.join(".cricket.md"), "dot fallback").unwrap();
+
+        let config = Config {
+            codebase_path: root.clone(),
+            ..Default::default()
+        };
+        let scoped = config.load_scoped_instructions(Path::new("sub/file.rs"));
+        assert_eq!(scoped, vec![(sub.clone(), "agents wins".to_string())]);
+
+        // Replace AGENTS.md with a symlink; it must be skipped in favor of .cricket.md.
+        #[cfg(unix)]
+        {
+            let target = root.join("linked_note.txt");
+            std::fs::write(&target, "should not be followed").unwrap();
+            std::fs::remove_file(sub.join("AGENTS.md")).unwrap();
+            std::os::unix::fs::symlink(&target, sub.join("AGENTS.md")).unwrap();
+
+            let scoped = config.load_scoped_instructions(Path::new("sub/file.rs"));
+            assert_eq!(scoped, vec![(sub, "dot fallback".to_string())]);
+        }
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn load_scoped_instructions_returns_empty_outside_root_or_symlink_escape() {
+        let dir = temp_dir("scoped-escape");
+        let outside = temp_dir("scoped-outside");
+        let root = std::fs::canonicalize(&dir).unwrap();
+        let outside_canon = std::fs::canonicalize(&outside).unwrap();
+        std::fs::write(outside_canon.join("AGENTS.md"), "outside rule").unwrap();
+
+        let config = Config {
+            codebase_path: root.clone(),
+            ..Default::default()
+        };
+        assert!(config.load_scoped_instructions(Path::new("../scoped-outside/file.rs")).is_empty());
+        assert!(config.load_scoped_instructions(&outside_canon.join("file.rs")).is_empty());
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside_canon, root.join("escape")).unwrap();
+            assert!(config.load_scoped_instructions(Path::new("escape/file.rs")).is_empty());
+        }
+
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::remove_dir_all(&outside).ok();
+    }
+
+    #[test]
+    fn load_scoped_instructions_caps_total_chars_at_4000() {
+        let dir = temp_dir("scoped-cap");
+        let root = std::fs::canonicalize(&dir).unwrap();
+        let sub1 = root.join("a");
+        let sub2 = sub1.join("b");
+        let sub3 = sub2.join("c");
+        std::fs::create_dir_all(&sub3).unwrap();
+
+        std::fs::write(sub1.join("AGENTS.md"), "a".repeat(3_500)).unwrap();
+        std::fs::write(sub2.join("AGENTS.md"), "b".repeat(1_000)).unwrap();
+        std::fs::write(sub3.join("AGENTS.md"), "c".repeat(200)).unwrap();
+
+        let config = Config {
+            codebase_path: root,
+            ..Default::default()
+        };
+        let scoped = config.load_scoped_instructions(Path::new("a/b/c/file.rs"));
+        assert_eq!(scoped.len(), 2, "third dir should not be loaded after hitting cap");
+        assert_eq!(scoped[0].0, sub1);
+        assert_eq!(scoped[0].1.chars().count(), 3_500);
+        assert_eq!(scoped[1].0, sub2);
+        assert!(scoped[1].1.starts_with(&"b".repeat(500)));
+        assert!(!scoped[1].1.contains(&"b".repeat(501)));
+        assert!(scoped[1].1.contains("instructions truncated"));
+
         std::fs::remove_dir_all(&dir).ok();
     }
 }

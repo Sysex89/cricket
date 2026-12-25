@@ -79,6 +79,10 @@ pub struct Unverified {
     pub reason: String,
 }
 
+fn is_zero(n: &usize) -> bool {
+    *n == 0
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Receipt {
     pub model: String,
@@ -88,8 +92,15 @@ pub struct Receipt {
     pub checks: Vec<Check>,
     /// Files still pending at turn end, with the harness's reason.
     pub unverified: Vec<Unverified>,
+    /// Suspicious prose claims flagged by the optional Jev claim checker.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub claims: Vec<String>,
     pub prompt_tokens: usize,
     pub completion_tokens: usize,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub cached_tokens: usize,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub reasoning_tokens: usize,
     pub duration_ms: u64,
 }
 
@@ -109,8 +120,11 @@ impl Receipt {
             changes: Vec::new(),
             checks: Vec::new(),
             unverified: Vec::new(),
+            claims: Vec::new(),
             prompt_tokens: 0,
             completion_tokens: 0,
+            cached_tokens: 0,
+            reasoning_tokens: 0,
             duration_ms: 0,
         }
     }
@@ -145,9 +159,22 @@ impl Receipt {
         self.checks.push(check);
     }
 
+    #[cfg(test)]
     pub fn add_usage(&mut self, prompt: usize, completion: usize) {
+        self.add_usage_details(prompt, completion, 0, 0);
+    }
+
+    pub fn add_usage_details(
+        &mut self,
+        prompt: usize,
+        completion: usize,
+        cached: usize,
+        reasoning: usize,
+    ) {
         self.prompt_tokens += prompt;
         self.completion_tokens += completion;
+        self.cached_tokens += cached;
+        self.reasoning_tokens += reasoning;
     }
 
     pub fn bump_tool_calls(&mut self) {
@@ -190,7 +217,11 @@ impl Receipt {
 
     pub fn render_text(&self, color: bool) -> String {
         let failed = self.status == ReceiptStatus::Failed;
-        if self.changes.is_empty() && self.checks.is_empty() && self.unverified.is_empty() {
+        if self.changes.is_empty()
+            && self.checks.is_empty()
+            && self.unverified.is_empty()
+            && self.claims.is_empty()
+        {
             return self.render_compact(color, failed);
         }
 
@@ -284,6 +315,18 @@ impl Receipt {
             rows.push(if color { row.yellow().to_string() } else { row });
         }
 
+        // claim rows (from optional judge claim checker).
+        for claim in &self.claims {
+            let row = format!(
+                "  {}{}",
+                pad("claim", LABEL_WIDTH),
+                truncate_one_line(claim, MAX_REASON_CHARS)
+            )
+            .trim_end()
+            .to_string();
+            rows.push(if color { row.yellow().to_string() } else { row });
+        }
+
         if !self.changes.is_empty() {
             let (covered, total) = self.verified_counts();
             let row = format!("  {}{covered}/{total} files", pad("verified", LABEL_WIDTH));
@@ -332,8 +375,8 @@ impl Receipt {
         let state = if failed { "turn failed" } else { "no changes" };
         let tool_calls = plural(self.tool_calls, "tool call", "tool calls");
         let body = format!(
-            "{state} · {tool_calls} · {} in / {} out · {}",
-            thousands(self.prompt_tokens),
+            "{state} · {tool_calls} · {} / {} out · {}",
+            self.prompt_summary(),
             thousands(self.completion_tokens),
             format_duration(self.duration_ms)
         );
@@ -344,11 +387,23 @@ impl Receipt {
         format!("{}{}{}", "── receipt · ".dimmed(), body, " ──".dimmed())
     }
 
-    /// `8,412 in / 391 out · 3 tool calls`
+    fn prompt_summary(&self) -> String {
+        if self.cached_tokens > 0 {
+            format!(
+                "{} in ({} cached)",
+                thousands(self.prompt_tokens),
+                thousands(self.cached_tokens)
+            )
+        } else {
+            format!("{} in", thousands(self.prompt_tokens))
+        }
+    }
+
+    /// `8,412 in / 391 out · 3 tool calls` (or with `(N cached)` when > 0)
     fn usage_summary(&self) -> String {
         format!(
-            "{} in / {} out · {}",
-            thousands(self.prompt_tokens),
+            "{} / {} out · {}",
+            self.prompt_summary(),
             thousands(self.completion_tokens),
             plural(self.tool_calls, "tool call", "tool calls")
         )
@@ -734,6 +789,77 @@ mod tests {
         let mut empty = Receipt::new("m");
         empty.finish(vec![], false, 0);
         assert_eq!(empty.to_json()["status"], "no_changes");
+        assert!(empty.to_json().get("cached_tokens").is_none());
+        assert!(empty.to_json().get("reasoning_tokens").is_none());
+    }
+
+    #[test]
+    fn cached_and_reasoning_tokens_in_text_and_json() {
+        let mut r = Receipt::new("mistral-small-latest");
+        r.add_usage_details(8_000, 300, 3_500, 120);
+        r.add_usage_details(412, 91, 500, 30);
+        for _ in 0..3 {
+            r.bump_tool_calls();
+        }
+        r.finish(vec![], false, 2_000);
+
+        let compact = r.render_text(false);
+        assert_eq!(
+            compact,
+            "── receipt · no changes · 3 tool calls · 8,412 in (4,000 cached) / 391 out · 2.0s ──"
+        );
+        let json = r.to_json();
+        assert_eq!(json["cached_tokens"], 4_000);
+        assert_eq!(json["reasoning_tokens"], 150);
+
+        r.record_change(change("src/lib.rs", ChangeKind::Edited, Some(1), Some(0)));
+        r.finish(vec![], false, 2_000);
+        let full = r.render_text(false);
+        assert!(
+            row(&full, "tokens", "in")
+                .contains("8,412 in (4,000 cached) / 391 out · 3 tool calls"),
+            "{full}"
+        );
+
+        let mut zero = Receipt::new("mistral-small-latest");
+        zero.add_usage_details(100, 20, 0, 0);
+        zero.finish(vec![], false, 1_000);
+        let zjson = zero.to_json();
+        assert!(zjson.get("cached_tokens").is_none());
+        assert!(zjson.get("reasoning_tokens").is_none());
+        assert!(!zero.render_text(false).contains("cached"));
+    }
+
+    #[test]
+    fn claims_omitted_when_empty_and_rendered_when_present() {
+        let mut empty = Receipt::new("m");
+        empty.finish(vec![], false, 100);
+        assert!(empty.to_json().get("claims").is_none());
+        assert!(empty.render_text(false).starts_with("── receipt · no changes"));
+
+        let mut flagged = Receipt::new("m");
+        flagged.claims = vec![
+            "claims tests/checks ran — no check observed".to_string(),
+            "claims file edits — none observed".to_string(),
+        ];
+        flagged.finish(vec![], false, 200);
+        let json = flagged.to_json();
+        assert_eq!(
+            json["claims"],
+            serde_json::json!([
+                "claims tests/checks ran — no check observed",
+                "claims file edits — none observed",
+            ])
+        );
+        let plain = flagged.render_text(false);
+        assert!(plain.starts_with("── receipt ──"), "{plain}");
+        assert!(row(&plain, "claim", "no check observed").contains("claims tests/checks ran"));
+        assert!(row(&plain, "claim", "none observed").contains("claims file edits"));
+
+        colored::control::set_override(true);
+        let colored_text = flagged.render_text(true);
+        colored::control::unset_override();
+        assert!(colored_text.contains("\x1b[33m"), "claim rows should be yellow: {colored_text:?}");
     }
 
     #[test]

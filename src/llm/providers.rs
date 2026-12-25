@@ -5,7 +5,7 @@ use log::{debug, error, warn};
 use reqwest::Client;
 use serde_json::{json, Value};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::time::sleep;
 
 use crate::config::{redact_url_for_debug, Config};
@@ -13,7 +13,10 @@ use crate::security::redact;
 use crate::Provider;
 use crate::obs;
 
-use super::{LLMRequest, LLMResponse, Message, TokenSink, ToolCall, ToolChoice, ToolSpec, Usage};
+use super::{
+    cancelled_error, CancelToken, LLMRequest, LLMResponse, Message, TokenSink, ToolCall,
+    ToolChoice, ToolSpec, Usage,
+};
 
 /// Trait for LLM providers
 #[async_trait]
@@ -39,9 +42,11 @@ pub trait LLMProvider: Send + Sync {
     }
 
     /// Get the provider name
+    #[allow(dead_code)]
     fn name(&self) -> &str;
 
     /// Check if the provider is available
+    #[allow(dead_code)]
     async fn is_available(&self) -> bool;
 }
 
@@ -54,6 +59,8 @@ fn is_retryable_status(status: reqwest::StatusCode) -> bool {
         || status.is_server_error()
 }
 
+const MAX_RETRY_DELAY: Duration = Duration::from_secs(30);
+
 /// Diagnostics are sanitized before construction; raw reqwest errors are not
 /// retained as sources because their URL may contain credentials.
 #[derive(Debug, thiserror::Error)]
@@ -61,10 +68,7 @@ enum ProviderFailure {
     #[error("API error: {status} - {message}")]
     Http {
         status: reqwest::StatusCode,
-        // Preserve these for the next step's Retry-After scheduling policy.
-        #[allow(dead_code)]
         retry_after: Option<String>,
-        #[allow(dead_code)]
         retry_after_ms: Option<String>,
         message: String,
     },
@@ -150,26 +154,403 @@ async fn non_streaming_body(
     Ok(body)
 }
 
-async fn with_retry<F, Fut, T>(mut f: F, max_attempts: usize) -> Result<T>
+fn parse_non_negative_duration(raw: &str, scale_ms: bool) -> Option<Duration> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let val: f64 = s.parse().ok()?;
+    if !val.is_finite() || val < 0.0 {
+        return None;
+    }
+    let secs = if scale_ms { val / 1000.0 } else { val };
+    if secs >= MAX_RETRY_DELAY.as_secs_f64() {
+        return Some(MAX_RETRY_DELAY);
+    }
+    Some(Duration::from_secs_f64(secs))
+}
+
+fn parse_fixed_digits(raw: &str, len: usize) -> Option<u32> {
+    if raw.len() != len || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    raw.parse().ok()
+}
+
+fn is_leap_year(year: i64) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
+}
+
+fn days_in_month(year: i64, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if is_leap_year(year) {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
+    }
+}
+
+/// Howard Hinnant's civil-from-date conversion: days since 1970-01-01.
+fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let y = year - i64::from(month <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let m = i64::from(month);
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + i64::from(day) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// Parse an RFC 7231 IMF-fixdate (`"Day, DD Mon YYYY HH:MM:SS GMT"`).
+fn parse_http_date(raw: &str) -> Option<SystemTime> {
+    let (day_name, rest) = raw.trim().split_once(", ")?;
+    if !matches!(day_name, "Mon" | "Tue" | "Wed" | "Thu" | "Fri" | "Sat" | "Sun") {
+        return None;
+    }
+    let mut parts = rest.split_ascii_whitespace();
+    let day_str = parts.next()?;
+    let mon_str = parts.next()?;
+    let year_str = parts.next()?;
+    let time_str = parts.next()?;
+    let tz = parts.next()?;
+    if parts.next().is_some() || tz != "GMT" {
+        return None;
+    }
+
+    let day = parse_fixed_digits(day_str, 2)?;
+    let month = match mon_str {
+        "Jan" => 1,
+        "Feb" => 2,
+        "Mar" => 3,
+        "Apr" => 4,
+        "May" => 5,
+        "Jun" => 6,
+        "Jul" => 7,
+        "Aug" => 8,
+        "Sep" => 9,
+        "Oct" => 10,
+        "Nov" => 11,
+        "Dec" => 12,
+        _ => return None,
+    };
+    let year = i64::from(parse_fixed_digits(year_str, 4)?);
+    if day == 0 || day > days_in_month(year, month) {
+        return None;
+    }
+
+    let mut time_parts = time_str.split(':');
+    let hour = parse_fixed_digits(time_parts.next()?, 2)?;
+    let minute = parse_fixed_digits(time_parts.next()?, 2)?;
+    let second = parse_fixed_digits(time_parts.next()?, 2)?;
+    if time_parts.next().is_some() || hour >= 24 || minute >= 60 || second >= 60 {
+        return None;
+    }
+
+    let days = days_from_civil(year, month, day);
+    let secs = i128::from(days) * 86_400
+        + i128::from(hour) * 3_600
+        + i128::from(minute) * 60
+        + i128::from(second);
+    if secs <= 0 {
+        return Some(UNIX_EPOCH);
+    }
+    let secs = u64::try_from(secs).ok()?;
+    UNIX_EPOCH.checked_add(Duration::from_secs(secs))
+}
+
+fn parse_retry_after_delay(
+    retry_after_ms: Option<&str>,
+    retry_after: Option<&str>,
+    now: SystemTime,
+) -> Option<Duration> {
+    if let Some(ms) = retry_after_ms.and_then(|v| parse_non_negative_duration(v, true)) {
+        return Some(ms);
+    }
+    let raw = retry_after?;
+    if let Some(secs) = parse_non_negative_duration(raw, false) {
+        return Some(secs);
+    }
+    let target = parse_http_date(raw)?;
+    Some(
+        target
+            .duration_since(now)
+            .unwrap_or(Duration::ZERO)
+            .min(MAX_RETRY_DELAY),
+    )
+}
+
+fn jitter_unit() -> f64 {
+    let mut bytes = [0u8; 8];
+    if getrandom::getrandom(&mut bytes).is_ok() {
+        let n = u64::from_le_bytes(bytes) >> 11;
+        (n as f64) / ((1u64 << 53) as f64)
+    } else {
+        0.5
+    }
+}
+
+fn compute_retry_delay(
+    attempt: usize,
+    err: &anyhow::Error,
+    jitter_unit: f64,
+    remaining: Duration,
+    now: SystemTime,
+) -> Option<Duration> {
+    let u = if jitter_unit.is_finite() {
+        jitter_unit.clamp(0.0, 1.0)
+    } else {
+        0.5
+    };
+    let shift = attempt.saturating_sub(1).min(10) as u32;
+    let base_ms = 250u64.saturating_mul(1u64 << shift);
+    let base = Duration::from_millis(base_ms).min(MAX_RETRY_DELAY);
+    let factor = 0.75 + 0.5 * u;
+    let backoff =
+        Duration::from_secs_f64((base.as_secs_f64() * factor).min(MAX_RETRY_DELAY.as_secs_f64()));
+
+    let delay = if let Some(ProviderFailure::Http {
+        retry_after,
+        retry_after_ms,
+        ..
+    }) = err.downcast_ref::<ProviderFailure>()
+    {
+        if let Some(server_delay) =
+            parse_retry_after_delay(retry_after_ms.as_deref(), retry_after.as_deref(), now)
+        {
+            let extra_jitter = Duration::from_secs_f64(0.1 * u);
+            let server_with_jitter = server_delay.saturating_add(extra_jitter).min(MAX_RETRY_DELAY);
+            backoff.max(server_with_jitter)
+        } else {
+            backoff
+        }
+    } else {
+        backoff
+    };
+
+    if delay > remaining {
+        None
+    } else {
+        Some(delay)
+    }
+}
+
+fn retry_deadline(timeout_secs: u64) -> Duration {
+    Duration::from_secs(timeout_secs.saturating_mul(2).clamp(10, 300))
+}
+
+struct RetryMeta<'a> {
+    provider: &'a str,
+    model: &'a str,
+    api_key: Option<&'a str>,
+}
+
+async fn with_retry<F, Fut, T>(
+    mut f: F,
+    max_attempts: usize,
+    deadline: Duration,
+    cancel: Option<&CancelToken>,
+    retry_meta: Option<RetryMeta<'_>>,
+) -> Result<T>
 where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = Result<T>>,
 {
+    let started = tokio::time::Instant::now();
     let mut attempts = 0;
     loop {
+        if cancel.is_some_and(CancelToken::is_cancelled) {
+            return Err(cancelled_error());
+        }
         attempts += 1;
-        match f().await {
+        let res = match cancel {
+            Some(token) => tokio::select! {
+                biased;
+                _ = token.cancelled() => return Err(cancelled_error()),
+                res = f() => res,
+            },
+            None => f().await,
+        };
+        match res {
             Ok(v) => return Ok(v),
             Err(e) => {
+                if cancel.is_some_and(CancelToken::is_cancelled) {
+                    return Err(cancelled_error());
+                }
+                let remaining = deadline.saturating_sub(started.elapsed());
                 if attempts >= max_attempts || !is_retryable_error(&e) {
                     return Err(e);
                 }
-                let backoff = Duration::from_millis(250 * (1 << (attempts - 1)));
-                warn!("Retryable error (attempt {}/{}): {}. Retrying in {:?}", attempts, max_attempts, e, backoff);
-                sleep(backoff).await;
+                let Some(delay) = compute_retry_delay(
+                    attempts,
+                    &e,
+                    jitter_unit(),
+                    remaining,
+                    SystemTime::now(),
+                ) else {
+                    warn!(
+                        "Retryable error (attempt {}/{}): {}. Retry delay exceeds remaining deadline {:?}; stopping retries",
+                        attempts, max_attempts, e, remaining
+                    );
+                    return Err(e);
+                };
+                warn!(
+                    "Retryable error (attempt {}/{}): {}. Retrying in {:?}",
+                    attempts, max_attempts, e, delay
+                );
+                if let Some(meta) = &retry_meta {
+                    let reason = redact(&e.to_string(), meta.api_key);
+                    obs::log_retry(
+                        meta.provider,
+                        meta.model,
+                        attempts,
+                        max_attempts,
+                        delay.as_millis() as u64,
+                        &reason,
+                    );
+                }
+                match cancel {
+                    Some(token) => tokio::select! {
+                        biased;
+                        _ = token.cancelled() => return Err(cancelled_error()),
+                        _ = sleep(delay) => {}
+                    },
+                    None => sleep(delay).await,
+                }
             }
         }
     }
+}
+
+fn optional_nonzero(n: usize) -> Option<usize> {
+    if n > 0 { Some(n) } else { None }
+}
+
+fn log_model_result(model_name: &str, timer: &obs::Timer, res: &Result<LLMResponse>) {
+    match res {
+        Ok(r) => {
+            if let Some(u) = &r.usage {
+                let cached = optional_nonzero(u.cached_tokens);
+                let reasoning = optional_nonzero(u.reasoning_tokens);
+                obs::log_model_call(
+                    model_name,
+                    Some(u.prompt_tokens),
+                    Some(u.completion_tokens),
+                    Some(u.total_tokens),
+                    cached,
+                    reasoning,
+                    timer.elapsed_ms(),
+                    true,
+                );
+                obs::log_tokens(
+                    u.prompt_tokens,
+                    u.completion_tokens,
+                    u.total_tokens,
+                    cached,
+                    reasoning,
+                );
+            } else {
+                obs::log_model_call(
+                    model_name,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    timer.elapsed_ms(),
+                    true,
+                );
+            }
+        }
+        Err(_) => {
+            obs::log_model_call(
+                model_name,
+                None,
+                None,
+                None,
+                None,
+                None,
+                timer.elapsed_ms(),
+                false,
+            );
+        }
+    }
+}
+
+/// Send a streaming HTTP request with pre-stream retries on transient transport
+/// failures and HTTP statuses (408/429/5xx/529). Never retries once a 2xx
+/// response has been returned to begin consuming the byte stream.
+async fn send_stream_response(
+    client: &Client,
+    config: &Config,
+    url: &str,
+    payload: &Value,
+    provider: &str,
+    model: &str,
+    timeout: Duration,
+) -> Result<reqwest::Response> {
+    let client = client.clone();
+    let config_clone = config.clone();
+    let url = url.to_string();
+    let payload = payload.clone();
+    let provider_owned = provider.to_string();
+
+    let deadline = retry_deadline(config.timeout);
+
+    with_retry(
+        move || {
+            let client = client.clone();
+            let config = config_clone.clone();
+            let url = url.clone();
+            let payload = payload.clone();
+            let provider = provider_owned.clone();
+            async move {
+                let mut req_builder = client.post(&url);
+                for (key, value) in config.get_headers() {
+                    req_builder = req_builder.header(key, value);
+                }
+                let response = req_builder
+                    .json(&payload)
+                    .timeout(timeout)
+                    .send()
+                    .await
+                    .map_err(|error| {
+                        safe_transport_error(
+                            error,
+                            &url,
+                            config.api_key.as_deref(),
+                            &format!("Failed to send request to {} API", provider),
+                        )
+                    })?;
+
+                if !response.status().is_success() {
+                    let _ = non_streaming_body(
+                        response,
+                        &url,
+                        config.api_key.as_deref(),
+                        &provider,
+                    )
+                    .await?;
+                    unreachable!("non_streaming_body always returns Err for non-success status");
+                }
+                Ok(response)
+            }
+        },
+        3,
+        deadline,
+        None,
+        Some(RetryMeta {
+            provider,
+            model,
+            api_key: config.api_key.as_deref(),
+        }),
+    )
+    .await
 }
 
 
@@ -193,7 +574,10 @@ impl LLMProvider for MistralProvider {
         let payload_clone = payload.clone();
         let req = request.clone();
         let model_name = request.model.clone();
+        let _request_guard = obs::RequestSpanGuard::start();
         let timer = obs::Timer::start();
+
+        let deadline = retry_deadline(self.config.timeout);
 
         let res = with_retry(
             move || {
@@ -231,22 +615,17 @@ impl LLMProvider for MistralProvider {
                 }
             },
             3,
+            deadline,
+            None,
+            Some(RetryMeta {
+                provider: "Mistral",
+                model: &model_name,
+                api_key: self.config.api_key.as_deref(),
+            }),
         )
         .await;
 
-        match &res {
-            Ok(r) => {
-                if let Some(u) = &r.usage {
-                    obs::log_model_call(&model_name, Some(u.prompt_tokens), Some(u.completion_tokens), Some(u.total_tokens), timer.elapsed_ms(), true);
-                    obs::log_tokens(u.prompt_tokens, u.completion_tokens, u.total_tokens);
-                } else {
-                    obs::log_model_call(&model_name, None, None, None, timer.elapsed_ms(), true);
-                }
-            }
-            Err(_) => {
-                obs::log_model_call(&model_name, None, None, None, timer.elapsed_ms(), false);
-            }
-        }
+        log_model_result(&model_name, &timer, &res);
         res
     }
 
@@ -257,21 +636,22 @@ impl LLMProvider for MistralProvider {
     ) -> Result<LLMResponse> {
         let url = self.config.get_api_url();
         let payload = build_openai_payload(&request, true, "any");
-        let mut req_builder = self.client.post(&url);
-        for (key, value) in self.config.get_headers() {
-            req_builder = req_builder.header(key, value);
-        }
-        let req_builder = req_builder
-            .json(&payload)
-            .timeout(Duration::from_secs(self.config.timeout.saturating_mul(20)));
-        stream_openai_compatible(
-            req_builder,
+        let model_name = request.model.clone();
+        let _request_guard = obs::RequestSpanGuard::start();
+        let timer = obs::Timer::start();
+        let res = stream_openai_compatible(
+            &self.client,
+            &self.config,
+            &url,
+            &payload,
+            Duration::from_secs(self.config.timeout.saturating_mul(20)),
             sink,
             "Mistral",
-            &url,
-            self.config.api_key.as_deref(),
+            &model_name,
         )
-        .await
+        .await;
+        log_model_result(&model_name, &timer, &res);
+        res
     }
 
     fn name(&self) -> &str {
@@ -310,7 +690,10 @@ impl LLMProvider for OpenAIProvider {
         let payload_clone = payload.clone();
         let req = request.clone();
         let model_name = request.model.clone();
+        let _request_guard = obs::RequestSpanGuard::start();
         let timer = obs::Timer::start();
+
+        let deadline = retry_deadline(self.config.timeout);
 
         let res = with_retry(
             move || {
@@ -348,22 +731,17 @@ impl LLMProvider for OpenAIProvider {
                 }
             },
             3,
+            deadline,
+            None,
+            Some(RetryMeta {
+                provider: "OpenAI",
+                model: &model_name,
+                api_key: self.config.api_key.as_deref(),
+            }),
         )
         .await;
 
-        match &res {
-            Ok(r) => {
-                if let Some(u) = &r.usage {
-                    obs::log_model_call(&model_name, Some(u.prompt_tokens), Some(u.completion_tokens), Some(u.total_tokens), timer.elapsed_ms(), true);
-                    obs::log_tokens(u.prompt_tokens, u.completion_tokens, u.total_tokens);
-                } else {
-                    obs::log_model_call(&model_name, None, None, None, timer.elapsed_ms(), true);
-                }
-            }
-            Err(_) => {
-                obs::log_model_call(&model_name, None, None, None, timer.elapsed_ms(), false);
-            }
-        }
+        log_model_result(&model_name, &timer, &res);
         res
     }
 
@@ -374,21 +752,22 @@ impl LLMProvider for OpenAIProvider {
     ) -> Result<LLMResponse> {
         let url = self.config.get_api_url();
         let payload = build_openai_payload(&request, true, "required");
-        let mut req_builder = self.client.post(&url);
-        for (key, value) in self.config.get_headers() {
-            req_builder = req_builder.header(key, value);
-        }
-        let req_builder = req_builder
-            .json(&payload)
-            .timeout(Duration::from_secs(self.config.timeout.saturating_mul(20)));
-        stream_openai_compatible(
-            req_builder,
+        let model_name = request.model.clone();
+        let _request_guard = obs::RequestSpanGuard::start();
+        let timer = obs::Timer::start();
+        let res = stream_openai_compatible(
+            &self.client,
+            &self.config,
+            &url,
+            &payload,
+            Duration::from_secs(self.config.timeout.saturating_mul(20)),
             sink,
             "OpenAI",
-            &url,
-            self.config.api_key.as_deref(),
+            &model_name,
         )
-        .await
+        .await;
+        log_model_result(&model_name, &timer, &res);
+        res
     }
 
     fn name(&self) -> &str {
@@ -412,8 +791,9 @@ impl LLMProvider for OllamaProvider {
     async fn chat(&self, request: LLMRequest) -> Result<LLMResponse> {
         let url = self.config.get_api_url();
 
-        // Ollama's /api/chat accepts the OpenAI-style message + tools shape.
-        let messages = messages_to_openai_json(&request.messages);
+        // Ollama's /api/chat accepts the OpenAI-style message + tools shape,
+        // except tool_calls[].function.arguments must be a JSON object.
+        let messages = messages_to_ollama_json(&request.messages);
 
         let mut payload = json!({
             "model": request.model,
@@ -426,7 +806,7 @@ impl LLMProvider for OllamaProvider {
         });
 
         if !request.tools.is_empty() {
-            payload["tools"] = tools_to_openai_json(&request.tools);
+            payload["tools"] = tools_to_openai_json(&request.tools, false);
         }
 
         debug!("Sending request to Ollama API: {}", redact_url_for_debug(&url));
@@ -437,7 +817,10 @@ impl LLMProvider for OllamaProvider {
         let payload_clone = payload.clone();
         let req = request.clone();
         let model_name = request.model.clone();
+        let _request_guard = obs::RequestSpanGuard::start();
         let timer = obs::Timer::start();
+
+        let deadline = retry_deadline(self.config.timeout);
 
         let res = with_retry(
             move || {
@@ -448,8 +831,9 @@ impl LLMProvider for OllamaProvider {
                 let req = req.clone();
                 async move {
                     let mut req_builder = client.post(&url);
-                    // Ollama doesn't typically need auth
-                    req_builder = req_builder.header("Content-Type", "application/json");
+                    for (key, value) in config.get_headers() {
+                        req_builder = req_builder.header(key, value);
+                    }
 
                     let response = req_builder
                         .json(&payload)
@@ -474,22 +858,17 @@ impl LLMProvider for OllamaProvider {
                 }
             },
             3,
+            deadline,
+            None,
+            Some(RetryMeta {
+                provider: "Ollama",
+                model: &model_name,
+                api_key: self.config.api_key.as_deref(),
+            }),
         )
         .await;
 
-        match &res {
-            Ok(r) => {
-                if let Some(u) = &r.usage {
-                    obs::log_model_call(&model_name, Some(u.prompt_tokens), Some(u.completion_tokens), Some(u.total_tokens), timer.elapsed_ms(), true);
-                    obs::log_tokens(u.prompt_tokens, u.completion_tokens, u.total_tokens);
-                } else {
-                    obs::log_model_call(&model_name, None, None, None, timer.elapsed_ms(), true);
-                }
-            }
-            Err(_) => {
-                obs::log_model_call(&model_name, None, None, None, timer.elapsed_ms(), false);
-            }
-        }
+        log_model_result(&model_name, &timer, &res);
         res
     }
 
@@ -501,7 +880,7 @@ impl LLMProvider for OllamaProvider {
         let url = self.config.get_api_url();
         let mut payload = json!({
             "model": request.model,
-            "messages": messages_to_openai_json(&request.messages),
+            "messages": messages_to_ollama_json(&request.messages),
             "options": {
                 "temperature": request.temperature,
                 "num_predict": request.max_tokens
@@ -509,16 +888,24 @@ impl LLMProvider for OllamaProvider {
             "stream": true
         });
         if !request.tools.is_empty() {
-            payload["tools"] = tools_to_openai_json(&request.tools);
+            payload["tools"] = tools_to_openai_json(&request.tools, false);
         }
 
-        let req_builder = self
-            .client
-            .post(&url)
-            .header("Content-Type", "application/json")
-            .json(&payload)
-            .timeout(Duration::from_secs(self.config.timeout.saturating_mul(40)));
-        stream_ollama(req_builder, sink, &url, self.config.api_key.as_deref()).await
+        let model_name = request.model.clone();
+        let _request_guard = obs::RequestSpanGuard::start();
+        let timer = obs::Timer::start();
+        let res = stream_ollama(
+            &self.client,
+            &self.config,
+            &url,
+            &payload,
+            Duration::from_secs(self.config.timeout.saturating_mul(40)),
+            sink,
+            &model_name,
+        )
+        .await;
+        log_model_result(&model_name, &timer, &res);
+        res
     }
 
     fn name(&self) -> &str {
@@ -567,6 +954,18 @@ pub async fn create_provider(config: &Config) -> Result<Arc<dyn LLMProvider>> {
     Ok(provider)
 }
 
+fn extract_reasoning_field<'a>(
+    obj: &'a serde_json::Map<String, Value>,
+    keys: &[&str],
+) -> Option<&'a str> {
+    keys.iter()
+        .find_map(|key| obj.get(*key).and_then(|v| v.as_str()).filter(|s| !s.is_empty()))
+}
+
+fn non_empty_string(s: String) -> Option<String> {
+    if s.is_empty() { None } else { Some(s) }
+}
+
 /// Parse Mistral API response
 fn parse_mistral_response(json: &Value, _request: &LLMRequest) -> Result<LLMResponse> {
     let choices = json
@@ -588,6 +987,9 @@ fn parse_mistral_response(json: &Value, _request: &LLMRequest) -> Result<LLMResp
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
+
+    let reasoning = extract_reasoning_field(message, &["reasoning_content", "reasoning"])
+        .map(str::to_string);
 
     let finish_reason = first_choice
         .get("finish_reason")
@@ -611,6 +1013,7 @@ fn parse_mistral_response(json: &Value, _request: &LLMRequest) -> Result<LLMResp
 
     Ok(LLMResponse {
         content,
+        reasoning,
         model,
         finish_reason,
         usage,
@@ -640,6 +1043,9 @@ fn parse_openai_response(json: &Value, _request: &LLMRequest) -> Result<LLMRespo
         .unwrap_or("")
         .to_string();
 
+    let reasoning = extract_reasoning_field(message, &["reasoning_content", "reasoning"])
+        .map(str::to_string);
+
     let finish_reason = first_choice
         .get("finish_reason")
         .and_then(|v| v.as_str())
@@ -660,6 +1066,7 @@ fn parse_openai_response(json: &Value, _request: &LLMRequest) -> Result<LLMRespo
 
     Ok(LLMResponse {
         content,
+        reasoning,
         model,
         finish_reason,
         usage,
@@ -680,6 +1087,10 @@ fn parse_ollama_response(json: &Value, _request: &LLMRequest) -> Result<LLMRespo
         .unwrap_or("")
         .to_string();
 
+    let reasoning =
+        extract_reasoning_field(message, &["thinking", "reasoning_content", "reasoning"])
+            .map(str::to_string);
+
     let finish_reason = if json.get("done").and_then(|v| v.as_bool()).unwrap_or(false) {
         Some("stop".to_string())
     } else {
@@ -699,6 +1110,8 @@ fn parse_ollama_response(json: &Value, _request: &LLMRequest) -> Result<LLMRespo
                     prompt_tokens: prompt,
                     completion_tokens: completion,
                     total_tokens: prompt + completion,
+                    cached_tokens: 0,
+                    reasoning_tokens: 0,
                 })
             }
         }
@@ -717,6 +1130,7 @@ fn parse_ollama_response(json: &Value, _request: &LLMRequest) -> Result<LLMRespo
 
     Ok(LLMResponse {
         content,
+        reasoning,
         model,
         finish_reason,
         usage,
@@ -724,7 +1138,7 @@ fn parse_ollama_response(json: &Value, _request: &LLMRequest) -> Result<LLMRespo
     })
 }
 
-/// Serialize conversation messages into the OpenAI/Mistral/Ollama chat shape,
+/// Serialize conversation messages into the OpenAI/Mistral chat shape,
 /// including assistant tool-call turns and tool-result messages.
 fn messages_to_openai_json(messages: &[Message]) -> Vec<Value> {
     messages
@@ -766,19 +1180,159 @@ fn messages_to_openai_json(messages: &[Message]) -> Vec<Value> {
         .collect()
 }
 
+/// Serialize conversation messages into Ollama's `/api/chat` shape, where
+/// `tool_calls[].function.arguments` must be a JSON object rather than a string.
+fn messages_to_ollama_json(messages: &[Message]) -> Vec<Value> {
+    messages
+        .iter()
+        .map(|m| {
+            if m.role == "tool" {
+                json!({
+                    "role": "tool",
+                    "name": m.name.clone().unwrap_or_default(),
+                    "tool_call_id": m.tool_call_id.clone().unwrap_or_default(),
+                    "content": m.content,
+                })
+            } else if m.role == "assistant" && !m.tool_calls.is_empty() {
+                let calls: Vec<Value> = m
+                    .tool_calls
+                    .iter()
+                    .map(|tc| {
+                        let arguments = match &tc.arguments {
+                            obj @ Value::Object(_) => obj.clone(),
+                            Value::String(s) => serde_json::from_str::<Value>(s)
+                                .ok()
+                                .filter(Value::is_object)
+                                .unwrap_or_else(|| json!({})),
+                            _ => json!({}),
+                        };
+                        json!({
+                            "id": tc.id,
+                            "type": "function",
+                            "function": {
+                                "name": tc.name,
+                                "arguments": arguments,
+                            }
+                        })
+                    })
+                    .collect();
+                json!({
+                    "role": "assistant",
+                    "content": m.content,
+                    "tool_calls": calls,
+                })
+            } else {
+                json!({ "role": m.role, "content": m.content })
+            }
+        })
+        .collect()
+}
+
+/// Convert a JSON Schema to OpenAI-style strict mode recursively:
+/// sets `additionalProperties: false` on object schemas, ensures every
+/// property key appears in `required`, and wraps previously-optional
+/// properties' `type` to include `"null"`.
+fn strictify_schema(schema: &Value) -> Value {
+    match schema {
+        Value::Object(map) => {
+            let is_object = map.get("type").is_some_and(|t| match t {
+                Value::String(s) => s == "object",
+                Value::Array(arr) => arr.iter().any(|v| v.as_str() == Some("object")),
+                _ => false,
+            }) || map.contains_key("properties");
+
+            let orig_required: std::collections::HashSet<&str> = map
+                .get("required")
+                .and_then(|v| v.as_array())
+                .map(|arr| arr.iter().filter_map(|v| v.as_str()).collect())
+                .unwrap_or_default();
+
+            let mut out = serde_json::Map::new();
+            for (key, value) in map {
+                let transformed = match key.as_str() {
+                    "properties" => match value {
+                        Value::Object(props) => {
+                            let mut new_props = serde_json::Map::new();
+                            for (prop_name, prop_schema) in props {
+                                let mut prop_val = strictify_schema(prop_schema);
+                                if !orig_required.contains(prop_name.as_str()) {
+                                    make_schema_nullable(&mut prop_val);
+                                }
+                                new_props.insert(prop_name.clone(), prop_val);
+                            }
+                            Value::Object(new_props)
+                        }
+                        other => strictify_schema(other),
+                    },
+                    "items" | "anyOf" | "oneOf" | "allOf" => strictify_schema(value),
+                    _ => value.clone(),
+                };
+                out.insert(key.clone(), transformed);
+            }
+
+            if is_object {
+                out.insert("additionalProperties".to_string(), Value::Bool(false));
+                if let Some(Value::Object(props)) = out.get("properties") {
+                    let mut req: Vec<String> = props.keys().cloned().collect();
+                    req.sort();
+                    out.insert(
+                        "required".to_string(),
+                        Value::Array(req.into_iter().map(Value::String).collect()),
+                    );
+                }
+            }
+
+            Value::Object(out)
+        }
+        Value::Array(items) => Value::Array(items.iter().map(strictify_schema).collect()),
+        other => other.clone(),
+    }
+}
+
+fn make_schema_nullable(schema: &mut Value) {
+    let Some(map) = schema.as_object_mut() else {
+        return;
+    };
+    match map.get_mut("type") {
+        Some(Value::String(t)) => {
+            if t != "null" {
+                let orig = t.clone();
+                map.insert(
+                    "type".to_string(),
+                    Value::Array(vec![Value::String(orig), Value::String("null".to_string())]),
+                );
+            }
+        }
+        Some(Value::Array(arr)) => {
+            if !arr.iter().any(|v| v.as_str() == Some("null")) {
+                arr.push(Value::String("null".to_string()));
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Serialize tool specs into the OpenAI/Mistral `tools` array.
-fn tools_to_openai_json(tools: &[ToolSpec]) -> Value {
+fn tools_to_openai_json(tools: &[ToolSpec], strict: bool) -> Value {
     Value::Array(
         tools
             .iter()
             .map(|t| {
+                let mut function = json!({
+                    "name": t.name,
+                    "description": t.description,
+                    "parameters": if strict {
+                        strictify_schema(&t.parameters)
+                    } else {
+                        t.parameters.clone()
+                    },
+                });
+                if strict {
+                    function["strict"] = Value::Bool(true);
+                }
                 json!({
                     "type": "function",
-                    "function": {
-                        "name": t.name,
-                        "description": t.description,
-                        "parameters": t.parameters,
-                    }
+                    "function": function,
                 })
             })
             .collect(),
@@ -800,7 +1354,7 @@ fn build_openai_payload(request: &LLMRequest, stream: bool, force_token: &str) -
         "stream": stream,
     });
     if !request.tools.is_empty() {
-        payload["tools"] = tools_to_openai_json(&request.tools);
+        payload["tools"] = tools_to_openai_json(&request.tools, request.strict_tools);
         payload["tool_choice"] = match request.tool_choice {
             ToolChoice::Auto => json!("auto"),
             ToolChoice::Required => json!(force_token),
@@ -822,19 +1376,57 @@ struct ToolAccum {
     arguments: String,
 }
 
+const MAX_TOOL_CALL_INDEX: usize = 256;
+
 /// Merge OpenAI-style streamed `tool_calls` deltas into the accumulator,
-/// indexed by the delta's `index` field.
+/// indexed by the delta's `index` field when present.
 fn accumulate_tool_call_deltas(deltas: &[Value], accum: &mut Vec<ToolAccum>) {
     for d in deltas {
-        let idx = d.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-        while accum.len() <= idx {
-            accum.push(ToolAccum::default());
-        }
-        let slot = &mut accum[idx];
-        if let Some(id) = d.get("id").and_then(|v| v.as_str()) {
-            if !id.is_empty() {
-                slot.id = Some(id.to_string());
+        let delta_id = d
+            .get("id")
+            .and_then(|v| v.as_str())
+            .filter(|id| !id.is_empty());
+
+        let idx = match d.get("index").and_then(|v| v.as_u64()) {
+            Some(raw_idx) => {
+                if raw_idx >= MAX_TOOL_CALL_INDEX as u64 {
+                    warn!("Ignoring tool call delta with out-of-range index {}", raw_idx);
+                    continue;
+                }
+                let idx = raw_idx as usize;
+                while accum.len() <= idx {
+                    accum.push(ToolAccum::default());
+                }
+                idx
             }
+            None => {
+                let starts_new = delta_id
+                    .and_then(|id| {
+                        accum
+                            .last()
+                            .and_then(|slot| slot.id.as_deref())
+                            .map(|last_id| last_id != id)
+                    })
+                    .unwrap_or(false);
+                if starts_new {
+                    if accum.len() >= MAX_TOOL_CALL_INDEX {
+                        warn!(
+                            "Ignoring tool call delta exceeding max tool call count {}",
+                            MAX_TOOL_CALL_INDEX
+                        );
+                        continue;
+                    }
+                    accum.push(ToolAccum::default());
+                } else if accum.is_empty() {
+                    accum.push(ToolAccum::default());
+                }
+                accum.len() - 1
+            }
+        };
+
+        let slot = &mut accum[idx];
+        if let Some(id) = delta_id {
+            slot.id = Some(id.to_string());
         }
         if let Some(f) = d.get("function") {
             if let Some(n) = f.get("name").and_then(|v| v.as_str()) {
@@ -849,6 +1441,31 @@ fn accumulate_tool_call_deltas(deltas: &[Value], accum: &mut Vec<ToolAccum>) {
     }
 }
 
+fn json_type_name(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+
+fn parse_tool_arguments_str(raw: &str) -> (Value, Option<String>) {
+    if raw.trim().is_empty() {
+        return (json!({}), None);
+    }
+    match serde_json::from_str::<Value>(raw) {
+        Ok(obj @ Value::Object(_)) => (obj, None),
+        Ok(other) => (
+            json!({}),
+            Some(format!("expected JSON object, got {}", json_type_name(&other))),
+        ),
+        Err(err) => (json!({}), Some(err.to_string())),
+    }
+}
+
 /// Finalize accumulated tool calls into [`ToolCall`]s, parsing argument strings.
 fn finalize_tool_accum(accum: Vec<ToolAccum>) -> Vec<ToolCall> {
     accum
@@ -856,18 +1473,58 @@ fn finalize_tool_accum(accum: Vec<ToolAccum>) -> Vec<ToolCall> {
         .enumerate()
         .filter_map(|(i, a)| {
             let name = a.name.filter(|n| !n.is_empty())?;
-            let arguments = if a.arguments.trim().is_empty() {
-                json!({})
-            } else {
-                serde_json::from_str(&a.arguments).unwrap_or_else(|_| json!({}))
-            };
+            let (arguments, parse_error) = parse_tool_arguments_str(&a.arguments);
             Some(ToolCall {
                 id: a.id.unwrap_or_else(|| gen_call_id(i)),
                 name,
                 arguments,
+                parse_error,
             })
         })
         .collect()
+}
+
+/// Buffers leading streamed text while it could still turn out to be a
+/// text-fallback tool call (`[`, `{`, or ``` fence). Once content is clearly
+/// prose, the buffer is flushed and subsequent deltas stream live.
+#[derive(Default)]
+struct TextStreamGate {
+    passthrough: bool,
+    pending: String,
+}
+
+impl TextStreamGate {
+    fn push(&mut self, delta: &str, sink: &mut (dyn TokenSink + Send)) {
+        if delta.is_empty() {
+            return;
+        }
+        if self.passthrough {
+            sink.on_text(delta);
+            return;
+        }
+        self.pending.push_str(delta);
+        if !is_potential_fallback_prefix(self.pending.trim_start()) {
+            self.passthrough = true;
+            let buf = std::mem::take(&mut self.pending);
+            sink.on_text(&buf);
+        }
+    }
+
+    fn flush(&mut self, sink: &mut (dyn TokenSink + Send)) {
+        if !self.pending.is_empty() {
+            let buf = std::mem::take(&mut self.pending);
+            sink.on_text(&buf);
+        }
+    }
+}
+
+fn is_potential_fallback_prefix(trimmed: &str) -> bool {
+    trimmed.is_empty()
+        || trimmed.starts_with('[')
+        || trimmed.starts_with('{')
+        || trimmed.starts_with("```")
+        || trimmed == "`"
+        || trimmed == "``"
 }
 
 /// Stateful line-buffered decoder for OpenAI/Mistral SSE streams.
@@ -879,6 +1536,8 @@ fn finalize_tool_accum(accum: Vec<ToolAccum>) -> Vec<ToolCall> {
 struct OpenAiSseDecoder {
     buffer: Vec<u8>,
     content: String,
+    reasoning: String,
+    text_gate: TextStreamGate,
     model: Option<String>,
     finish_reason: Option<String>,
     usage: Option<Usage>,
@@ -903,12 +1562,18 @@ impl OpenAiSseDecoder {
         }
 
         let mut tool_calls = finalize_tool_accum(self.tool_accum);
+        let mut used_text_fallback = false;
         if tool_calls.is_empty() {
             tool_calls = extract_tool_calls_from_text(&self.content);
+            used_text_fallback = !tool_calls.is_empty();
+        }
+        if !used_text_fallback {
+            self.text_gate.flush(sink);
         }
 
         LLMResponse {
             content: self.content,
+            reasoning: non_empty_string(self.reasoning),
             model: self.model.unwrap_or_else(|| "unknown".to_string()),
             finish_reason: self.finish_reason,
             usage: self.usage,
@@ -944,11 +1609,15 @@ impl OpenAiSseDecoder {
             if let Some(fr) = choice.get("finish_reason").and_then(|v| v.as_str()) {
                 self.finish_reason = Some(fr.to_string());
             }
-            if let Some(delta) = choice.get("delta") {
+            if let Some(delta) = choice.get("delta").and_then(|v| v.as_object()) {
+                if let Some(r) = extract_reasoning_field(delta, &["reasoning_content", "reasoning"])
+                {
+                    self.reasoning.push_str(r);
+                }
                 if let Some(text) = delta.get("content").and_then(|v| v.as_str()) {
                     if !text.is_empty() {
                         self.content.push_str(text);
-                        sink.on_text(text);
+                        self.text_gate.push(text, sink);
                     }
                 }
                 if let Some(tcs) = delta.get("tool_calls").and_then(|v| v.as_array()) {
@@ -962,42 +1631,25 @@ impl OpenAiSseDecoder {
 /// Stream an OpenAI/Mistral SSE response, emitting content deltas to `sink` and
 /// assembling the final response (content, tool calls, usage).
 async fn stream_openai_compatible(
-    req_builder: reqwest::RequestBuilder,
+    client: &Client,
+    config: &Config,
+    url: &str,
+    payload: &Value,
+    timeout: Duration,
     sink: &mut (dyn TokenSink + Send),
     provider: &str,
-    endpoint: &str,
-    explicit_key: Option<&str>,
+    model: &str,
 ) -> Result<LLMResponse> {
-    let response = req_builder
-        .send()
-        .await
-        .map_err(|error| {
-            safe_transport_error(
-                error,
-                endpoint,
-                explicit_key,
-                &format!("Failed to send request to {} API", provider),
-            )
-        })?;
-
-    let status = response.status();
-    if !status.is_success() {
-        let body = response.text().await.unwrap_or_default();
-        let safe_body = redact(&body, explicit_key);
-        error!("{} API error: {} - {}", provider, status, safe_body);
-        return Err(anyhow::anyhow!(
-            "API error: {} - {}",
-            status,
-            truncate_string(&safe_body, 200)
-        ));
-    }
+    let response =
+        send_stream_response(client, config, url, payload, provider, model, timeout).await?;
 
     let mut stream = response.bytes_stream();
     let mut decoder = OpenAiSseDecoder::default();
+    let explicit_key = config.api_key.as_deref();
 
     while let Some(chunk) = stream.next().await {
         let chunk = chunk.map_err(|error| {
-            safe_transport_error(error, endpoint, explicit_key, "Error reading stream chunk")
+            safe_transport_error(error, url, explicit_key, "Error reading stream chunk")
         })?;
         decoder.push_chunk(&chunk, sink);
     }
@@ -1010,6 +1662,8 @@ async fn stream_openai_compatible(
 struct OllamaNdjsonDecoder {
     buffer: Vec<u8>,
     content: String,
+    reasoning: String,
+    text_gate: TextStreamGate,
     model: Option<String>,
     finish_reason: Option<String>,
     usage: Option<Usage>,
@@ -1033,12 +1687,18 @@ impl OllamaNdjsonDecoder {
             self.process_line(&line, sink);
         }
 
+        let mut used_text_fallback = false;
         if self.tool_calls.is_empty() {
             self.tool_calls = extract_tool_calls_from_text(&self.content);
+            used_text_fallback = !self.tool_calls.is_empty();
+        }
+        if !used_text_fallback {
+            self.text_gate.flush(sink);
         }
 
         LLMResponse {
             content: self.content,
+            reasoning: non_empty_string(self.reasoning),
             model: self.model.unwrap_or_else(|| "unknown".to_string()),
             finish_reason: self.finish_reason,
             usage: self.usage,
@@ -1060,10 +1720,15 @@ impl OllamaNdjsonDecoder {
             self.model = Some(m.to_string());
         }
         if let Some(message) = json.get("message").and_then(|v| v.as_object()) {
+            if let Some(r) =
+                extract_reasoning_field(message, &["thinking", "reasoning_content", "reasoning"])
+            {
+                self.reasoning.push_str(r);
+            }
             if let Some(text) = message.get("content").and_then(|v| v.as_str()) {
                 if !text.is_empty() {
                     self.content.push_str(text);
-                    sink.on_text(text);
+                    self.text_gate.push(text, sink);
                 }
             }
             let calls = parse_openai_tool_calls(message);
@@ -1082,6 +1747,8 @@ impl OllamaNdjsonDecoder {
                     prompt_tokens: prompt,
                     completion_tokens: completion,
                     total_tokens: prompt + completion,
+                    cached_tokens: 0,
+                    reasoning_tokens: 0,
                 });
             }
         }
@@ -1091,41 +1758,24 @@ impl OllamaNdjsonDecoder {
 /// Stream an Ollama response (newline-delimited JSON objects), emitting content
 /// deltas to `sink` and assembling the final response.
 async fn stream_ollama(
-    req_builder: reqwest::RequestBuilder,
+    client: &Client,
+    config: &Config,
+    url: &str,
+    payload: &Value,
+    timeout: Duration,
     sink: &mut (dyn TokenSink + Send),
-    endpoint: &str,
-    explicit_key: Option<&str>,
+    model: &str,
 ) -> Result<LLMResponse> {
-    let response = req_builder
-        .send()
-        .await
-        .map_err(|error| {
-            safe_transport_error(
-                error,
-                endpoint,
-                explicit_key,
-                "Failed to send request to Ollama API",
-            )
-        })?;
-
-    let status = response.status();
-    if !status.is_success() {
-        let body = response.text().await.unwrap_or_default();
-        let safe_body = redact(&body, explicit_key);
-        error!("Ollama API error: {} - {}", status, safe_body);
-        return Err(anyhow::anyhow!(
-            "API error: {} - {}",
-            status,
-            truncate_string(&safe_body, 200)
-        ));
-    }
+    let response =
+        send_stream_response(client, config, url, payload, "Ollama", model, timeout).await?;
 
     let mut stream = response.bytes_stream();
     let mut decoder = OllamaNdjsonDecoder::default();
+    let explicit_key = config.api_key.as_deref();
 
     while let Some(chunk) = stream.next().await {
         let chunk = chunk.map_err(|error| {
-            safe_transport_error(error, endpoint, explicit_key, "Error reading stream chunk")
+            safe_transport_error(error, url, explicit_key, "Error reading stream chunk")
         })?;
         decoder.push_chunk(&chunk, sink);
     }
@@ -1136,10 +1786,23 @@ async fn stream_ollama(
 /// Parse the OpenAI-style `usage` object.
 fn parse_openai_usage(json: &Value) -> Option<Usage> {
     json.get("usage").and_then(|u| {
+        let cached_tokens = u
+            .get("prompt_tokens_details")
+            .and_then(|d| d.get("cached_tokens"))
+            .and_then(|v| v.as_u64())
+            .or_else(|| u.get("prompt_cache_hit_tokens").and_then(|v| v.as_u64()))
+            .unwrap_or(0) as usize;
+        let reasoning_tokens = u
+            .get("completion_tokens_details")
+            .and_then(|d| d.get("reasoning_tokens"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0) as usize;
         Some(Usage {
             prompt_tokens: u.get("prompt_tokens")?.as_u64()? as usize,
             completion_tokens: u.get("completion_tokens")?.as_u64()? as usize,
             total_tokens: u.get("total_tokens")?.as_u64()? as usize,
+            cached_tokens,
+            reasoning_tokens,
         })
     })
 }
@@ -1161,19 +1824,26 @@ fn parse_openai_tool_calls(message: &serde_json::Map<String, Value>) -> Vec<Tool
             Some(n) if !n.is_empty() => n.to_string(),
             _ => continue,
         };
-        let arguments = match function.get("arguments") {
-            Some(Value::String(s)) => {
-                serde_json::from_str(s).unwrap_or_else(|_| json!({}))
-            }
-            Some(obj @ Value::Object(_)) => obj.clone(),
-            _ => json!({}),
+        let (arguments, parse_error) = match function.get("arguments") {
+            Some(Value::String(s)) => parse_tool_arguments_str(s),
+            Some(obj @ Value::Object(_)) => (obj.clone(), None),
+            None | Some(Value::Null) => (json!({}), None),
+            Some(other) => (
+                json!({}),
+                Some(format!("expected JSON object, got {}", json_type_name(other))),
+            ),
         };
         let id = call
             .get("id")
             .and_then(|v| v.as_str())
             .map(|s| s.to_string())
             .unwrap_or_else(|| gen_call_id(i));
-        out.push(ToolCall { id, name, arguments });
+        out.push(ToolCall {
+            id,
+            name,
+            arguments,
+            parse_error,
+        });
     }
     out
 }
@@ -1184,15 +1854,49 @@ fn parse_openai_tool_calls(message: &serde_json::Map<String, Value>) -> Vec<Tool
 /// Recognizes objects shaped like `{"name": ..., "arguments": {...}}` (and the
 /// `tool`/`args`/`parameters`/`input` aliases), either singly or in an array.
 pub fn extract_tool_calls_from_text(content: &str) -> Vec<ToolCall> {
-    let Some((candidate, has_marker)) = isolate_tool_call_json(content) else {
-        return Vec::new();
-    };
+    let mut text = content.trim();
+    let mut has_marker = false;
 
-    let parsed: Value = match serde_json::from_str(&candidate) {
-        Ok(v) => v,
-        Err(_) => return Vec::new(),
-    };
+    // Strip Mistral's tool-call marker if present.
+    if let Some(idx) = text.find("[TOOL_CALLS]") {
+        text = text[idx + "[TOOL_CALLS]".len()..].trim();
+        has_marker = true;
+    }
 
+    // 1. Scan all fenced code blocks (case-insensitive `json` or bare fences).
+    for candidate in extract_fenced_blocks(text) {
+        if let Ok(parsed) = serde_json::from_str::<Value>(candidate) {
+            let calls = parse_tool_calls_value(parsed, has_marker);
+            if !calls.is_empty() {
+                return calls;
+            }
+        }
+    }
+
+    // 2. Scan bare text for JSON objects/arrays so earlier prose brackets like
+    //    `[src/main.rs]` do not mask a valid tool call object after them.
+    let mut pos = 0;
+    while pos < text.len() {
+        let Some(rel) = text[pos..].find(|c| c == '{' || c == '[') else {
+            break;
+        };
+        let start = pos + rel;
+        let mut stream = serde_json::Deserializer::from_str(&text[start..]).into_iter::<Value>();
+        if let Some(Ok(value)) = stream.next() {
+            let calls = parse_tool_calls_value(value, has_marker);
+            if !calls.is_empty() {
+                return calls;
+            }
+            pos = start + stream.byte_offset().max(1);
+        } else {
+            pos = start + 1;
+        }
+    }
+
+    Vec::new()
+}
+
+fn parse_tool_calls_value(parsed: Value, has_marker: bool) -> Vec<ToolCall> {
     let mut out = Vec::new();
     match parsed {
         Value::Array(items) => {
@@ -1219,56 +1923,46 @@ pub fn extract_tool_calls_from_text(content: &str) -> Vec<ToolCall> {
     out
 }
 
-/// Find the JSON substring most likely to contain tool calls, along with
-/// whether Mistral's explicit `[TOOL_CALLS]` marker was present.
-fn isolate_tool_call_json(content: &str) -> Option<(String, bool)> {
-    let mut text = content.trim();
-    let mut has_marker = false;
+/// Return contents of all bare or `json`-fenced (case-insensitive) code blocks.
+fn extract_fenced_blocks(text: &str) -> Vec<&str> {
+    let mut blocks = Vec::new();
+    let mut rest = text;
+    while let Some(start) = rest.find("```") {
+        let after_open = &rest[start + 3..];
+        let Some(end) = after_open.find("```") else {
+            break;
+        };
+        let block = &after_open[..end];
+        rest = &after_open[end + 3..];
 
-    // Strip Mistral's tool-call marker if present.
-    if let Some(idx) = text.find("[TOOL_CALLS]") {
-        text = text[idx + "[TOOL_CALLS]".len()..].trim();
-        has_marker = true;
-    }
-
-    // Prefer a fenced code block (```json ... ``` or ``` ... ```).
-    if let Some(start) = text.find("```") {
-        let after = &text[start + 3..];
-        let after = after.strip_prefix("json").unwrap_or(after);
-        let after = after.trim_start_matches(|c| c == '\n' || c == '\r' || c == ' ');
-        if let Some(end) = after.find("```") {
-            return Some((after[..end].trim().to_string(), has_marker));
-        }
-    }
-
-    // Otherwise, take the outermost JSON array or object span.
-    let arr = span(text, '[', ']');
-    let obj = span(text, '{', '}');
-    let candidate = match (arr, obj) {
-        (Some(a), Some(o)) => {
-            // Whichever appears first.
-            if a.0 <= o.0 {
-                text[a.0..=a.1].to_string()
+        let candidate = if let Some(nl) = block.find('\n') {
+            let info = block[..nl].trim();
+            if info.is_empty() || info.eq_ignore_ascii_case("json") {
+                block[nl + 1..].trim()
             } else {
-                text[o.0..=o.1].to_string()
+                continue;
             }
+        } else {
+            let trimmed = block.trim();
+            if trimmed
+                .get(..4)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("json"))
+            {
+                let after_lang = &trimmed[4..];
+                if after_lang.starts_with(|c: char| c.is_whitespace()) {
+                    after_lang.trim()
+                } else {
+                    continue;
+                }
+            } else {
+                trimmed
+            }
+        };
+        if !candidate.is_empty() {
+            blocks.push(candidate);
         }
-        (Some(a), None) => text[a.0..=a.1].to_string(),
-        (None, Some(o)) => text[o.0..=o.1].to_string(),
-        (None, None) => return None,
-    };
-    Some((candidate, has_marker))
-}
-
-/// Byte span from the first `open` to the last `close` (inclusive).
-fn span(text: &str, open: char, close: char) -> Option<(usize, usize)> {
-    let start = text.find(open)?;
-    let end = text.rfind(close)?;
-    if end > start {
-        Some((start, end))
-    } else {
-        None
     }
+    blocks
 }
 
 /// Normalize a loosely-shaped JSON object into a ToolCall.
@@ -1346,6 +2040,7 @@ fn normalize_text_tool_call(
         id: gen_call_id(index),
         name,
         arguments,
+        parse_error: None,
     })
 }
 
@@ -1371,11 +2066,10 @@ fn truncate_string(s: &str, max_len: usize) -> String {
     let chars: Vec<char> = s.chars().collect();
     if chars.len() <= max_len {
         s.to_string()
+    } else if max_len <= 3 {
+        chars.into_iter().take(max_len).collect()
     } else {
-        let mut result = String::new();
-        for c in chars.into_iter().take(max_len - 3) {
-            result.push(c);
-        }
+        let mut result: String = chars.into_iter().take(max_len - 3).collect();
         result.push_str("...");
         result
     }
@@ -1672,6 +2366,7 @@ mod tests {
         async fn chat(&self, _request: LLMRequest) -> Result<LLMResponse> {
             Ok(LLMResponse {
                 content: self.content.clone(),
+                reasoning: None,
                 model: "oneshot".to_string(),
                 finish_reason: Some("stop".to_string()),
                 usage: None,
@@ -1752,9 +2447,128 @@ mod tests {
             description: "Read a file".to_string(),
             parameters: json!({"type": "object", "properties": {}}),
         }];
-        let arr = tools_to_openai_json(&specs);
+        let arr = tools_to_openai_json(&specs, false);
         assert_eq!(arr[0]["type"], "function");
         assert_eq!(arr[0]["function"]["name"], "read_file");
+        assert!(arr[0]["function"].get("strict").is_none());
+    }
+
+    #[test]
+    fn strictify_schema_sets_additional_properties_required_and_nullable_recursively() {
+        let input = json!({
+            "type": "object",
+            "properties": {
+                "path": { "type": "string" },
+                "limit": { "type": "integer" },
+                "tag": { "type": ["string", "integer"] },
+                "already_null": { "type": ["boolean", "null"] },
+                "nested": {
+                    "properties": {
+                        "flag": { "type": "boolean" },
+                        "items": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "name": { "type": "string" }
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            "required": ["path"]
+        });
+
+        let out = strictify_schema(&input);
+        assert_eq!(out["additionalProperties"], json!(false));
+        assert_eq!(
+            out["required"],
+            json!(["already_null", "limit", "nested", "path", "tag"])
+        );
+        assert_eq!(out["properties"]["path"]["type"], json!("string"));
+        assert_eq!(out["properties"]["limit"]["type"], json!(["integer", "null"]));
+        assert_eq!(
+            out["properties"]["tag"]["type"],
+            json!(["string", "integer", "null"])
+        );
+        assert_eq!(
+            out["properties"]["already_null"]["type"],
+            json!(["boolean", "null"])
+        );
+        assert_eq!(out["properties"]["nested"]["additionalProperties"], json!(false));
+        assert_eq!(
+            out["properties"]["nested"]["required"],
+            json!(["flag", "items"])
+        );
+        assert_eq!(
+            out["properties"]["nested"]["properties"]["flag"]["type"],
+            json!(["boolean", "null"])
+        );
+        assert_eq!(
+            out["properties"]["nested"]["properties"]["items"]["type"],
+            json!(["array", "null"])
+        );
+        assert_eq!(
+            out["properties"]["nested"]["properties"]["items"]["items"]["additionalProperties"],
+            json!(false)
+        );
+        assert_eq!(
+            out["properties"]["nested"]["properties"]["items"]["items"]["required"],
+            json!(["name"])
+        );
+        assert_eq!(
+            out["properties"]["nested"]["properties"]["items"]["items"]["properties"]["name"]["type"],
+            json!(["string", "null"])
+        );
+    }
+
+    #[test]
+    fn build_openai_payload_forwards_strict_tools_flag() {
+        let specs = vec![ToolSpec {
+            name: "read_file".to_string(),
+            description: "Read a file".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "offset": { "type": "integer" }
+                },
+                "required": ["path"]
+            }),
+        }];
+
+        let non_strict_req = LLMRequest {
+            tools: specs.clone(),
+            strict_tools: false,
+            ..Default::default()
+        };
+        let non_strict = build_openai_payload(&non_strict_req, false, "any");
+        assert!(non_strict["tools"][0]["function"].get("strict").is_none());
+        assert_eq!(
+            non_strict["tools"][0]["function"]["parameters"],
+            specs[0].parameters
+        );
+
+        let strict_req = LLMRequest {
+            tools: specs,
+            strict_tools: true,
+            ..Default::default()
+        };
+        let strict = build_openai_payload(&strict_req, false, "required");
+        assert_eq!(strict["tools"][0]["function"]["strict"], json!(true));
+        assert_eq!(
+            strict["tools"][0]["function"]["parameters"]["additionalProperties"],
+            json!(false)
+        );
+        assert_eq!(
+            strict["tools"][0]["function"]["parameters"]["required"],
+            json!(["offset", "path"])
+        );
+        assert_eq!(
+            strict["tools"][0]["function"]["parameters"]["properties"]["offset"]["type"],
+            json!(["integer", "null"])
+        );
     }
 
     #[test]
@@ -2157,5 +2971,797 @@ mod tests {
             let resp = provider.chat(req).await.unwrap();
             assert_eq!(resp.content, "single json");
         }
+
+        #[tokio::test]
+        async fn ollama_chat_and_stream_send_object_arguments_and_extra_headers() {
+            use wiremock::matchers::{body_partial_json, header};
+
+            let req = LLMRequest {
+                messages: vec![
+                    Message::new("user", "read Cargo.toml"),
+                    Message::assistant_tool_calls(
+                        "",
+                        vec![
+                            ToolCall {
+                                id: "call_obj".into(),
+                                name: "read_file".into(),
+                                arguments: json!({"path": "Cargo.toml"}),
+                                parse_error: None,
+                            },
+                            ToolCall {
+                                id: "call_str".into(),
+                                name: "grep".into(),
+                                arguments: Value::String(r#"{"pattern":"fn"}"#.into()),
+                                parse_error: None,
+                            },
+                            ToolCall {
+                                id: "call_bad".into(),
+                                name: "list_files".into(),
+                                arguments: json!(["not", "an", "object"]),
+                                parse_error: None,
+                            },
+                        ],
+                    ),
+                    Message::tool_result("call_obj", "read_file", "[package]"),
+                ],
+                ..Default::default()
+            };
+
+            let expected_messages = json!({
+                "messages": [
+                    { "role": "user", "content": "read Cargo.toml" },
+                    {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [
+                            {
+                                "id": "call_obj",
+                                "type": "function",
+                                "function": {
+                                    "name": "read_file",
+                                    "arguments": { "path": "Cargo.toml" }
+                                }
+                            },
+                            {
+                                "id": "call_str",
+                                "type": "function",
+                                "function": {
+                                    "name": "grep",
+                                    "arguments": { "pattern": "fn" }
+                                }
+                            },
+                            {
+                                "id": "call_bad",
+                                "type": "function",
+                                "function": {
+                                    "name": "list_files",
+                                    "arguments": {}
+                                }
+                            }
+                        ]
+                    },
+                    {
+                        "role": "tool",
+                        "name": "read_file",
+                        "tool_call_id": "call_obj",
+                        "content": "[package]"
+                    }
+                ]
+            });
+
+            // Non-streaming chat()
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(header("x-custom-ollama", "hello-ollama"))
+                .and(header("content-type", "application/json"))
+                .and(body_partial_json(expected_messages.clone()))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "model": "llama3",
+                    "message": { "role": "assistant", "content": "ok chat" },
+                    "done": true
+                })))
+                .expect(1)
+                .mount(&server)
+                .await;
+
+            let mut config = cfg(&server.uri(), Provider::Ollama);
+            config
+                .extra_headers
+                .push(("x-custom-ollama".into(), "hello-ollama".into()));
+            let provider = OllamaProvider {
+                client: Client::new(),
+                config: config.clone(),
+            };
+            let resp = provider.chat(req.clone()).await.unwrap();
+            assert_eq!(resp.content, "ok chat");
+
+            // Ensure Ollama didn't attach an Authorization header when forwarding extra_headers.
+            let received = server.received_requests().await.unwrap();
+            assert!(received[0].headers.get("authorization").is_none());
+
+            // Streaming chat_stream()
+            let stream_server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(header("x-custom-ollama", "hello-ollama"))
+                .and(header("content-type", "application/json"))
+                .and(body_partial_json(expected_messages))
+                .respond_with(
+                    ResponseTemplate::new(200).set_body_raw(
+                        b"{\"model\":\"llama3\",\"message\":{\"role\":\"assistant\",\"content\":\"ok stream\"},\"done\":true}\n"
+                            .to_vec(),
+                        "application/x-ndjson",
+                    ),
+                )
+                .expect(1)
+                .mount(&stream_server)
+                .await;
+
+            config.api_url = Some(stream_server.uri());
+            let stream_provider = OllamaProvider {
+                client: Client::new(),
+                config,
+            };
+            let mut sink = BufferSink::default();
+            let resp = stream_provider.chat_stream(req, &mut sink).await.unwrap();
+            assert_eq!(resp.content, "ok stream");
+            assert_eq!(sink.text, "ok stream");
+            let stream_received = stream_server.received_requests().await.unwrap();
+            assert!(stream_received[0].headers.get("authorization").is_none());
+        }
+
+        #[tokio::test]
+        async fn streaming_503_recovers_for_every_provider() {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+
+            for provider in [Provider::Mistral, Provider::Openai, Provider::Ollama] {
+                let server = MockServer::start().await;
+                let count = Arc::new(AtomicUsize::new(0));
+                let requests = count.clone();
+                Mock::given(method("POST"))
+                    .respond_with(move |_: &wiremock::Request| {
+                        if requests.fetch_add(1, Ordering::SeqCst) == 0 {
+                            ResponseTemplate::new(503).set_body_string("busy")
+                        } else if provider == Provider::Ollama {
+                            ResponseTemplate::new(200).set_body_raw(
+                                b"{\"model\":\"m\",\"message\":{\"role\":\"assistant\",\"content\":\"recovered\"},\"done\":true}\n"
+                                    .to_vec(),
+                                "application/x-ndjson",
+                            )
+                        } else {
+                            ResponseTemplate::new(200).set_body_raw(
+                                b"data: {\"model\":\"m\",\"choices\":[{\"delta\":{\"content\":\"recovered\"},\"finish_reason\":\"stop\"}]}\ndata: [DONE]\n"
+                                    .to_vec(),
+                                "text/event-stream",
+                            )
+                        }
+                    })
+                    .expect(2)
+                    .mount(&server)
+                    .await;
+
+                let client = create_provider(&cfg(&server.uri(), provider))
+                    .await
+                    .unwrap();
+                let mut sink = BufferSink::default();
+                let resp = client
+                    .chat_stream(LLMRequest::default(), &mut sink)
+                    .await
+                    .unwrap();
+                assert_eq!(resp.content, "recovered");
+                assert_eq!(sink.text, "recovered");
+                assert_eq!(count.load(Ordering::SeqCst), 2);
+            }
+        }
+
+        #[tokio::test]
+        async fn streaming_non_retryable_400_returns_typed_http_error_with_redaction_and_headers() {
+            for provider in [Provider::Mistral, Provider::Openai, Provider::Ollama] {
+                let server = MockServer::start().await;
+                Mock::given(method("POST"))
+                    .respond_with(
+                        ResponseTemplate::new(400)
+                            .insert_header("Retry-After", "5")
+                            .insert_header("retry-after-ms", "5000")
+                            .set_body_string("bad request echoing test-key"),
+                    )
+                    .expect(1)
+                    .mount(&server)
+                    .await;
+
+                let client = create_provider(&cfg(&server.uri(), provider))
+                    .await
+                    .unwrap();
+                let mut sink = BufferSink::default();
+                let error = client
+                    .chat_stream(LLMRequest::default(), &mut sink)
+                    .await
+                    .unwrap_err();
+                assert!(!is_retryable_error(&error));
+                assert!(sink.text.is_empty());
+                let Some(ProviderFailure::Http {
+                    status,
+                    retry_after,
+                    retry_after_ms,
+                    ..
+                }) = error.downcast_ref()
+                else {
+                    panic!("expected typed ProviderFailure::Http, got: {error}");
+                };
+                assert_eq!(*status, reqwest::StatusCode::BAD_REQUEST);
+                assert_eq!(retry_after.as_deref(), Some("5"));
+                assert_eq!(retry_after_ms.as_deref(), Some("5000"));
+                assert!(error.to_string().contains("<redacted>"));
+                assert!(!format!("{error:#?}").contains("test-key"));
+            }
+        }
+    }
+
+    #[derive(Default)]
+    struct RecordingSink {
+        events: Vec<String>,
+    }
+
+    impl TokenSink for RecordingSink {
+        fn on_text(&mut self, delta: &str) {
+            self.events.push(delta.to_string());
+        }
+    }
+
+    #[test]
+    fn decoders_stream_prose_incrementally_and_handle_partial_prefixes() {
+        // OpenAI SSE: leading whitespace waits, prose streams before finish().
+        let mut sse = OpenAiSseDecoder::default();
+        let mut sink = RecordingSink::default();
+        sse.push_chunk(
+            b"data: {\"choices\":[{\"delta\":{\"content\":\"  \\n\"}}]}\n",
+            &mut sink,
+        );
+        assert!(sink.events.is_empty());
+        sse.push_chunk(
+            b"data: {\"choices\":[{\"delta\":{\"content\":\"Hel\"}}]}\n",
+            &mut sink,
+        );
+        assert_eq!(sink.events, vec!["  \nHel"]);
+        sse.push_chunk(
+            b"data: {\"choices\":[{\"delta\":{\"content\":\"lo\"}}]}\n",
+            &mut sink,
+        );
+        assert_eq!(sink.events, vec!["  \nHel", "lo"]);
+        let resp = sse.finish(&mut sink);
+        assert_eq!(resp.content, "  \nHello");
+        assert_eq!(sink.events, vec!["  \nHel", "lo"]);
+
+        // Single backtick followed by inline code flushes before finish().
+        let mut sse = OpenAiSseDecoder::default();
+        let mut sink = RecordingSink::default();
+        sse.push_chunk(
+            b"data: {\"choices\":[{\"delta\":{\"content\":\"`\"}}]}\n",
+            &mut sink,
+        );
+        assert!(sink.events.is_empty());
+        sse.push_chunk(
+            b"data: {\"choices\":[{\"delta\":{\"content\":\"code`\"}}]}\n",
+            &mut sink,
+        );
+        assert_eq!(sink.events, vec!["`code`"]);
+        let _ = sse.finish(&mut sink);
+
+        // Ollama NDJSON streams prose before finish().
+        let mut ollama = OllamaNdjsonDecoder::default();
+        let mut sink = RecordingSink::default();
+        ollama.push_chunk(
+            b"{\"model\":\"llama3\",\"message\":{\"content\":\"Hi\"},\"done\":false}\n",
+            &mut sink,
+        );
+        assert_eq!(sink.events, vec!["Hi"]);
+        ollama.push_chunk(
+            b"{\"model\":\"llama3\",\"message\":{\"content\":\"!\"},\"done\":true}\n",
+            &mut sink,
+        );
+        assert_eq!(sink.events, vec!["Hi", "!"]);
+        let _ = ollama.finish(&mut sink);
+
+        // Ordinary text starting with '[' flushes on finish() when no tool call is extracted.
+        let mut sse = OpenAiSseDecoder::default();
+        let mut sink = RecordingSink::default();
+        sse.push_chunk(
+            b"data: {\"choices\":[{\"delta\":{\"content\":\"[Note] ok\"}}]}\n",
+            &mut sink,
+        );
+        assert!(sink.events.is_empty());
+        let resp = sse.finish(&mut sink);
+        assert!(resp.tool_calls.is_empty());
+        assert_eq!(sink.events, vec!["[Note] ok"]);
+    }
+
+    #[test]
+    fn decoders_suppress_fallback_tool_call_json_from_sink() {
+        let cases = [
+            vec![r#"[TOOL_CALLS][{"name":"read_file","arguments":{"path":"a.rs"}}]"#],
+            vec![r#"{"name":"read_file","#, r#""arguments":{"path":"a.rs"}}"#],
+            vec![
+                "`",
+                "`",
+                "`json\n",
+                r#"{"name":"read_file","arguments":{"path":"a.rs"}}"#,
+                "\n```",
+            ],
+        ];
+
+        for deltas in cases {
+            // OpenAI SSE
+            let mut sse = OpenAiSseDecoder::default();
+            let mut sse_sink = RecordingSink::default();
+            for d in &deltas {
+                let line = format!(
+                    "data: {}\n",
+                    json!({"choices": [{"delta": {"content": d}}]})
+                );
+                sse.push_chunk(line.as_bytes(), &mut sse_sink);
+                assert!(sse_sink.events.is_empty());
+            }
+            let sse_resp = sse.finish(&mut sse_sink);
+            assert_eq!(sse_resp.tool_calls.len(), 1);
+            assert_eq!(sse_resp.tool_calls[0].name, "read_file");
+            assert!(sse_sink.events.is_empty());
+
+            // Ollama NDJSON
+            let mut ollama = OllamaNdjsonDecoder::default();
+            let mut ollama_sink = RecordingSink::default();
+            for d in &deltas {
+                let line = format!(
+                    "{}\n",
+                    json!({"model": "llama3", "message": {"content": d}, "done": false})
+                );
+                ollama.push_chunk(line.as_bytes(), &mut ollama_sink);
+                assert!(ollama_sink.events.is_empty());
+            }
+            let ollama_resp = ollama.finish(&mut ollama_sink);
+            assert_eq!(ollama_resp.tool_calls.len(), 1);
+            assert_eq!(ollama_resp.tool_calls[0].name, "read_file");
+            assert!(ollama_sink.events.is_empty());
+        }
+    }
+
+    #[test]
+    fn malformed_tool_arguments_record_parse_error() {
+        // finalize_tool_accum: invalid JSON, non-object JSON, and empty/whitespace.
+        let mut accum = Vec::new();
+        accumulate_tool_call_deltas(
+            &[
+                json!({"index": 0, "id": "c1", "function": {"name": "read_file", "arguments": "{bad"}}),
+                json!({"index": 1, "id": "c2", "function": {"name": "grep", "arguments": "[\"x\"]"}}),
+                json!({"index": 2, "id": "c3", "function": {"name": "git_status", "arguments": "   "}}),
+                json!({"index": 3, "id": "c4", "function": {"name": "git_status", "arguments": "null"}}),
+            ],
+            &mut accum,
+        );
+        let calls = finalize_tool_accum(accum);
+        assert_eq!(calls.len(), 4);
+        assert!(calls[0].parse_error.is_some());
+        assert_eq!(calls[0].arguments, json!({}));
+        assert!(calls[1].parse_error.as_deref().unwrap().contains("array"));
+        assert_eq!(calls[2].parse_error, None);
+        assert_eq!(calls[2].arguments, json!({}));
+        assert!(calls[3].parse_error.as_deref().unwrap().contains("null"));
+
+        // parse_openai_tool_calls: invalid string, non-object JSON value, and absent/null.
+        let message = json!({
+            "tool_calls": [
+                { "id": "p1", "function": { "name": "read_file", "arguments": "{oops" } },
+                { "id": "p2", "function": { "name": "grep", "arguments": [1, 2] } },
+                { "id": "p3", "function": { "name": "git_status", "arguments": null } },
+                { "id": "p4", "function": { "name": "git_status" } },
+            ]
+        });
+        let parsed = parse_openai_tool_calls(message.as_object().unwrap());
+        assert_eq!(parsed.len(), 4);
+        assert!(parsed[0].parse_error.is_some());
+        assert!(parsed[1].parse_error.as_deref().unwrap().contains("array"));
+        assert_eq!(parsed[2].parse_error, None);
+        assert_eq!(parsed[3].parse_error, None);
+    }
+
+    #[test]
+    fn accumulate_tool_call_deltas_handles_missing_index_and_bounds() {
+        let mut accum = Vec::new();
+        // Two calls without index in the same chunk must not clobber slot 0.
+        accumulate_tool_call_deltas(
+            &[
+                json!({"id": "c1", "function": {"name": "read_file", "arguments": "{\"path\":"}}),
+                json!({"id": "c2", "function": {"name": "grep", "arguments": "{\"pattern\":"}}),
+            ],
+            &mut accum,
+        );
+        // Continuation without index or id appends to the last slot (slot 1).
+        accumulate_tool_call_deltas(
+            &[json!({"function": {"arguments": "\"fn\"}"}})],
+            &mut accum,
+        );
+        // Out-of-range index must be ignored.
+        accumulate_tool_call_deltas(
+            &[
+                json!({"index": 256, "id": "bad", "function": {"name": "bash", "arguments": "{}"}}),
+                json!({"index": 99999, "id": "bad2", "function": {"name": "bash", "arguments": "{}"}}),
+            ],
+            &mut accum,
+        );
+
+        let calls = finalize_tool_accum(accum);
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].id, "c1");
+        assert_eq!(calls[0].name, "read_file");
+        assert!(calls[0].parse_error.is_some());
+        assert_eq!(calls[1].id, "c2");
+        assert_eq!(calls[1].name, "grep");
+        assert_eq!(calls[1].arguments["pattern"], "fn");
+        assert_eq!(calls[1].parse_error, None);
+    }
+
+    #[test]
+    fn fallback_scans_multiple_fences_and_prose_brackets() {
+        // Non-json fence + non-tool-call json fence + uppercase JSON fence.
+        let text = concat!(
+            "```rust\nfn main() {}\n```\n",
+            "```json\n{\"name\": \"my-app\", \"version\": \"1.0.0\"}\n```\n",
+            "```JSON\n{\"name\": \"read_file\", \"arguments\": {\"path\": \"src/main.rs\"}}\n```",
+        );
+        let calls = extract_tool_calls_from_text(text);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "read_file");
+        assert_eq!(calls[0].arguments["path"], "src/main.rs");
+
+        // Bare fence works too.
+        let bare_fence = "```\n{\"name\": \"list_files\", \"arguments\": {\"path\": \".\"}}\n```";
+        let calls = extract_tool_calls_from_text(bare_fence);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "list_files");
+
+        // Prose bracket before a bare JSON object must not mask the tool call.
+        let bracketed =
+            "Checking [src/main.rs] now: {\"name\": \"read_file\", \"arguments\": {\"path\": \"src/main.rs\"}}";
+        let calls = extract_tool_calls_from_text(bracketed);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "read_file");
+        assert_eq!(calls[0].arguments["path"], "src/main.rs");
+
+        // Prose bracket before a JSON array tool call with [TOOL_CALLS] marker.
+        let bracketed_array =
+            "Note [a] [TOOL_CALLS] [{\"name\": \"git_status\"}]";
+        let calls = extract_tool_calls_from_text(bracketed_array);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "git_status");
+    }
+
+    #[test]
+    fn truncate_string_handles_small_max_len() {
+        assert_eq!(truncate_string("abcdef", 0), "");
+        assert_eq!(truncate_string("abcdef", 1), "a");
+        assert_eq!(truncate_string("abcdef", 2), "ab");
+        assert_eq!(truncate_string("abcdef", 3), "abc");
+        assert_eq!(truncate_string("abc", 3), "abc");
+        assert_eq!(truncate_string("abcdef", 4), "a...");
+        assert_eq!(truncate_string("ab", 5), "ab");
+    }
+
+    #[test]
+    fn parse_openai_usage_extracts_cached_and_reasoning_tokens() {
+        let standard = json!({
+            "usage": {
+                "prompt_tokens": 1000,
+                "completion_tokens": 250,
+                "total_tokens": 1250,
+                "prompt_tokens_details": { "cached_tokens": 600 },
+                "completion_tokens_details": { "reasoning_tokens": 80 }
+            }
+        });
+        let u = parse_openai_usage(&standard).unwrap();
+        assert_eq!(u.prompt_tokens, 1000);
+        assert_eq!(u.completion_tokens, 250);
+        assert_eq!(u.total_tokens, 1250);
+        assert_eq!(u.cached_tokens, 600);
+        assert_eq!(u.reasoning_tokens, 80);
+
+        let fallback = json!({
+            "usage": {
+                "prompt_tokens": 500,
+                "completion_tokens": 100,
+                "total_tokens": 600,
+                "prompt_cache_hit_tokens": 320
+            }
+        });
+        let u = parse_openai_usage(&fallback).unwrap();
+        assert_eq!(u.cached_tokens, 320);
+        assert_eq!(u.reasoning_tokens, 0);
+
+        let plain = json!({
+            "usage": {
+                "prompt_tokens": 10,
+                "completion_tokens": 5,
+                "total_tokens": 15
+            }
+        });
+        let u = parse_openai_usage(&plain).unwrap();
+        assert_eq!(u.cached_tokens, 0);
+        assert_eq!(u.reasoning_tokens, 0);
+    }
+
+    #[test]
+    fn non_streaming_reasoning_is_isolated_from_content() {
+        let req = LLMRequest::default();
+
+        let mistral_json = json!({
+            "model": "mistral-reasoner",
+            "choices": [{
+                "finish_reason": "stop",
+                "message": { "content": "answer", "reasoning_content": "step 1" }
+            }]
+        });
+        let resp = parse_mistral_response(&mistral_json, &req).unwrap();
+        assert_eq!(resp.content, "answer");
+        assert_eq!(resp.reasoning.as_deref(), Some("step 1"));
+
+        let openai_json = json!({
+            "model": "o3",
+            "choices": [{
+                "finish_reason": "stop",
+                "message": { "content": "done", "reasoning": "thinking hard" }
+            }]
+        });
+        let resp = parse_openai_response(&openai_json, &req).unwrap();
+        assert_eq!(resp.content, "done");
+        assert_eq!(resp.reasoning.as_deref(), Some("thinking hard"));
+
+        let ollama_json = json!({
+            "model": "qwen3",
+            "done": true,
+            "message": { "content": "ok", "thinking": "hmm" }
+        });
+        let resp = parse_ollama_response(&ollama_json, &req).unwrap();
+        assert_eq!(resp.content, "ok");
+        assert_eq!(resp.reasoning.as_deref(), Some("hmm"));
+
+        let empty_json = json!({
+            "model": "o3",
+            "choices": [{
+                "finish_reason": "stop",
+                "message": { "content": "plain", "reasoning_content": "" }
+            }]
+        });
+        let resp = parse_openai_response(&empty_json, &req).unwrap();
+        assert_eq!(resp.content, "plain");
+        assert!(resp.reasoning.is_none());
+    }
+
+    #[test]
+    fn streaming_reasoning_is_isolated_from_content_and_sink() {
+        let mut sink = crate::llm::BufferSink::default();
+        let mut decoder = OpenAiSseDecoder::default();
+        let sse = concat!(
+            "data: {\"model\":\"r1\",\"choices\":[{\"delta\":{\"reasoning_content\":\"first \"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"reasoning\":\"second\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"hello \"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"world\"},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        decoder.push_chunk(sse.as_bytes(), &mut sink);
+        let resp = decoder.finish(&mut sink);
+        assert_eq!(resp.reasoning.as_deref(), Some("first second"));
+        assert_eq!(resp.content, "hello world");
+        assert_eq!(sink.text, "hello world");
+        assert!(!sink.text.contains("first"));
+        assert!(!sink.text.contains("second"));
+
+        let mut osink = crate::llm::BufferSink::default();
+        let mut odecoder = OllamaNdjsonDecoder::default();
+        let ndjson = concat!(
+            "{\"model\":\"qwen3\",\"message\":{\"thinking\":\"plan \"}}\n",
+            "{\"message\":{\"thinking\":\"more\"}}\n",
+            "{\"message\":{\"content\":\"final\"},\"done\":true}\n"
+        );
+        odecoder.push_chunk(ndjson.as_bytes(), &mut osink);
+        let oresp = odecoder.finish(&mut osink);
+        assert_eq!(oresp.reasoning.as_deref(), Some("plan more"));
+        assert_eq!(oresp.content, "final");
+        assert_eq!(osink.text, "final");
+        assert!(!osink.text.contains("plan"));
+        assert!(!osink.text.contains("more"));
+    }
+
+    #[test]
+    fn parse_retry_after_delay_handles_ms_seconds_http_dates_invalid_and_clamping() {
+        // Epoch reference: Wed, 21 Oct 2015 07:28:00 GMT == 1445412480
+        let now = UNIX_EPOCH + Duration::from_secs(1_445_412_480);
+
+        // retry-after-ms (integer and float, wins over retry-after)
+        assert_eq!(
+            parse_retry_after_delay(Some("1500"), Some("9"), now),
+            Some(Duration::from_millis(1500))
+        );
+        assert_eq!(
+            parse_retry_after_delay(Some("250.5"), None, now),
+            Some(Duration::from_secs_f64(0.2505))
+        );
+        assert_eq!(
+            parse_retry_after_delay(Some("60000"), None, now),
+            Some(MAX_RETRY_DELAY)
+        );
+        // Invalid retry-after-ms falls through to retry-after.
+        assert_eq!(
+            parse_retry_after_delay(Some("not-a-number"), Some("2"), now),
+            Some(Duration::from_secs(2))
+        );
+
+        // Numeric retry-after (int, float, clamping)
+        assert_eq!(
+            parse_retry_after_delay(None, Some("3"), now),
+            Some(Duration::from_secs(3))
+        );
+        assert_eq!(
+            parse_retry_after_delay(None, Some("1.25"), now),
+            Some(Duration::from_millis(1250))
+        );
+        assert_eq!(
+            parse_retry_after_delay(None, Some("120"), now),
+            Some(MAX_RETRY_DELAY)
+        );
+
+        // HTTP-date: future within cap, future beyond cap, past.
+        assert_eq!(
+            parse_retry_after_delay(None, Some("Wed, 21 Oct 2015 07:28:05 GMT"), now),
+            Some(Duration::from_secs(5))
+        );
+        assert_eq!(
+            parse_retry_after_delay(None, Some("Wed, 21 Oct 2015 07:29:00 GMT"), now),
+            Some(MAX_RETRY_DELAY)
+        );
+        assert_eq!(
+            parse_retry_after_delay(None, Some("Wed, 21 Oct 2015 07:27:00 GMT"), now),
+            Some(Duration::ZERO)
+        );
+        // Epoch + 1 day and leap-day check
+        assert_eq!(
+            parse_retry_after_delay(
+                None,
+                Some("Fri, 02 Jan 1970 00:00:04 GMT"),
+                UNIX_EPOCH + Duration::from_secs(86_400),
+            ),
+            Some(Duration::from_secs(4))
+        );
+        assert!(parse_http_date("Tue, 29 Feb 2000 12:00:00 GMT").is_some());
+        assert!(parse_http_date("Mon, 29 Feb 1900 12:00:00 GMT").is_none());
+
+        // Invalid values
+        for bad in ["-1", "NaN", "inf", "", "   ", "Wed, 32 Oct 2015 07:28:00 GMT", "Wed, 21 Oct 2015 07:28:00 UTC"] {
+            assert_eq!(
+                parse_retry_after_delay(None, Some(bad), now),
+                None,
+                "expected {bad:?} to be rejected"
+            );
+        }
+        assert_eq!(parse_retry_after_delay(Some("-5"), None, now), None);
+        assert_eq!(parse_retry_after_delay(None, None, now), None);
+    }
+
+    #[test]
+    fn compute_retry_delay_applies_jitter_server_floor_and_deadline_cutoff() {
+        let now = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let transport_err = anyhow::Error::new(ProviderFailure::Transport {
+            kind: TransportKind::Connect,
+            message: "connect failed".into(),
+        });
+
+        // Base backoff attempt 1 = 250ms ±25% => [187.5ms, 312.5ms]
+        let low = compute_retry_delay(1, &transport_err, 0.0, Duration::from_secs(10), now).unwrap();
+        let high =
+            compute_retry_delay(1, &transport_err, 0.999, Duration::from_secs(10), now).unwrap();
+        assert!(low >= Duration::from_micros(187_500) && low <= Duration::from_micros(188_000));
+        assert!(high > Duration::from_millis(310) && high <= Duration::from_micros(312_500));
+
+        // Attempt 2 doubles base to 500ms ±25%.
+        let attempt2_low =
+            compute_retry_delay(2, &transport_err, 0.0, Duration::from_secs(10), now).unwrap();
+        assert_eq!(attempt2_low, Duration::from_millis(375));
+
+        // Server Retry-After acts as a floor with up to 100ms jitter.
+        let http_err = anyhow::Error::new(ProviderFailure::Http {
+            status: reqwest::StatusCode::TOO_MANY_REQUESTS,
+            retry_after: Some("2".into()),
+            retry_after_ms: None,
+            message: "rate limited".into(),
+        });
+        let floor_low = compute_retry_delay(1, &http_err, 0.0, Duration::from_secs(10), now).unwrap();
+        let floor_high =
+            compute_retry_delay(1, &http_err, 1.0, Duration::from_secs(10), now).unwrap();
+        assert_eq!(floor_low, Duration::from_secs(2));
+        assert_eq!(floor_high, Duration::from_millis(2100));
+
+        // Retry-After exceeding MAX_RETRY_DELAY is clamped to 30s even with jitter.
+        let huge_http_err = anyhow::Error::new(ProviderFailure::Http {
+            status: reqwest::StatusCode::SERVICE_UNAVAILABLE,
+            retry_after: Some("999".into()),
+            retry_after_ms: None,
+            message: "down".into(),
+        });
+        assert_eq!(
+            compute_retry_delay(1, &huge_http_err, 0.99, Duration::from_secs(60), now),
+            Some(MAX_RETRY_DELAY)
+        );
+
+        // Exceeding remaining deadline returns None.
+        assert_eq!(
+            compute_retry_delay(1, &http_err, 0.0, Duration::from_millis(1999), now),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn with_retry_aborts_immediately_on_cancel_token() {
+        let token = CancelToken::new();
+        let cancel_clone = token.clone();
+        let err_template = || {
+            anyhow::Error::new(ProviderFailure::Http {
+                status: reqwest::StatusCode::SERVICE_UNAVAILABLE,
+                retry_after: Some("10".into()),
+                retry_after_ms: None,
+                message: "busy".into(),
+            })
+        };
+
+        let task = tokio::spawn(async move {
+            with_retry(
+                || async { Err::<(), _>(err_template()) },
+                3,
+                Duration::from_secs(30),
+                Some(&cancel_clone),
+                None,
+            )
+            .await
+        });
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let start = tokio::time::Instant::now();
+        token.cancel();
+        let err = task.await.unwrap().unwrap_err();
+        assert!(start.elapsed() < Duration::from_secs(1));
+        assert!(err.to_string().contains("Cancelled"), "got: {err}");
+    }
+
+    #[tokio::test]
+    async fn large_retry_after_exceeding_deadline_stops_retrying_immediately() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(
+                ResponseTemplate::new(503)
+                    .insert_header("Retry-After", "15")
+                    .set_body_string("overloaded"),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        // timeout = 1 => retry_deadline = 10s, which is below Retry-After: 15.
+        let config = crate::config::Config {
+            provider: Provider::Mistral,
+            api_url: Some(server.uri()),
+            api_key: Some("test-key".into()),
+            timeout: 1,
+            ..Default::default()
+        };
+        let client = create_provider(&config).await.unwrap();
+        let start = tokio::time::Instant::now();
+        let err = client.chat(LLMRequest::default()).await.unwrap_err();
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "should stop immediately instead of sleeping past deadline"
+        );
+        let Some(ProviderFailure::Http { status, retry_after, .. }) = err.downcast_ref() else {
+            panic!("expected ProviderFailure::Http, got: {err}");
+        };
+        assert_eq!(*status, reqwest::StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(retry_after.as_deref(), Some("15"));
     }
 }

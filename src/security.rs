@@ -53,6 +53,7 @@ pub fn redact(text: &str, explicit_key: Option<&str>) -> String {
         "MISTRAL_API_KEY",
         "OPENAI_API_KEY",
         "OPENROUTER_API_KEY",
+        "TYPESAFE_API_KEY",
     ] {
         if let Ok(key) = std::env::var(name) {
             if !key.is_empty() && !secrets.iter().any(|known| known == &key) {
@@ -143,17 +144,75 @@ fn is_secret_name(path: &Path) -> bool {
     };
     let name = name.to_ascii_lowercase();
 
-    if name == "key" || name.starts_with("key.") {
-        return true;
-    }
-
     if name.ends_with(".example") || name.ends_with(".sample") {
         return false;
     }
-    name == ".env"
-        || name == ".envrc"
-        || name.starts_with(".env.")
+
+    if name == "key" {
+        return !std::fs::symlink_metadata(path)
+            .map(|m| m.is_dir())
+            .unwrap_or(false);
+    }
+
+    if let Some(suffix) = name.strip_prefix("key.") {
+        const SECRET_KEY_SUFFIXES: &[&str] = &[
+            "mistral",
+            "openai",
+            "openrouter",
+            "ollama",
+            "anthropic",
+            "claude",
+            "gemini",
+            "google",
+            "deepseek",
+            "groq",
+            "cohere",
+            "xai",
+            "together",
+            "fireworks",
+            "perplexity",
+            "huggingface",
+            "hf",
+            "azure",
+            "aws",
+            "gcp",
+            "api",
+            "secret",
+            "token",
+            "local",
+            "prod",
+            "production",
+            "dev",
+            "staging",
+            "env",
+            "priv",
+            "private",
+            "pem",
+            "key",
+            "p12",
+            "pfx",
+            "jks",
+        ];
+        if SECRET_KEY_SUFFIXES.contains(&suffix) {
+            return true;
+        }
+    }
+
+    matches!(
+        name.as_str(),
+        ".env"
+            | ".envrc"
+            | ".netrc"
+            | ".npmrc"
+            | ".pypirc"
+            | "id_rsa"
+            | "id_ed25519"
+            | "id_ecdsa"
+            | "id_dsa"
+    ) || name.starts_with(".env.")
         || name.starts_with(".env-")
+        || name.ends_with(".pem")
+        || name.ends_with(".key")
 }
 
 #[cfg(test)]
@@ -170,6 +229,21 @@ mod tests {
         );
         assert!(!rendered.contains("dummy-secret-value"));
         assert!(rendered.contains("12345678901234567890"));
+    }
+
+    #[test]
+    fn redacts_typesafe_api_key_from_env() {
+        static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = ENV_LOCK.lock().unwrap();
+        let prev = std::env::var_os("TYPESAFE_API_KEY");
+        let secret = "ts-dummy-test-key-987654";
+        std::env::set_var("TYPESAFE_API_KEY", secret);
+        let rendered = redact(&format!("Authorization: Bearer {secret}"), None);
+        match prev {
+            Some(val) => std::env::set_var("TYPESAFE_API_KEY", val),
+            None => std::env::remove_var("TYPESAFE_API_KEY"),
+        }
+        assert_eq!(rendered, "Authorization: Bearer <redacted>");
     }
 
     #[test]
@@ -191,6 +265,12 @@ mod tests {
         for name in [
             "key",
             "key.mistral",
+            "key.openai",
+            "key.openrouter",
+            "server.key",
+            "cert.pem",
+            "id_rsa",
+            ".netrc",
             ".env",
             ".envrc",
             ".env.local",
@@ -199,6 +279,17 @@ mod tests {
             assert!(is_secret_path(Path::new(name)), "{name}");
         }
         for name in [
+            "src/key.rs",
+            "key.py",
+            "key.ts",
+            "key.js",
+            "key.c",
+            "key.h",
+            "key.go",
+            "key.md",
+            "key.json",
+            "key.toml",
+            "key.yaml",
             ".env.example",
             ".env.sample",
             ".env.production.example",
@@ -206,6 +297,40 @@ mod tests {
         ] {
             assert!(!is_secret_path(Path::new(name)), "{name}");
         }
+    }
+
+    #[test]
+    fn allows_real_key_directory_and_blocks_key_file() {
+        let dir = std::env::temp_dir().join(format!("cricket-security-keydir-{}", std::process::id()));
+        let key_dir = dir.join("src").join("key");
+        std::fs::create_dir_all(&key_dir).unwrap();
+        assert!(!is_secret_path(&key_dir));
+        assert!(!is_secret_path(&dir.join("src").join("key/")));
+
+        let key_file = dir.join("key");
+        std::fs::write(&key_file, "dummy").unwrap();
+        assert!(is_secret_path(&key_file));
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn blocks_symlink_to_key_file() {
+        let dir = std::env::temp_dir().join(format!("cricket-security-keylink-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("key");
+        let alias = dir.join("public.txt");
+        let named_key_link = dir.join("sub").join("key");
+        let ordinary_file = dir.join("ordinary.txt");
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(&target, "dummy").unwrap();
+        std::fs::write(&ordinary_file, "dummy").unwrap();
+        symlink(&target, &alias).unwrap();
+        symlink(&ordinary_file, &named_key_link).unwrap();
+        assert!(is_secret_path(&alias));
+        assert!(is_secret_path(&named_key_link));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[cfg(unix)]

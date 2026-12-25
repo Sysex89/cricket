@@ -4,9 +4,11 @@
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import datetime as dt
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -135,14 +137,16 @@ def last_receipt(output: str) -> dict[str, Any] | None:
     return None
 
 
-def run_task(task_file: Path, repo_root: Path, agent: str, transcript_dir: Path) -> dict[str, Any]:
+def run_task(task_file: Path, repo_root: Path, agent: str, transcript_dir: Path,
+             trial: int | None = None) -> dict[str, Any]:
     task = json.loads(task_file.read_text(encoding="utf-8"))
     task_id = str(task.get("id", task_file.stem))
     task_name = str(task.get("name", task_id))
     timeout = int(task.get("timeout_seconds", 300))
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,79}", task_id) or task_id in {".", ".."}:
         raise ValueError(f"unsafe task id: {task_id!r}")
-    transcript_path = transcript_dir / f"{task_id}_{task_file.stem}.log"
+    trial_suffix = f"_t{trial}" if trial is not None else ""
+    transcript_path = transcript_dir / f"{task_id}_{task_file.stem}{trial_suffix}.log"
     grader_results: list[dict[str, Any]] = []
     setup_exit: int | None = None
     cleanup_exit: int | None = None
@@ -159,7 +163,10 @@ def run_task(task_file: Path, repo_root: Path, agent: str, transcript_dir: Path)
         grader_env = grader_environment(workspace, grader_home)
         copy_workspace(repo_root, workspace, grader_env)
         agent_env = agent_environment(workspace, cricket_home)
-        transcript: list[str] = [f"task: {task_id} ({task_name})"]
+        transcript_header = f"task: {task_id} ({task_name})"
+        if trial is not None:
+            transcript_header += f" [trial {trial}]"
+        transcript: list[str] = [transcript_header]
 
         trusted_graders = grader_snapshot(workspace)
         setup = task.get("setup") or ""
@@ -248,9 +255,122 @@ def run_task(task_file: Path, repo_root: Path, agent: str, transcript_dir: Path)
                                                        "completion_tokens", "duration_ms")}
         summary["verified"] = receipt.get("verified")
         summary["checks"] = len(receipt.get("checks") or [])
-    return {"task": task_id, "name": task_name, "passed": passed, "agent_exit": agent_exit,
-            "setup_exit": setup_exit, "cleanup_exit": cleanup_exit, "graders": grader_results,
-            "receipt": summary, "details": "; ".join(messages), "transcript": str(transcript_path)}
+    result: dict[str, Any] = {
+        "task": task_id, "name": task_name, "passed": passed, "agent_exit": agent_exit,
+        "setup_exit": setup_exit, "cleanup_exit": cleanup_exit, "graders": grader_results,
+        "receipt": summary, "details": "; ".join(messages), "transcript": str(transcript_path),
+    }
+    if trial is not None:
+        result["trial"] = trial
+    return result
+
+
+def compute_summary(results: list[dict[str, Any]], trials: int) -> dict[str, Any]:
+    """Compute per-task pass@1/pass@k and aggregate metrics across eval results."""
+    if trials < 1:
+        raise ValueError(f"trials must be >= 1 (got {trials})")
+    grouped: dict[str, list[dict[str, Any]]] = {}
+    for item in results:
+        task_id = str(item.get("task", ""))
+        grouped.setdefault(task_id, []).append(item)
+
+    tasks_summary: dict[str, dict[str, Any]] = {}
+    for task_id, task_results in grouped.items():
+        n = len(task_results)
+        c = sum(1 for item in task_results if item.get("passed"))
+        pass_at_1 = c / n if n else 0.0
+        if trials == 1:
+            pass_at_k = 1.0 if c > 0 else 0.0
+        elif n >= trials:
+            pass_at_k = 1.0 - math.comb(n - c, trials) / math.comb(n, trials)
+        else:
+            pass_at_k = 1.0 if c > 0 else 0.0
+        tasks_summary[task_id] = {
+            "passed_count": c,
+            "total_trials": n,
+            "pass_at_1": pass_at_1,
+            "pass_at_k": pass_at_k,
+        }
+
+    total_tool_calls = 0
+    total_prompt_tokens = 0
+    total_completion_tokens = 0
+    total_duration_ms = 0
+    for item in results:
+        receipt = item.get("receipt")
+        if isinstance(receipt, dict):
+            total_tool_calls += int(receipt.get("tool_calls") or 0)
+            total_prompt_tokens += int(receipt.get("prompt_tokens") or 0)
+            total_completion_tokens += int(receipt.get("completion_tokens") or 0)
+            total_duration_ms += int(receipt.get("duration_ms") or 0)
+
+    total_runs = len(results)
+    passed_runs = sum(1 for item in results if item.get("passed"))
+    num_tasks = len(tasks_summary)
+    return {
+        "trials": trials,
+        "tasks": tasks_summary,
+        "total_runs": total_runs,
+        "passed_runs": passed_runs,
+        "pass_rate": (passed_runs / total_runs) if total_runs else 0.0,
+        "mean_pass_at_1": (sum(t["pass_at_1"] for t in tasks_summary.values()) / num_tasks) if num_tasks else 0.0,
+        "mean_pass_at_k": (sum(t["pass_at_k"] for t in tasks_summary.values()) / num_tasks) if num_tasks else 0.0,
+        "total_tool_calls": total_tool_calls,
+        "total_prompt_tokens": total_prompt_tokens,
+        "total_completion_tokens": total_completion_tokens,
+        "total_duration_ms": total_duration_ms,
+    }
+
+
+def format_summary_table(summary: dict[str, Any]) -> str:
+    """Format an aggregate eval summary as a compact plain-text table."""
+    trials = int(summary["trials"])
+    tasks = summary["tasks"]
+    total_runs = int(summary["total_runs"])
+    passed_runs = int(summary["passed_runs"])
+    total_ratio = f"{passed_runs}/{total_runs}"
+    task_width = max([len("Task"), len("Total"), *(len(task_id) for task_id in tasks)], default=4)
+    passed_width = max(
+        [len("Passed"), len(total_ratio),
+         *(len(f"{stats['passed_count']}/{stats['total_trials']}") for stats in tasks.values())],
+        default=6,
+    )
+    show_k = trials > 1
+    k_header = f"pass@{trials}"
+    k_width = max(7, len(k_header))
+
+    lines = [f"Eval summary (k={trials}):"]
+    if show_k:
+        lines.append(f"{'Task':<{task_width}}  {'Passed':>{passed_width}}  {'pass@1':>7}  {k_header:>{k_width}}")
+        rule = f"{'-' * task_width}  {'-' * passed_width}  {'-' * 7}  {'-' * k_width}"
+    else:
+        lines.append(f"{'Task':<{task_width}}  {'Passed':>{passed_width}}  {'pass@1':>7}")
+        rule = f"{'-' * task_width}  {'-' * passed_width}  {'-' * 7}"
+    lines.append(rule)
+    for task_id, stats in tasks.items():
+        ratio = f"{stats['passed_count']}/{stats['total_trials']}"
+        if show_k:
+            lines.append(
+                f"{task_id:<{task_width}}  {ratio:>{passed_width}}  "
+                f"{stats['pass_at_1']:>7.2f}  {stats['pass_at_k']:>{k_width}.2f}"
+            )
+        else:
+            lines.append(f"{task_id:<{task_width}}  {ratio:>{passed_width}}  {stats['pass_at_1']:>7.2f}")
+    lines.append(rule)
+    if show_k:
+        lines.append(
+            f"{'Total':<{task_width}}  {total_ratio:>{passed_width}}  "
+            f"{summary['mean_pass_at_1']:>7.2f}  {summary['mean_pass_at_k']:>{k_width}.2f}"
+        )
+    else:
+        lines.append(f"{'Total':<{task_width}}  {total_ratio:>{passed_width}}  {summary['mean_pass_at_1']:>7.2f}")
+    lines.append(
+        f"Pass rate: {summary['pass_rate'] * 100:.1f}% ({total_ratio}) | "
+        f"tool calls: {summary['total_tool_calls']} | "
+        f"tokens: {summary['total_prompt_tokens']} in / {summary['total_completion_tokens']} out | "
+        f"duration: {summary['total_duration_ms']} ms"
+    )
+    return "\n".join(lines)
 
 
 def main() -> int:
@@ -263,7 +383,18 @@ def main() -> int:
                         help="explicit agent executable; otherwise build this checkout")
     parser.add_argument("--no-build", action="store_true",
                         help="use target/release/cricket or PATH cricket without rebuilding")
+    parser.add_argument("--jobs", type=int, default=1,
+                        help="number of concurrent task/trial executions (default: 1)")
+    parser.add_argument("--trials", type=int, default=1,
+                        help="number of trials to run per task (default: 1)")
     args = parser.parse_args()
+
+    if args.jobs < 1:
+        print(f"eval: --jobs must be >= 1 (got {args.jobs})", file=sys.stderr)
+        return 2
+    if args.trials < 1:
+        print(f"eval: --trials must be >= 1 (got {args.trials})", file=sys.stderr)
+        return 2
 
     repo_root = args.repo_root.resolve()
     tasks_dir = (args.tasks_dir or repo_root / "evals/tasks").resolve()
@@ -303,18 +434,52 @@ def main() -> int:
     run_transcripts_dir = transcripts_dir / stamp
     run_transcripts_dir.mkdir(parents=True, exist_ok=True)
     result_file = results_dir / f"results_{stamp}.json"
-    results = []
-    for task_file in task_files:
-        print(f"Running task: {task_file.stem}", flush=True)
+    work_items: list[tuple[Path, int | None]] = [
+        (task_file, trial if args.trials > 1 else None)
+        for task_file in task_files
+        for trial in range(1, args.trials + 1)
+    ]
+
+    def execute_item(task_file: Path, trial: int | None) -> dict[str, Any]:
         try:
-            result = run_task(task_file, repo_root, agent, run_transcripts_dir)
+            return run_task(task_file, repo_root, agent, run_transcripts_dir, trial=trial)
         except Exception as exc:  # preserve a machine-readable failure record
-            result = {"task": task_file.stem, "passed": False, "details": f"runner error: {exc}"}
-        results.append(result)
-        print(f"  {'PASS' if result['passed'] else 'FAIL'}")
+            record: dict[str, Any] = {
+                "task": task_file.stem, "passed": False, "details": f"runner error: {exc}",
+            }
+            if trial is not None:
+                record["trial"] = trial
+            return record
+
+    if args.jobs == 1:
+        results: list[dict[str, Any]] = []
+        for task_file, trial in work_items:
+            label = f"{task_file.stem} (trial {trial}/{args.trials})" if trial is not None else task_file.stem
+            print(f"Running task: {label}", flush=True)
+            result = execute_item(task_file, trial)
+            results.append(result)
+            print(f"  {'PASS' if result['passed'] else 'FAIL'}", flush=True)
+    else:
+        ordered_results: list[dict[str, Any] | None] = [None] * len(work_items)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=args.jobs) as executor:
+            future_to_index: dict[concurrent.futures.Future[dict[str, Any]], tuple[int, str]] = {}
+            for index, (task_file, trial) in enumerate(work_items):
+                label = f"{task_file.stem} (trial {trial}/{args.trials})" if trial is not None else task_file.stem
+                print(f"Running task: {label}", flush=True)
+                future = executor.submit(execute_item, task_file, trial)
+                future_to_index[future] = (index, label)
+            for future in concurrent.futures.as_completed(future_to_index):
+                index, label = future_to_index[future]
+                result = future.result()
+                ordered_results[index] = result
+                print(f"  {'PASS' if result['passed'] else 'FAIL'} {label}", flush=True)
+        results = [item for item in ordered_results if item is not None]
+
     result_file.write_text(json.dumps(results, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     print(f"Results: {result_file}")
     print(json.dumps(results, indent=2, ensure_ascii=False))
+    summary = compute_summary(results, args.trials)
+    print(format_summary_table(summary), file=sys.stderr)
     return 0 if all(item.get("passed") for item in results) else 1
 
 

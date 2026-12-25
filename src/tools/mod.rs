@@ -6,11 +6,14 @@ use std::sync::Arc;
 
 use crate::llm::ToolSpec;
 
+pub mod ast;
 pub mod docs_tools;
 pub mod file_tools;
 pub mod git_tools;
 pub mod grep_tools;
+pub mod map_tools;
 pub mod shell_tools;
+pub mod symbol_tools;
 
 /// Trait for all tools that can be executed by the agent
 #[async_trait]
@@ -22,6 +25,7 @@ pub trait Tool: Send + Sync {
     fn description(&self) -> &str;
 
     /// Get the human-readable schema of parameters this tool accepts
+    #[allow(dead_code)]
     fn parameters(&self) -> &str;
 
     /// JSON Schema object for the tool's parameters, sent to the model for
@@ -76,10 +80,10 @@ impl ToolRegistry {
     /// Build the tool specs advertised to the model. Only the named tools are
     /// included (in the given order), keeping the advertised set lean so cheap
     /// models stay focused and we spend fewer prompt tokens.
-    pub fn tool_specs(&self, allow: &[&str]) -> Vec<ToolSpec> {
+    pub fn tool_specs<S: AsRef<str>>(&self, allow: &[S]) -> Vec<ToolSpec> {
         allow
             .iter()
-            .filter_map(|name| self.tools.get(*name))
+            .filter_map(|name| self.tools.get(name.as_ref()))
             .map(|tool| ToolSpec {
                 name: tool.name().to_string(),
                 description: tool.description().to_string(),
@@ -169,8 +173,8 @@ pub fn parse_tool_call(input: &str) -> Option<(String, HashMap<String, Value>)> 
 
     let mut args = HashMap::new();
 
-    // Parse key=value pairs separated by commas
-    for pair in args_str.split(',') {
+    // Parse key=value pairs separated by commas outside quotes
+    for pair in split_args(args_str) {
         let pair = pair.trim();
         if let Some((key, value_str)) = pair.split_once('=') {
             let key = key.trim().to_string();
@@ -180,6 +184,69 @@ pub fn parse_tool_call(input: &str) -> Option<(String, HashMap<String, Value>)> 
     }
 
     Some((name.to_string(), args))
+}
+
+/// Split comma-separated tool arguments without splitting inside `'...'` or
+/// `"..."` strings. Backslash escapes are respected inside double quotes.
+fn split_args(args_str: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    let mut start = 0;
+
+    for (i, ch) in args_str.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match quote {
+            Some('"') => {
+                if ch == '\\' {
+                    escaped = true;
+                } else if ch == '"' {
+                    quote = None;
+                }
+            }
+            Some('\'') => {
+                if ch == '\'' {
+                    quote = None;
+                }
+            }
+            _ => {
+                if ch == '"' || ch == '\'' {
+                    quote = Some(ch);
+                } else if ch == ',' {
+                    parts.push(&args_str[start..i]);
+                    start = i + 1;
+                }
+            }
+        }
+    }
+
+    parts.push(&args_str[start..]);
+    parts
+}
+
+/// Unescape `\"`, `\'`, and `\\` inside a double-quoted argument value while
+/// leaving other backslash sequences (such as `\n`) verbatim.
+fn unescape_double_quoted(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.next() {
+                Some(esc @ ('"' | '\'' | '\\')) => out.push(esc),
+                Some(other) => {
+                    out.push('\\');
+                    out.push(other);
+                }
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
 }
 
 fn is_valid_tool_name(name: &str) -> bool {
@@ -196,7 +263,12 @@ fn parse_value(s: &str) -> Value {
     if let Some(inner) = s
         .strip_prefix('"')
         .and_then(|rest| rest.strip_suffix('"'))
-        .or_else(|| s.strip_prefix('\'').and_then(|rest| rest.strip_suffix('\'')))
+    {
+        return Value::String(unescape_double_quoted(inner));
+    }
+    if let Some(inner) = s
+        .strip_prefix('\'')
+        .and_then(|rest| rest.strip_suffix('\''))
     {
         return Value::String(inner.to_string());
     }
@@ -309,6 +381,47 @@ mod tests {
         assert_eq!(parse_value("\"'"), Value::String("\"'".to_string()));
         assert_eq!(parse_value("  \"hello\"  "), Value::String("hello".to_string()));
         assert_eq!(parse_value("  'hello'  "), Value::String("hello".to_string()));
+    }
+
+    #[test]
+    fn test_parse_tool_call_preserves_commas_and_escapes_in_quotes() {
+        let (name, args) = parse_tool_call(r#"bash(command="echo a, b")"#).unwrap();
+        assert_eq!(name, "bash");
+        assert_eq!(args.get("command"), Some(&Value::String("echo a, b".to_string())));
+
+        let (name, args) =
+            parse_tool_call(r#"write_file(path="a.txt", content="x=1, y=2")"#).unwrap();
+        assert_eq!(name, "write_file");
+        assert_eq!(args.get("path"), Some(&Value::String("a.txt".to_string())));
+        assert_eq!(args.get("content"), Some(&Value::String("x=1, y=2".to_string())));
+
+        let (name, args) =
+            parse_tool_call(r#"edit_file(path="a.rs", old_string="f(a, b)", new_string="f(a, b, c)")"#)
+                .unwrap();
+        assert_eq!(name, "edit_file");
+        assert_eq!(args.get("path"), Some(&Value::String("a.rs".to_string())));
+        assert_eq!(args.get("old_string"), Some(&Value::String("f(a, b)".to_string())));
+        assert_eq!(args.get("new_string"), Some(&Value::String("f(a, b, c)".to_string())));
+
+        let (name, args) = parse_tool_call(r#"bash(command="echo \"a, b\"")"#).unwrap();
+        assert_eq!(name, "bash");
+        assert_eq!(args.get("command"), Some(&Value::String(r#"echo "a, b""#.to_string())));
+
+        let (name, args) =
+            parse_tool_call(r#"write_file(path="a\\", content="it\'s a\\nb, c")"#).unwrap();
+        assert_eq!(name, "write_file");
+        assert_eq!(args.get("path"), Some(&Value::String(r"a\".to_string())));
+        assert_eq!(args.get("content"), Some(&Value::String(r"it's a\nb, c".to_string())));
+
+        let (name, args) = parse_tool_call("edit_file(path='a.rs', old_string='f(a, b)')").unwrap();
+        assert_eq!(name, "edit_file");
+        assert_eq!(args.get("path"), Some(&Value::String("a.rs".to_string())));
+        assert_eq!(args.get("old_string"), Some(&Value::String("f(a, b)".to_string())));
+
+        // Unbalanced quotes still do not panic.
+        let (name, args) = parse_tool_call(r#"foo(x="a, y=2)"#).unwrap();
+        assert_eq!(name, "foo");
+        assert_eq!(args.get("x"), Some(&Value::String("\"a, y=2".to_string())));
     }
 
     #[test]

@@ -1,0 +1,752 @@
+//! Declarative deny-first permission rules and per-session approvals.
+
+use anyhow::{bail, Result};
+use log::warn;
+use serde_json::Value;
+use std::collections::HashMap;
+use std::io::ErrorKind;
+use std::path::{Component, Path, PathBuf};
+
+/// Outcome of evaluating a tool call against the active [`PermissionPolicy`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Decision {
+    Allow,
+    Ask,
+    Deny(String),
+}
+
+/// A parsed permission rule such as `bash`, `bash(cargo test:*)`, or `edit_file(src/**)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PermissionRule {
+    pub tool: String,
+    pub pattern: Option<String>,
+    pub raw: String,
+}
+
+impl PermissionRule {
+    /// Parse a rule specification.
+    ///
+    /// Supports bare tool names (`"bash"`, `"*"`) and scoped glob patterns
+    /// (`"bash(cargo test*)"`, `"bash(cargo test:*)"`, `"edit_file(src/**)"`,
+    /// `"write_file(*.md)"`). A trailing `:*` inside parentheses is normalized
+    /// to `*`.
+    pub fn parse(spec: &str) -> Result<Self> {
+        let trimmed = spec.trim();
+        if trimmed.is_empty() {
+            bail!("Permission rule cannot be empty");
+        }
+
+        let Some(open) = trimmed.find('(') else {
+            if trimmed.contains(')') {
+                bail!("Malformed permission rule '{}': unmatched ')'", trimmed);
+            }
+            if trimmed.chars().any(char::is_whitespace) {
+                bail!("Malformed permission rule '{}': tool name cannot contain whitespace", trimmed);
+            }
+            return Ok(Self {
+                tool: trimmed.to_string(),
+                pattern: None,
+                raw: trimmed.to_string(),
+            });
+        };
+
+        let tool = &trimmed[..open];
+        if tool.is_empty() {
+            bail!("Malformed permission rule '{}': tool name cannot be empty", trimmed);
+        }
+        if tool.contains(')') || tool.chars().any(char::is_whitespace) {
+            bail!("Malformed permission rule '{}': invalid tool name", trimmed);
+        }
+
+        let mut depth = 0usize;
+        let mut close_idx = None;
+        for (offset, ch) in trimmed[open..].char_indices() {
+            match ch {
+                '(' => depth += 1,
+                ')' => {
+                    if depth == 0 {
+                        bail!("Malformed permission rule '{}': unmatched ')'", trimmed);
+                    }
+                    depth -= 1;
+                    if depth == 0 {
+                        close_idx = Some(open + offset);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let Some(close) = close_idx else {
+            bail!("Malformed permission rule '{}': unbalanced parentheses", trimmed);
+        };
+        if close != trimmed.len() - 1 {
+            bail!("Malformed permission rule '{}': unexpected text after ')'", trimmed);
+        }
+
+        let inner = &trimmed[open + 1..close];
+        if inner.is_empty() {
+            bail!("Malformed permission rule '{}': pattern cannot be empty", trimmed);
+        }
+
+        let pattern = if let Some(prefix) = inner.strip_suffix(":*") {
+            format!("{}*", prefix)
+        } else {
+            inner.to_string()
+        };
+
+        Ok(Self {
+            tool: tool.to_string(),
+            pattern: Some(pattern),
+            raw: trimmed.to_string(),
+        })
+    }
+
+    /// Return whether this rule matches the given tool call.
+    pub fn matches(
+        &self,
+        tool_name: &str,
+        args: &HashMap<String, Value>,
+        codebase_root: &Path,
+    ) -> bool {
+        if self.tool != "*" && self.tool != tool_name {
+            return false;
+        }
+        let Some(pattern) = &self.pattern else {
+            return true;
+        };
+        let Some(target) = primary_target(tool_name, args, codebase_root) else {
+            return false;
+        };
+        glob_match(pattern, &target, is_command_tool(tool_name))
+    }
+}
+
+/// Deny-first rule set plus interactive session approvals.
+#[derive(Debug, Clone, Default)]
+pub struct PermissionPolicy {
+    deny: Vec<PermissionRule>,
+    allow: Vec<PermissionRule>,
+    session_allow_all: bool,
+    session_allow_edits: bool,
+}
+
+impl PermissionPolicy {
+    /// Load global rules from `cricket_home/permissions.json` and repo-scoped
+    /// **deny** rules only from `codebase_root/.cricket/permissions.json`.
+    ///
+    /// Invalid JSON or malformed rule entries log warnings and are skipped.
+    /// Any `"allow"` entries in a repository file are ignored with a warning so
+    /// an untrusted repo cannot grant itself tool permissions.
+    pub fn load_from_disk(cricket_home: &Path, codebase_root: &Path) -> Self {
+        let mut policy = Self::default();
+        policy.load_file(&cricket_home.join("permissions.json"), true);
+        policy.load_file(&codebase_root.join(".cricket").join("permissions.json"), false);
+        policy
+    }
+
+    fn load_file(&mut self, path: &Path, load_allow: bool) {
+        let text = match std::fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(err) if err.kind() == ErrorKind::NotFound => return,
+            Err(err) => {
+                warn!("Could not read permissions file {}: {}", path.display(), err);
+                return;
+            }
+        };
+
+        let value: Value = match serde_json::from_str(&text) {
+            Ok(value) => value,
+            Err(err) => {
+                warn!("Ignoring invalid JSON in permissions file {}: {}", path.display(), err);
+                return;
+            }
+        };
+
+        let Some(obj) = value.as_object() else {
+            warn!("Ignoring permissions file {}: expected a JSON object", path.display());
+            return;
+        };
+
+        if let Some(allow_val) = obj.get("allow") {
+            if load_allow {
+                load_rule_array(allow_val, "allow", path, &mut self.allow);
+            } else {
+                let non_empty = match allow_val {
+                    Value::Array(items) => !items.is_empty(),
+                    Value::Null => false,
+                    _ => true,
+                };
+                if non_empty {
+                    warn!(
+                        "Ignoring 'allow' rules in repository permissions file {} (only 'deny' rules are honored from repos)",
+                        path.display()
+                    );
+                }
+            }
+        }
+
+        if let Some(deny_val) = obj.get("deny") {
+            load_rule_array(deny_val, "deny", path, &mut self.deny);
+        }
+    }
+
+    pub fn add_allow_rule(&mut self, spec: &str) -> Result<()> {
+        self.allow.push(PermissionRule::parse(spec)?);
+        Ok(())
+    }
+
+    pub fn add_deny_rule(&mut self, spec: &str) -> Result<()> {
+        self.deny.push(PermissionRule::parse(spec)?);
+        Ok(())
+    }
+
+    pub fn allow_all_for_session(&mut self) {
+        self.session_allow_all = true;
+    }
+
+    pub fn allow_edits_for_session(&mut self) {
+        self.session_allow_edits = true;
+    }
+
+    /// Evaluate a tool call with deny-first precedence.
+    pub fn evaluate(
+        &self,
+        tool_name: &str,
+        args: &HashMap<String, Value>,
+        codebase_root: &Path,
+    ) -> Decision {
+        for rule in &self.deny {
+            if rule.matches(tool_name, args, codebase_root) {
+                return Decision::Deny(rule.raw.clone());
+            }
+        }
+        if self.session_allow_all {
+            return Decision::Allow;
+        }
+        if self.session_allow_edits && matches!(tool_name, "edit_file" | "write_file") {
+            return Decision::Allow;
+        }
+        for rule in &self.allow {
+            if rule.matches(tool_name, args, codebase_root) {
+                return Decision::Allow;
+            }
+        }
+        Decision::Ask
+    }
+}
+
+fn load_rule_array(value: &Value, field: &str, path: &Path, out: &mut Vec<PermissionRule>) {
+    let Some(items) = value.as_array() else {
+        warn!(
+            "Ignoring '{}' in permissions file {}: expected an array of strings",
+            field,
+            path.display()
+        );
+        return;
+    };
+    for (idx, item) in items.iter().enumerate() {
+        let Some(spec) = item.as_str() else {
+            warn!(
+                "Ignoring non-string {}[{}] in permissions file {}",
+                field,
+                idx,
+                path.display()
+            );
+            continue;
+        };
+        match PermissionRule::parse(spec) {
+            Ok(rule) => out.push(rule),
+            Err(err) => {
+                warn!(
+                    "Ignoring invalid {}[{}] in permissions file {}: {}",
+                    field,
+                    idx,
+                    path.display(),
+                    err
+                );
+            }
+        }
+    }
+}
+
+fn is_command_tool(tool_name: &str) -> bool {
+    matches!(tool_name, "bash" | "smoke_run" | "git" | "git_commit")
+}
+
+/// Extract the primary target string matched by a rule's glob pattern.
+pub fn primary_target(
+    tool_name: &str,
+    args: &HashMap<String, Value>,
+    codebase_root: &Path,
+) -> Option<String> {
+    match tool_name {
+        "bash" | "smoke_run" | "git" => args.get("command")?.as_str().map(str::to_string),
+        "read_file" | "write_file" | "edit_file" | "delete_file" | "list_files" | "grep" => args
+            .get("path")?
+            .as_str()
+            .map(|p| normalize_target_path(p, codebase_root)),
+        "repo_map" | "find_symbol" => {
+            let raw = match args.get("path") {
+                Some(v) => v.as_str()?,
+                None => ".",
+            };
+            Some(normalize_target_path(raw, codebase_root))
+        }
+        "git_add" => {
+            if args.get("all").and_then(|v| v.as_bool()).unwrap_or(false) {
+                Some("-A".to_string())
+            } else {
+                args.get("files")?.as_str().map(str::to_string)
+            }
+        }
+        "git_commit" => args.get("message")?.as_str().map(str::to_string),
+        _ => None,
+    }
+}
+
+/// Resolve existing paths canonically and collapse `.` / `..` on missing targets
+/// (canonicalizing the longest existing ancestor when possible).
+pub(crate) fn canonical_or_normalized(path: &Path) -> PathBuf {
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        return canon;
+    }
+    let normalized = lexical_normalize(path);
+    if let Ok(canon) = std::fs::canonicalize(&normalized) {
+        return canon;
+    }
+    let mut prefix = normalized.as_path();
+    let mut tail = Vec::new();
+    while let Some(name) = prefix.file_name() {
+        tail.push(name.to_os_string());
+        let Some(parent) = prefix.parent() else {
+            break;
+        };
+        prefix = parent;
+        if let Ok(mut canon) = std::fs::canonicalize(prefix) {
+            for comp in tail.into_iter().rev() {
+                canon.push(comp);
+            }
+            return canon;
+        }
+    }
+    normalized
+}
+
+fn lexical_normalize(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !matches!(
+                    out.components().next_back(),
+                    Some(Component::RootDir | Component::Prefix(_))
+                ) {
+                    if matches!(out.components().next_back(), Some(Component::Normal(_))) {
+                        out.pop();
+                    } else if !out.is_absolute() {
+                        out.push(comp.as_os_str());
+                    }
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    if out.as_os_str().is_empty() {
+        PathBuf::from(".")
+    } else {
+        out
+    }
+}
+
+fn normalize_target_path(raw: &str, codebase_root: &Path) -> String {
+    let raw_path = Path::new(raw);
+    let joined = if raw_path.is_absolute() {
+        raw_path.to_path_buf()
+    } else {
+        codebase_root.join(raw_path)
+    };
+    let canon_root = canonical_or_normalized(codebase_root);
+    let resolved = canonical_or_normalized(&joined);
+    match resolved.strip_prefix(&canon_root) {
+        Ok(rel) if rel.as_os_str().is_empty() => ".".to_string(),
+        Ok(rel) => rel.to_string_lossy().replace('\\', "/"),
+        Err(_) => resolved.to_string_lossy().replace('\\', "/"),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GlobToken {
+    Literal(char),
+    AnyChar,
+    Star,
+    DoubleStar,
+    DoubleStarSlash,
+}
+
+fn tokenize_glob(pattern: &str, cross_slash: bool) -> Vec<GlobToken> {
+    let mut tokens = Vec::new();
+    let mut chars = pattern.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '*' => {
+                let mut is_double = false;
+                while chars.peek() == Some(&'*') {
+                    chars.next();
+                    is_double = true;
+                }
+                if cross_slash {
+                    tokens.push(GlobToken::DoubleStar);
+                } else if is_double {
+                    if chars.peek() == Some(&'/') {
+                        chars.next();
+                        tokens.push(GlobToken::DoubleStarSlash);
+                    } else {
+                        tokens.push(GlobToken::DoubleStar);
+                    }
+                } else {
+                    tokens.push(GlobToken::Star);
+                }
+            }
+            '?' => tokens.push(GlobToken::AnyChar),
+            other => tokens.push(GlobToken::Literal(other)),
+        }
+    }
+    tokens
+}
+
+/// Iterative, non-backtracking O(P * T) glob matcher supporting `*`, `**`, and `?`.
+///
+/// When `cross_slash` is true (commands and commit messages), `*` and `?` match
+/// any character including `/`. When false (paths), `*` and `?` do not cross
+/// `/`, `**` matches across `/`, and `**/` matches zero or more directory
+/// segments.
+fn glob_match(pattern: &str, target: &str, cross_slash: bool) -> bool {
+    let tokens = tokenize_glob(pattern, cross_slash);
+    let target_chars: Vec<char> = target.chars().collect();
+    let n = target_chars.len();
+
+    let mut dp = vec![false; n + 1];
+    let mut next = vec![false; n + 1];
+    dp[0] = true;
+
+    for token in tokens {
+        next.fill(false);
+        match token {
+            GlobToken::Literal(ch) => {
+                for j in 1..=n {
+                    if dp[j - 1] && target_chars[j - 1] == ch {
+                        next[j] = true;
+                    }
+                }
+            }
+            GlobToken::AnyChar => {
+                for j in 1..=n {
+                    if dp[j - 1] && (cross_slash || target_chars[j - 1] != '/') {
+                        next[j] = true;
+                    }
+                }
+            }
+            GlobToken::Star => {
+                let mut active = false;
+                for j in 0..=n {
+                    if dp[j] {
+                        active = true;
+                    } else if j > 0 && target_chars[j - 1] == '/' {
+                        active = false;
+                    }
+                    next[j] = active;
+                }
+            }
+            GlobToken::DoubleStar => {
+                let mut active = false;
+                for j in 0..=n {
+                    if dp[j] {
+                        active = true;
+                    }
+                    next[j] = active;
+                }
+            }
+            GlobToken::DoubleStarSlash => {
+                let mut seen_true = false;
+                for j in 0..=n {
+                    if dp[j] {
+                        seen_true = true;
+                    }
+                    if dp[j] || (seen_true && j > 0 && target_chars[j - 1] == '/') {
+                        next[j] = true;
+                    }
+                }
+            }
+        }
+        std::mem::swap(&mut dp, &mut next);
+    }
+
+    dp[n]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn args_map(pairs: &[(&str, Value)]) -> HashMap<String, Value> {
+        pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), v.clone()))
+            .collect()
+    }
+
+    #[test]
+    fn parse_valid_and_invalid_rules() {
+        assert_eq!(
+            PermissionRule::parse("bash").unwrap(),
+            PermissionRule {
+                tool: "bash".into(),
+                pattern: None,
+                raw: "bash".into(),
+            }
+        );
+        assert_eq!(
+            PermissionRule::parse("bash(cargo test*)").unwrap(),
+            PermissionRule {
+                tool: "bash".into(),
+                pattern: Some("cargo test*".into()),
+                raw: "bash(cargo test*)".into(),
+            }
+        );
+        assert_eq!(
+            PermissionRule::parse("bash(cargo test:*)").unwrap(),
+            PermissionRule {
+                tool: "bash".into(),
+                pattern: Some("cargo test*".into()),
+                raw: "bash(cargo test:*)".into(),
+            }
+        );
+        assert_eq!(
+            PermissionRule::parse("edit_file(src/**)").unwrap(),
+            PermissionRule {
+                tool: "edit_file".into(),
+                pattern: Some("src/**".into()),
+                raw: "edit_file(src/**)".into(),
+            }
+        );
+        assert_eq!(
+            PermissionRule::parse("write_file(*.md)").unwrap(),
+            PermissionRule {
+                tool: "write_file".into(),
+                pattern: Some("*.md".into()),
+                raw: "write_file(*.md)".into(),
+            }
+        );
+        assert_eq!(
+            PermissionRule::parse("git(status*)").unwrap(),
+            PermissionRule {
+                tool: "git".into(),
+                pattern: Some("status*".into()),
+                raw: "git(status*)".into(),
+            }
+        );
+        assert_eq!(
+            PermissionRule::parse("*").unwrap(),
+            PermissionRule {
+                tool: "*".into(),
+                pattern: None,
+                raw: "*".into(),
+            }
+        );
+        assert_eq!(
+            PermissionRule::parse("bash(echo (hi))").unwrap().pattern.as_deref(),
+            Some("echo (hi)")
+        );
+
+        for bad in [
+            "",
+            "   ",
+            "()",
+            "(cargo test)",
+            "bash()",
+            "bash(cargo test",
+            "bash)cargo(",
+            "bash(a))",
+            "bash(a)(b)",
+            "bash(a)extra",
+            "bash (cargo)",
+            "two words",
+        ] {
+            assert!(PermissionRule::parse(bad).is_err(), "expected error for {bad:?}");
+        }
+    }
+
+    #[test]
+    fn glob_matching_for_commands_and_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+
+        let cmd_prefix = PermissionRule::parse("bash(cargo test:*)").unwrap();
+        assert!(cmd_prefix.matches("bash", &args_map(&[("command", json!("cargo test"))]), &root));
+        assert!(cmd_prefix.matches("bash", &args_map(&[("command", json!("cargo test --lib"))]), &root));
+        assert!(cmd_prefix.matches("bash", &args_map(&[("command", json!("cargo test path/to/mod"))]), &root));
+        assert!(!cmd_prefix.matches("bash", &args_map(&[("command", json!("cargo build"))]), &root));
+        assert!(!cmd_prefix.matches("smoke_run", &args_map(&[("command", json!("cargo test"))]), &root));
+
+        let cmd_star = PermissionRule::parse("bash(cargo test*)").unwrap();
+        assert!(cmd_star.matches("bash", &args_map(&[("command", json!("cargo test -- --nocapture"))]), &root));
+        assert!(!cmd_star.matches("Bash", &args_map(&[("command", json!("cargo test"))]), &root));
+
+        let edit_src = PermissionRule::parse("edit_file(src/**)").unwrap();
+        assert!(edit_src.matches("edit_file", &args_map(&[("path", json!("src/a/b.rs"))]), &root));
+        assert!(edit_src.matches("edit_file", &args_map(&[("path", json!("src/main.rs"))]), &root));
+        assert!(edit_src.matches(
+            "edit_file",
+            &args_map(&[("path", json!(root.join("src/sub/mod.rs").to_string_lossy()))]),
+            &root
+        ));
+        assert!(!edit_src.matches("edit_file", &args_map(&[("path", json!("src2/main.rs"))]), &root));
+        assert!(!edit_src.matches("edit_file", &args_map(&[("path", json!("src/../README.md"))]), &root));
+
+        let root_md = PermissionRule::parse("write_file(*.md)").unwrap();
+        assert!(root_md.matches("write_file", &args_map(&[("path", json!("README.md"))]), &root));
+        assert!(root_md.matches("write_file", &args_map(&[("path", json!("./README.md"))]), &root));
+        assert!(!root_md.matches("write_file", &args_map(&[("path", json!("src/README.md"))]), &root));
+
+        let any_md = PermissionRule::parse("write_file(**/*.md)").unwrap();
+        assert!(any_md.matches("write_file", &args_map(&[("path", json!("README.md"))]), &root));
+        assert!(any_md.matches("write_file", &args_map(&[("path", json!("src/README.md"))]), &root));
+        assert!(any_md.matches("write_file", &args_map(&[("path", json!("a/b/c.md"))]), &root));
+
+        let single_dir_rs = PermissionRule::parse("read_file(src/*.rs)").unwrap();
+        assert!(single_dir_rs.matches("read_file", &args_map(&[("path", json!("src/main.rs"))]), &root));
+        assert!(!single_dir_rs.matches("read_file", &args_map(&[("path", json!("src/a/b.rs"))]), &root));
+
+        let wildcard_tool = PermissionRule::parse("*").unwrap();
+        assert!(wildcard_tool.matches("bash", &args_map(&[]), &root));
+        assert!(wildcard_tool.matches("search_docs", &args_map(&[]), &root));
+
+        let patterned_unknown = PermissionRule::parse("search_docs(sdl*)").unwrap();
+        assert!(!patterned_unknown.matches("search_docs", &args_map(&[("query", json!("sdl"))]), &root));
+
+        let git_add_all = PermissionRule::parse("git_add(-A)").unwrap();
+        assert!(git_add_all.matches("git_add", &args_map(&[("all", json!(true))]), &root));
+        assert!(!git_add_all.matches("git_add", &args_map(&[("files", json!("src/main.rs"))]), &root));
+
+        let git_commit_msg = PermissionRule::parse("git_commit(wip*)").unwrap();
+        assert!(git_commit_msg.matches("git_commit", &args_map(&[("message", json!("wip: test"))]), &root));
+        assert!(!git_commit_msg.matches("git_commit", &args_map(&[("message", json!("fix: bug"))]), &root));
+    }
+
+    #[test]
+    fn glob_matcher_handles_question_mark_and_avoids_backtracking() {
+        assert!(glob_match("src/?.rs", "src/a.rs", false));
+        assert!(!glob_match("src/?.rs", "src/ab.rs", false));
+        assert!(!glob_match("src/a?b", "src/a/b", false));
+        assert!(glob_match("a?b", "a/b", true));
+
+        let pathological_pattern = "a*a*a*a*a*a*a*a*a*a*b";
+        let pathological_target = "a".repeat(200);
+        assert!(!glob_match(pathological_pattern, &pathological_target, true));
+        assert!(!glob_match(pathological_pattern, &pathological_target, false));
+    }
+
+    #[test]
+    fn deny_first_and_session_approval_precedence() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let mut policy = PermissionPolicy::default();
+        policy.add_allow_rule("bash(cargo*)").unwrap();
+        policy.add_deny_rule("bash(cargo publish*)").unwrap();
+
+        assert_eq!(
+            policy.evaluate("bash", &args_map(&[("command", json!("cargo test"))]), &root),
+            Decision::Allow
+        );
+        assert_eq!(
+            policy.evaluate("bash", &args_map(&[("command", json!("cargo publish --dry-run"))]), &root),
+            Decision::Deny("bash(cargo publish*)".into())
+        );
+        assert_eq!(
+            policy.evaluate("bash", &args_map(&[("command", json!("ls"))]), &root),
+            Decision::Ask
+        );
+
+        policy.allow_edits_for_session();
+        assert_eq!(
+            policy.evaluate("edit_file", &args_map(&[("path", json!("src/lib.rs"))]), &root),
+            Decision::Allow
+        );
+        assert_eq!(
+            policy.evaluate("write_file", &args_map(&[("path", json!("new.rs"))]), &root),
+            Decision::Allow
+        );
+        assert_eq!(
+            policy.evaluate("delete_file", &args_map(&[("path", json!("old.rs"))]), &root),
+            Decision::Ask
+        );
+        assert_eq!(
+            policy.evaluate("bash", &args_map(&[("command", json!("ls"))]), &root),
+            Decision::Ask
+        );
+
+        policy.allow_all_for_session();
+        assert_eq!(
+            policy.evaluate("bash", &args_map(&[("command", json!("ls"))]), &root),
+            Decision::Allow
+        );
+        assert_eq!(
+            policy.evaluate("bash", &args_map(&[("command", json!("cargo publish"))]), &root),
+            Decision::Deny("bash(cargo publish*)".into())
+        );
+    }
+
+    #[test]
+    fn load_from_disk_ignores_repo_allow_and_handles_invalid_entries() {
+        let home = tempfile::tempdir().unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(repo.path()).unwrap();
+
+        std::fs::write(
+            home.path().join("permissions.json"),
+            r#"{"allow": ["bash(cargo test:*)", "bad("], "deny": ["bash(rm -rf*)"]}"#,
+        )
+        .unwrap();
+
+        std::fs::create_dir_all(root.join(".cricket")).unwrap();
+        std::fs::write(
+            root.join(".cricket/permissions.json"),
+            r#"{"allow": ["*"], "deny": ["edit_file(locked/**)", 42, "bash(curl*)"]}"#,
+        )
+        .unwrap();
+
+        let policy = PermissionPolicy::load_from_disk(home.path(), &root);
+        assert_eq!(
+            policy.evaluate("bash", &args_map(&[("command", json!("cargo test --lib"))]), &root),
+            Decision::Allow
+        );
+        assert_eq!(
+            policy.evaluate("bash", &args_map(&[("command", json!("rm -rf /tmp/x"))]), &root),
+            Decision::Deny("bash(rm -rf*)".into())
+        );
+        assert_eq!(
+            policy.evaluate("edit_file", &args_map(&[("path", json!("locked/a.rs"))]), &root),
+            Decision::Deny("edit_file(locked/**)".into())
+        );
+        assert_eq!(
+            policy.evaluate("bash", &args_map(&[("command", json!("curl example.com"))]), &root),
+            Decision::Deny("bash(curl*)".into())
+        );
+        // Repo "allow": ["*"] must never be honored.
+        assert_eq!(
+            policy.evaluate("bash", &args_map(&[("command", json!("echo hi"))]), &root),
+            Decision::Ask
+        );
+
+        // Corrupt JSON degrades safely without crashing.
+        std::fs::write(home.path().join("permissions.json"), "{not json").unwrap();
+        let degraded = PermissionPolicy::load_from_disk(home.path(), &root);
+        assert_eq!(
+            degraded.evaluate("bash", &args_map(&[("command", json!("curl example.com"))]), &root),
+            Decision::Deny("bash(curl*)".into())
+        );
+    }
+}

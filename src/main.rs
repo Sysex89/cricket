@@ -9,14 +9,19 @@ use std::path::PathBuf;
 
 mod agent;
 mod config;
+mod hooks;
+mod judge;
 mod llm;
+mod mcp;
 mod obs;
+mod permissions;
 mod preview;
 mod receipt;
 mod router;
 mod sandbox;
 mod security;
 mod session;
+mod skills;
 mod tools;
 
 use agent::Agent;
@@ -64,6 +69,10 @@ struct Args {
     #[arg(long, default_value_t = 0.2)]
     temperature: f32,
 
+    /// Timeout for LLM API requests in seconds
+    #[arg(long, value_name = "SECS", default_value_t = 30)]
+    timeout: u64,
+
     /// Enable verbose logging
     #[arg(short, long)]
     verbose: bool,
@@ -92,6 +101,10 @@ struct Args {
     #[arg(long)]
     no_stream: bool,
 
+    /// Send OpenAI-style strict JSON schemas for tool definitions
+    #[arg(long)]
+    strict_tools: bool,
+
     /// Resume a saved session by id
     #[arg(long, value_name = "SESSION_ID")]
     resume: Option<String>,
@@ -112,6 +125,11 @@ struct Args {
     #[arg(long)]
     no_compact: bool,
 
+    /// Context-token threshold that triggers automatic compaction
+    /// (Stage 1 observation masking triggers at 75% of this value; default: 6000)
+    #[arg(long, value_name = "TOKENS")]
+    compact_threshold: Option<usize>,
+
     /// Don't force a tool call on the first turn (lets the model answer or ask
     /// for clarification without inspecting the codebase first)
     #[arg(long)]
@@ -122,6 +140,16 @@ struct Args {
     /// bash/git run with their working directory inside it.
     #[arg(long)]
     confine: bool,
+
+    /// Run shell, smoke_run, and git tools inside a Linux bubblewrap (bwrap) OS
+    /// sandbox (implies --confine). Fails closed if bwrap is unavailable or
+    /// unprivileged user namespaces are disabled.
+    #[arg(long)]
+    sandbox: bool,
+
+    /// Allow network access inside --sandbox (default: network namespace unshared)
+    #[arg(long)]
+    sandbox_allow_network: bool,
 
     /// Disable the code-running tools (`bash`, `smoke_run`) and all Git helpers
     /// entirely. Combine with --confine to restrict built-in file tools to a single dir.
@@ -149,6 +177,34 @@ struct Args {
     /// checks ran, what is still unverified, and token use.
     #[arg(long, value_enum, value_name = "FORMAT", default_value = "text")]
     receipt: ReceiptFormat,
+
+    /// Optional TypeSafe Jev receipt claim checker mode
+    #[arg(long, value_enum, default_value = "off")]
+    judge: judge::JudgeMode,
+
+    /// TypeSafe Jev API endpoint URL
+    #[arg(long, env = "TYPESAFE_API_URL")]
+    judge_url: Option<String>,
+
+    /// TypeSafe Jev model name
+    #[arg(long, default_value = "jev-1.14.0")]
+    judge_model: String,
+
+    /// TypeSafe Jev API key
+    #[arg(long, env = "TYPESAFE_API_KEY")]
+    judge_api_key: Option<String>,
+
+    /// Connect an allowlisted stdio MCP server from ~/.cricket/mcp.json (repeatable)
+    #[arg(long = "mcp", value_name = "SERVER_NAME")]
+    mcp: Vec<String>,
+
+    /// Always allow matching tool calls (repeatable, e.g. --allow "bash(cargo test:*)")
+    #[arg(long = "allow", value_name = "RULE")]
+    allow: Vec<String>,
+
+    /// Always deny matching tool calls (repeatable, overrides --allow and -y)
+    #[arg(long = "deny", value_name = "RULE")]
+    deny: Vec<String>,
 
     /// List available tools and exit
     #[arg(long)]
@@ -219,6 +275,8 @@ async fn main() -> Result<()> {
         api_url: args.api_url.clone(),
         max_tokens: args.max_tokens,
         temperature: args.temperature,
+        timeout: args.timeout,
+        strict_tools: args.strict_tools,
         ..Default::default()
     };
 
@@ -239,13 +297,44 @@ async fn main() -> Result<()> {
     agent.set_stream(!args.no_stream);
     agent.set_auto_save(!args.no_save);
     agent.set_compaction(!args.no_compact);
+    if let Some(tokens) = args.compact_threshold {
+        agent.set_compact_threshold(tokens);
+    }
     agent.set_plan_mode(args.plan);
     agent.set_force_first_tool(!args.no_force_first_tool);
     agent.set_confine(args.confine);
+    if args.sandbox {
+        agent
+            .enable_os_sandbox(args.sandbox_allow_network)
+            .context("Failed to initialize OS sandbox")?;
+    }
     agent.set_allow_shell(!args.no_shell);
+    agent.set_judge(judge::JudgeConfig {
+        mode: args.judge,
+        api_url: args.judge_url.unwrap_or_default(),
+        api_key: args.judge_api_key,
+        model: args.judge_model,
+        timeout_secs: 5,
+    });
+    if !args.mcp.is_empty() {
+        agent
+            .connect_mcp_servers(&args.mcp)
+            .await
+            .context("Failed to connect MCP servers")?;
+    }
     agent.set_reprompt(args.reprompt);
     agent.set_verify(!args.no_verify);
     agent.set_verify_cmd(args.verify_cmd.clone());
+    for rule in &args.allow {
+        agent
+            .add_allow_rule(rule)
+            .with_context(|| format!("Invalid --allow rule '{}'", rule))?;
+    }
+    for rule in &args.deny {
+        agent
+            .add_deny_rule(rule)
+            .with_context(|| format!("Invalid --deny rule '{}'", rule))?;
+    }
 
     // List sessions and exit if requested
     if args.list_sessions {
@@ -396,6 +485,20 @@ async fn run_interactive_mode(agent: &mut Agent, receipt_format: ReceiptFormat) 
                         println!("Started new session {}", agent.session_id());
                         continue;
                     }
+                    "compact" | "/compact" => {
+                        match agent.compact_now().await {
+                            Ok(msg) => println!("{}", msg),
+                            Err(e) => error!("Could not compact conversation: {}", e),
+                        }
+                        continue;
+                    }
+                    "undo" | "/undo" => {
+                        match agent.undo_last_turn() {
+                            Ok(msg) => println!("{}", msg),
+                            Err(e) => error!("Could not undo: {}", e),
+                        }
+                        continue;
+                    }
                     "plan" => {
                         agent.set_plan_mode(true);
                         println!("Plan mode ON - read-only. Describe the task; I'll propose a plan.");
@@ -411,7 +514,7 @@ async fn run_interactive_mode(agent: &mut Agent, receipt_format: ReceiptFormat) 
 
                 // Process the command
                 let was_plan = agent.plan_mode();
-                let response = agent.execute_command(&line).await;
+                let response = run_command_cancellable(agent, &line).await;
                 let turn_succeeded = match response {
                     Ok(output) => {
                         // Streamed answers are already printed and return empty.
@@ -433,9 +536,11 @@ async fn run_interactive_mode(agent: &mut Agent, receipt_format: ReceiptFormat) 
                 {
                     agent.set_plan_mode(false);
                     println!("Switching to execution mode...");
-                    match agent
-                        .execute_command("Proceed with the implementation as planned.")
-                        .await
+                    match run_command_cancellable(
+                        agent,
+                        "Proceed with the implementation as planned.",
+                    )
+                    .await
                     {
                         Ok(output) => {
                             if !output.is_empty() {
@@ -447,6 +552,14 @@ async fn run_interactive_mode(agent: &mut Agent, receipt_format: ReceiptFormat) 
                     emit_receipt(agent, receipt_format);
                 }
             }
+            RLResult::Err(rustyline::error::ReadlineError::Interrupted) => {
+                println!("^C");
+                continue;
+            }
+            RLResult::Err(rustyline::error::ReadlineError::Eof) => {
+                info!("Goodbye!");
+                break;
+            }
             RLResult::Err(e) => {
                 error!("Readline error: {}", e);
                 break;
@@ -455,6 +568,21 @@ async fn run_interactive_mode(agent: &mut Agent, receipt_format: ReceiptFormat) 
     }
 
     Ok(())
+}
+
+/// Run an interactive command with a scoped Ctrl-C watcher that cancels the
+/// agent's turn token instead of killing the REPL process.
+async fn run_command_cancellable(agent: &mut Agent, input: &str) -> Result<String> {
+    let token = agent.cancel_token();
+    token.reset();
+    let watcher = tokio::spawn(async move {
+        if tokio::signal::ctrl_c().await.is_ok() {
+            token.cancel();
+        }
+    });
+    let result = agent.execute_command(input).await;
+    watcher.abort();
+    result
 }
 
 /// Print the last command's receipt in the chosen format and log it to obs.
@@ -503,6 +631,8 @@ fn print_help() {
     println!("  sessions         - List saved sessions");
     println!("  save             - Save the current session to disk");
     println!("  new              - Start a fresh session");
+    println!("  compact, /compact - Mask stale tool outputs and summarize older history");
+    println!("  undo, /undo      - Revert file edits made in the last turn");
     println!("  plan             - Enter read-only plan mode");
     println!("  plan off         - Leave plan mode (allow changes)");
     println!("  <command>        - Execute a command or natural language request");

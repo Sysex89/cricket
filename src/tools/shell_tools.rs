@@ -3,7 +3,9 @@ use async_trait::async_trait;
 use std::collections::HashMap;
 use std::process::Stdio;
 use std::time::Duration;
+use tokio::io::AsyncReadExt;
 use tokio::process::Command;
+use crate::sandbox::{OsSandboxConfig, SharedSandbox};
 use crate::security::{configure_child, redact};
 
 use serde_json::{json, Value};
@@ -19,8 +21,16 @@ const MAX_SHELL_OUTPUT_CHARS: usize = 12_000;
 const MAX_TIMEOUT_SECS: u64 = 600;
 
 /// Tool for executing shell commands
-#[derive(Debug, Clone)]
-pub struct ShellTool;
+#[derive(Debug, Clone, Default)]
+pub struct ShellTool {
+    sandbox: SharedSandbox,
+}
+
+impl ShellTool {
+    pub fn with_sandbox(sandbox: SharedSandbox) -> Self {
+        Self { sandbox }
+    }
+}
 
 #[async_trait]
 impl Tool for ShellTool {
@@ -69,59 +79,203 @@ impl Tool for ShellTool {
             .and_then(|v| v.as_str())
             .map(|s| s.to_string());
 
-        execute_command(command, timeout, cwd.as_deref()).await
+        let active_sandbox = self.sandbox.read().ok().and_then(|g| g.clone());
+        execute_command_checked_with_sandbox(command, timeout, cwd.as_deref(), active_sandbox.as_ref()).await
     }
 }
 
-/// Execute a shell command, enforcing a wall-clock timeout.
-///
-/// The child is spawned with `kill_on_drop`, so if the timeout elapses the
-/// future is dropped and the process (and its `sh -c` subtree) is killed rather
-/// than left to hang the agent forever.
-pub async fn execute_command(command: &str, timeout: u64, cwd: Option<&str>) -> Result<String> {
-    let timeout = timeout.clamp(1, MAX_TIMEOUT_SECS);
+enum ShellOutcome {
+    Ok(String),
+    Failed(String),
+}
 
-    let mut cmd = if cfg!(windows) {
-        let mut cmd = Command::new("cmd");
-        cmd.arg("/C").arg(command);
-        cmd
+struct TimedOutput {
+    status: std::process::ExitStatus,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+}
+
+#[cfg(unix)]
+pub(crate) struct ProcessGroupGuard {
+    pgid: Option<i32>,
+}
+
+#[cfg(unix)]
+impl ProcessGroupGuard {
+    pub(crate) fn new(pid: Option<u32>) -> Self {
+        let pgid = pid
+            .and_then(|p| i32::try_from(p).ok())
+            .filter(|&p| p > 0);
+        Self { pgid }
+    }
+
+    pub(crate) fn kill_now(&self) {
+        extern "C" {
+            fn kill(pid: i32, sig: i32) -> i32;
+        }
+        if let Some(pgid) = self.pgid {
+            // Safety: `pgid` was captured from the spawned child's own PID
+            // after `process_group(0)`, and the guard is disarmed immediately
+            // after `child.wait()` reaps the leader, so `-pgid` refers strictly
+            // to this process group.
+            unsafe {
+                kill(-pgid, 9);
+            }
+        }
+    }
+
+    pub(crate) fn disarm(&mut self) {
+        self.pgid = None;
+    }
+}
+
+#[cfg(unix)]
+impl Drop for ProcessGroupGuard {
+    fn drop(&mut self) {
+        self.kill_now();
+    }
+}
+
+pub(crate) async fn kill_process_group(
+    child: &mut tokio::process::Child,
+    #[cfg(unix)] pg_guard: &mut ProcessGroupGuard,
+) {
+    #[cfg(unix)]
+    {
+        if pg_guard.pgid.is_some() {
+            pg_guard.kill_now();
+        } else {
+            let _ = child.kill().await;
+        }
+        let _ = child.wait().await;
+        pg_guard.disarm();
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+    }
+}
+
+async fn run_with_timeout(
+    command: &str,
+    timeout: u64,
+    cwd: Option<&str>,
+    sandbox: Option<&OsSandboxConfig>,
+) -> Result<Option<TimedOutput>> {
+    let mut cmd = if let Some(cfg) = sandbox {
+        let cwd_path = std::path::Path::new(cwd.unwrap_or("."));
+        if cfg!(windows) {
+            crate::sandbox::sandboxed_command(cfg, cwd_path, "cmd", &["/C", command])?
+        } else {
+            crate::sandbox::sandboxed_command(cfg, cwd_path, "sh", &["-c", command])?
+        }
     } else {
-        let mut cmd = Command::new("sh");
-        cmd.arg("-c").arg(command);
+        let mut cmd = if cfg!(windows) {
+            let mut cmd = Command::new("cmd");
+            cmd.arg("/C").arg(command);
+            cmd
+        } else {
+            let mut cmd = Command::new("sh");
+            cmd.arg("-c").arg(command);
+            cmd
+        };
+
+        // Set working directory if provided
+        if let Some(dir) = cwd {
+            cmd.current_dir(dir);
+        }
+
+        configure_child(&mut cmd);
         cmd
     };
 
-    // Set working directory if provided
-    if let Some(dir) = cwd {
-        cmd.current_dir(dir);
-    }
+    #[cfg(unix)]
+    cmd.process_group(0);
 
-    configure_child(&mut cmd);
-
-    let child = cmd
+    let mut child = cmd
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true)
         .spawn()
         .with_context(|| format!("Failed to spawn command: {}", redact(command, None)))?;
+    let pgid = child.id();
+    let mut stdout = child.stdout.take();
+    let mut stderr = child.stderr.take();
+    // Declared after `child` so dropping this future kills the entire process
+    // group before `child` is dropped or reaped.
+    #[cfg(unix)]
+    let mut pg_guard = ProcessGroupGuard::new(pgid);
+    #[cfg(not(unix))]
+    let _ = pgid;
 
-    let output = match tokio::time::timeout(
-        Duration::from_secs(timeout),
-        child.wait_with_output(),
-    )
-    .await
-    {
-        // Completed within the timeout.
-        Ok(result) => result
-            .with_context(|| format!("Failed to run command: {}", redact(command, None)))?,
-        // Timed out: the dropped future kills the child via kill_on_drop.
-        Err(_elapsed) => {
-            return Ok(format!(
-                "Command timed out after {}s and was killed: {}\n\
-                 (Increase the timeout, or run long-lived processes in the background.)",
-                timeout, redact(command, None)
-            ));
+    // Drain stdout and stderr concurrently to avoid pipe-buffer deadlocks, and
+    // reap `child` only after both reach EOF so `pgid` stays pinned until we
+    // either finish normally or kill the process group on timeout/cancellation.
+    let wait_result = tokio::time::timeout(Duration::from_secs(timeout), async {
+        let stdout_fut = async {
+            let mut buf = Vec::new();
+            if let Some(ref mut out) = stdout {
+                out.read_to_end(&mut buf).await?;
+            }
+            Ok::<_, std::io::Error>(buf)
+        };
+        let stderr_fut = async {
+            let mut buf = Vec::new();
+            if let Some(ref mut err) = stderr {
+                err.read_to_end(&mut buf).await?;
+            }
+            Ok::<_, std::io::Error>(buf)
+        };
+        let (stdout_bytes, stderr_bytes) = tokio::try_join!(stdout_fut, stderr_fut)?;
+        let status = child.wait().await?;
+        Ok::<_, std::io::Error>(TimedOutput {
+            status,
+            stdout: stdout_bytes,
+            stderr: stderr_bytes,
+        })
+    })
+    .await;
+
+    match wait_result {
+        Ok(result) => {
+            if result.is_ok() {
+                #[cfg(unix)]
+                pg_guard.disarm();
+            } else {
+                #[cfg(unix)]
+                kill_process_group(&mut child, &mut pg_guard).await;
+                #[cfg(not(unix))]
+                kill_process_group(&mut child).await;
+            }
+            let output = result
+                .with_context(|| format!("Failed to run command: {}", redact(command, None)))?;
+            Ok(Some(output))
         }
+        Err(_elapsed) => {
+            #[cfg(unix)]
+            kill_process_group(&mut child, &mut pg_guard).await;
+            #[cfg(not(unix))]
+            kill_process_group(&mut child).await;
+            Ok(None)
+        }
+    }
+}
+
+async fn run_command(
+    command: &str,
+    timeout: u64,
+    cwd: Option<&str>,
+    sandbox: Option<&OsSandboxConfig>,
+) -> Result<ShellOutcome> {
+    let timeout = timeout.clamp(1, MAX_TIMEOUT_SECS);
+
+    let Some(output) = run_with_timeout(command, timeout, cwd, sandbox).await? else {
+        return Ok(ShellOutcome::Failed(format!(
+            "Command timed out after {}s and was killed: {}\n\
+             (Increase the timeout, or run long-lived processes in the background.)",
+            timeout, redact(command, None)
+        )));
     };
 
     let stdout_str = String::from_utf8_lossy(&output.stdout).to_string();
@@ -143,9 +297,40 @@ pub async fn execute_command(command: &str, timeout: u64, cwd: Option<&str>) -> 
     let combined = truncate_output(&combined, MAX_SHELL_OUTPUT_CHARS);
 
     if exit_code != 0 {
-        Ok(format!("Command exited with code {}:\n{}", exit_code, combined))
+        Ok(ShellOutcome::Failed(format!("Command exited with code {}:\n{}", exit_code, combined)))
     } else {
-        Ok(combined)
+        Ok(ShellOutcome::Ok(combined))
+    }
+}
+
+/// Execute a shell command, enforcing a wall-clock timeout.
+///
+/// On Unix, the shell is placed in its own process group so a timeout kills
+/// the entire process group (including forked grandchildren) and reaps the
+/// shell cleanly. `kill_on_drop` additionally kills the child if the future
+/// itself is dropped before completion.
+#[allow(dead_code)]
+pub async fn execute_command(command: &str, timeout: u64, cwd: Option<&str>) -> Result<String> {
+    match run_command(command, timeout, cwd, None).await? {
+        ShellOutcome::Ok(out) | ShellOutcome::Failed(out) => Ok(out),
+    }
+}
+
+/// Execute a shell command, returning `Err` on non-zero exit or timeout.
+#[allow(dead_code)]
+pub async fn execute_command_checked(command: &str, timeout: u64, cwd: Option<&str>) -> Result<String> {
+    execute_command_checked_with_sandbox(command, timeout, cwd, None).await
+}
+
+async fn execute_command_checked_with_sandbox(
+    command: &str,
+    timeout: u64,
+    cwd: Option<&str>,
+    sandbox: Option<&OsSandboxConfig>,
+) -> Result<String> {
+    match run_command(command, timeout, cwd, sandbox).await? {
+        ShellOutcome::Ok(out) => Ok(out),
+        ShellOutcome::Failed(msg) => Err(anyhow::anyhow!("{}", msg)),
     }
 }
 
@@ -156,8 +341,16 @@ const SMOKE_DEFAULT_TIMEOUT_SECS: u64 = 5;
 /// Tool for smoke-running a program to catch runtime/startup errors that
 /// compiling or importing can't (e.g. a GUI that crashes the moment it builds
 /// its widgets, a server that dies on a bad config).
-#[derive(Debug, Clone)]
-pub struct SmokeRunTool;
+#[derive(Debug, Clone, Default)]
+pub struct SmokeRunTool {
+    sandbox: SharedSandbox,
+}
+
+impl SmokeRunTool {
+    pub fn with_sandbox(sandbox: SharedSandbox) -> Self {
+        Self { sandbox }
+    }
+}
 
 #[async_trait]
 impl Tool for SmokeRunTool {
@@ -208,7 +401,53 @@ impl Tool for SmokeRunTool {
 
         let cwd = args.get("cwd").and_then(|v| v.as_str()).map(|s| s.to_string());
 
-        smoke_run(command, timeout, cwd.as_deref()).await
+        let active_sandbox = self.sandbox.read().ok().and_then(|g| g.clone());
+        smoke_run_checked_with_sandbox(command, timeout, cwd.as_deref(), active_sandbox.as_ref()).await
+    }
+}
+
+async fn run_smoke(
+    command: &str,
+    timeout: u64,
+    cwd: Option<&str>,
+    sandbox: Option<&OsSandboxConfig>,
+) -> Result<ShellOutcome> {
+    let timeout = timeout.clamp(1, MAX_TIMEOUT_SECS);
+
+    let Some(output) = run_with_timeout(command, timeout, cwd, sandbox).await? else {
+        // Still running when the grace period elapsed: it started without
+        // crashing. The process group was killed and the shell reaped.
+        return Ok(ShellOutcome::Ok(redact(&format!(
+            "SMOKE OK: `{}` was still running after {}s with no early crash, \
+             and was then stopped.",
+            command, timeout
+        ), None)));
+    };
+
+    let stdout_str = String::from_utf8_lossy(&output.stdout);
+    let stderr_str = String::from_utf8_lossy(&output.stderr);
+    let mut combined = String::new();
+    if !stdout_str.is_empty() {
+        combined.push_str(&stdout_str);
+    }
+    if !stderr_str.is_empty() {
+        if !combined.is_empty() {
+            combined.push('\n');
+        }
+        combined.push_str(&stderr_str);
+    }
+    let combined = redact(&combined, None);
+    let combined = truncate_output(&combined, MAX_SHELL_OUTPUT_CHARS);
+    let exit_code = output.status.code().unwrap_or(-1);
+
+    if exit_code == 0 {
+        Ok(ShellOutcome::Ok(redact(&format!("SMOKE OK: `{}` exited 0.\n{}", command, combined), None)))
+    } else {
+        Ok(ShellOutcome::Failed(redact(&format!(
+            "SMOKE FAILED: `{}` crashed at runtime with exit code {} \
+             (it may still compile). Output:\n{}",
+            command, exit_code, combined
+        ), None)))
     }
 }
 
@@ -219,67 +458,28 @@ impl Tool for SmokeRunTool {
 /// normal case for a GUI mainloop or a long-lived server), not as a timeout
 /// failure. A non-zero exit is the failure case, and its output (e.g. a Python
 /// traceback) is returned so the model can fix it.
+#[allow(dead_code)]
 pub async fn smoke_run(command: &str, timeout: u64, cwd: Option<&str>) -> Result<String> {
-    let timeout = timeout.clamp(1, MAX_TIMEOUT_SECS);
-
-    let mut cmd = if cfg!(windows) {
-        let mut cmd = Command::new("cmd");
-        cmd.arg("/C").arg(command);
-        cmd
-    } else {
-        let mut cmd = Command::new("sh");
-        cmd.arg("-c").arg(command);
-        cmd
-    };
-    if let Some(dir) = cwd {
-        cmd.current_dir(dir);
+    match run_smoke(command, timeout, cwd, None).await? {
+        ShellOutcome::Ok(out) | ShellOutcome::Failed(out) => Ok(out),
     }
-    configure_child(&mut cmd);
+}
 
-    let child = cmd
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .with_context(|| format!("Failed to spawn command: {}", redact(command, None)))?;
+/// Launch `command` like [`smoke_run`], returning `Err` on a non-zero exit.
+#[allow(dead_code)]
+pub async fn smoke_run_checked(command: &str, timeout: u64, cwd: Option<&str>) -> Result<String> {
+    smoke_run_checked_with_sandbox(command, timeout, cwd, None).await
+}
 
-    match tokio::time::timeout(Duration::from_secs(timeout), child.wait_with_output()).await {
-        Ok(result) => {
-            let output = result
-                .with_context(|| format!("Failed to run command: {}", redact(command, None)))?;
-            let stdout_str = String::from_utf8_lossy(&output.stdout);
-            let stderr_str = String::from_utf8_lossy(&output.stderr);
-            let mut combined = String::new();
-            if !stdout_str.is_empty() {
-                combined.push_str(&stdout_str);
-            }
-            if !stderr_str.is_empty() {
-                if !combined.is_empty() {
-                    combined.push('\n');
-                }
-                combined.push_str(&stderr_str);
-            }
-            let combined = redact(&combined, None);
-            let combined = truncate_output(&combined, MAX_SHELL_OUTPUT_CHARS);
-            let exit_code = output.status.code().unwrap_or(-1);
-
-            if exit_code == 0 {
-                Ok(redact(&format!("SMOKE OK: `{}` exited 0.\n{}", command, combined), None))
-            } else {
-                Ok(redact(&format!(
-                    "SMOKE FAILED: `{}` crashed at runtime with exit code {} \
-                     (it may still compile). Output:\n{}",
-                    command, exit_code, combined
-                ), None))
-            }
-        }
-        // Still running when the grace period elapsed: it started without
-        // crashing. kill_on_drop reaps it as the child handle is dropped.
-        Err(_elapsed) => Ok(redact(&format!(
-            "SMOKE OK: `{}` was still running after {}s with no early crash, \
-             and was then stopped.",
-            command, timeout
-        ), None)),
+async fn smoke_run_checked_with_sandbox(
+    command: &str,
+    timeout: u64,
+    cwd: Option<&str>,
+    sandbox: Option<&OsSandboxConfig>,
+) -> Result<String> {
+    match run_smoke(command, timeout, cwd, sandbox).await? {
+        ShellOutcome::Ok(out) => Ok(out),
+        ShellOutcome::Failed(msg) => Err(anyhow::anyhow!("{}", msg)),
     }
 }
 
@@ -339,5 +539,130 @@ mod tests {
         assert!(start.elapsed().as_secs() < 10, "smoke run was not stopped promptly");
         assert!(result.contains("SMOKE OK"), "got: {result}");
         assert!(result.contains("still running"));
+    }
+
+    #[tokio::test]
+    async fn checked_helpers_use_exit_status_not_stdout_prefixes() {
+        for output in [
+            "Command exited with code 1\n",
+            "Command timed out after 5s\n",
+            "SMOKE FAILED: test\n",
+        ] {
+            let cmd = format!("printf '{}'", output.replace('\n', "\\n"));
+            let got = execute_command_checked(&cmd, 5, None).await.unwrap();
+            assert_eq!(got, output);
+            let smoke = smoke_run_checked(&cmd, 5, None).await.unwrap();
+            assert!(smoke.starts_with("SMOKE OK"), "got: {smoke}");
+        }
+
+        let err = execute_command_checked("printf 'looks fine\\n'; exit 2", 5, None)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("Command exited with code 2"));
+
+        let err = execute_command_checked("sleep 30", 1, None)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("Command timed out after 1s"));
+
+        let err = smoke_run_checked("echo 'boom' >&2; exit 1", 5, None)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("SMOKE FAILED"));
+        assert!(err.to_string().contains("boom"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn execute_command_timeout_kills_process_group_grandchild() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("marker");
+        let cwd = dir.path().to_str().unwrap();
+
+        let result = execute_command("(sleep 1.5; touch marker) & wait", 1, Some(cwd))
+            .await
+            .unwrap();
+        assert!(result.contains("timed out"), "got: {result}");
+
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert!(
+            !marker.exists(),
+            "grandchild survived execute_command timeout and created marker"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn execute_command_timeout_kills_background_grandchild_outliving_shell() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("marker");
+        let cwd = dir.path().to_str().unwrap();
+
+        let result = execute_command("(sleep 1.5; touch marker) &", 1, Some(cwd))
+            .await
+            .unwrap();
+        assert!(result.contains("timed out"), "got: {result}");
+
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert!(
+            !marker.exists(),
+            "background grandchild outliving sh survived execute_command timeout"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn smoke_run_timeout_kills_process_group_grandchild() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("marker");
+        let cwd = dir.path().to_str().unwrap();
+
+        let result = smoke_run("(sleep 1.5; touch marker) &", 1, Some(cwd))
+            .await
+            .unwrap();
+        assert!(result.contains("SMOKE OK"), "got: {result}");
+        assert!(result.contains("still running"), "got: {result}");
+
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert!(
+            !marker.exists(),
+            "grandchild survived smoke_run timeout and created marker"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dropping_execute_command_future_kills_process_group_grandchild() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("marker");
+        let cwd = dir.path().to_str().unwrap();
+
+        let fut = execute_command("(sleep 1.0; touch marker) & wait", 30, Some(cwd));
+        let dropped = tokio::time::timeout(Duration::from_millis(200), fut).await;
+        assert!(dropped.is_err(), "expected execute_command to still be running");
+
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert!(
+            !marker.exists(),
+            "grandchild survived dropped execute_command future and created marker"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dropping_smoke_run_future_kills_process_group_grandchild() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("marker");
+        let cwd = dir.path().to_str().unwrap();
+
+        let fut = smoke_run("(sleep 1.0; touch marker) & wait", 30, Some(cwd));
+        let dropped = tokio::time::timeout(Duration::from_millis(200), fut).await;
+        assert!(dropped.is_err(), "expected smoke_run to still be running");
+
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert!(
+            !marker.exists(),
+            "grandchild survived dropped smoke_run future and created marker"
+        );
     }
 }

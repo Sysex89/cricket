@@ -1,17 +1,27 @@
 use anyhow::{Context, Result};
+use futures_util::future::{join_all, Either};
 use log::{debug, info};
 use serde_json::Value;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
 
 use crate::config::Config;
+use crate::hooks::HookRunner;
+use crate::judge::{JudgeConfig, JudgeMode};
 use crate::llm::providers::LLMProvider;
-use crate::llm::{Conversation, Message, RequestBuilder, StdoutSink, ToolCall, ToolChoice, Usage};
+use crate::llm::{
+    cancelled_error, CancelToken, Conversation, Message, RequestBuilder, StdoutSink, ToolCall,
+    ToolChoice, Usage,
+};
+use crate::mcp::McpManager;
 use crate::obs;
+use crate::permissions::{Decision, PermissionPolicy};
 use crate::receipt::{self, ChangeKind, Check, CheckOrigin, FileChange, Receipt, Unverified};
 use crate::router::{ModelRouter, TaskKind};
+use crate::sandbox::{OsSandboxConfig, SharedSandbox};
 use crate::session::{self, Session, VerificationState, VerificationVersion, VerificationCheckpoint};
+use crate::skills::{LoadSkillTool, SharedSkills, SkillCatalog};
 use crate::tools::parse_tool_call;
 use crate::tools::ToolRegistry;
 
@@ -25,7 +35,10 @@ const ADVERTISED_TOOLS: &[&str] = &[
     "list_files",
     "delete_file",
     "search_docs",
+    "load_skill",
     "grep",
+    "repo_map",
+    "find_symbol",
     "bash",
     "smoke_run",
     "git",
@@ -155,6 +168,43 @@ const SCRIPT_INTERPRETERS: &[&str] =
 const SCRIPT_EXTS: &[&str] =
     &["py", "sh", "bash", "zsh", "js", "mjs", "cjs", "ts", "rb", "pl", "php", "lua"];
 
+/// Maximum number of completed turns kept in the in-memory undo stack.
+const MAX_UNDO_TURNS: usize = 20;
+
+/// Maximum number of read-only tool calls executed concurrently in one batch.
+const MAX_PARALLEL_READ_TOOLS: usize = 4;
+
+/// Whether a tool is strictly read-only, non-destructive, and safe to batch
+/// concurrently without approval prompts, checkpoints, or undo capture.
+fn is_parallel_safe_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "read_file"
+            | "grep"
+            | "repo_map"
+            | "find_symbol"
+            | "list_files"
+            | "search_docs"
+            | "load_skill"
+            | "mcp_search"
+            | "git_status"
+            | "git_diff"
+            | "git_log"
+    )
+}
+
+/// Pre- and post-turn raw bytes for a single file modified during a turn.
+struct FileSnapshot {
+    path: std::path::PathBuf,
+    before: Option<Vec<u8>>,
+    after: Option<Vec<u8>>,
+}
+
+/// Reversible file changes captured over one turn.
+struct UndoTurn {
+    files: Vec<FileSnapshot>,
+}
+
 /// The main agent that orchestrates tool usage and LLM interaction
 pub struct Agent {
     config: Config,
@@ -169,6 +219,10 @@ pub struct Agent {
     stream: bool,
     /// Cumulative token usage across the session
     total_usage: Usage,
+    /// Prompt tokens reported by the most recent LLM call with `prompt_tokens > 0`
+    last_prompt_tokens: Option<usize>,
+    /// Estimated tokens of messages added since the last `last_prompt_tokens` update
+    tokens_added_since_usage: usize,
     /// The session this agent is recording into
     session: Session,
     /// Persist the session to disk after each turn
@@ -188,6 +242,8 @@ pub struct Agent {
     /// Confine all tool file access to `config.codebase_path`. Paths resolving
     /// outside it are rejected; bash/git default their cwd to it.
     confine: bool,
+    /// Optional bubblewrap OS sandbox shared with all shell and git tools.
+    os_sandbox: SharedSandbox,
     /// Whether the `bash` and freeform `git` tools are usable this session.
     allow_shell: bool,
     /// Rewrite a terse first request into a tighter, scope-preserving task
@@ -208,6 +264,10 @@ pub struct Agent {
     last_turn_unverified: bool,
     /// A complete recovery snapshot exists; pending files still need checks.
     recovery_ready: bool,
+    /// Last-observed SHA-256 digests of files read, written, or edited by the
+    /// agent, used to guard model-initiated `edit_file` calls against unread or
+    /// externally modified files.
+    read_file_hashes: HashMap<std::path::PathBuf, String>,
     /// Harness receipt for the command in progress, and when it started.
     current_receipt: Option<Receipt>,
     receipt_started: Instant,
@@ -220,6 +280,32 @@ pub struct Agent {
     /// Whether the latest `invoke_tool` reached the tool itself rather than
     /// being rejected first (so a model `smoke_run` really ran).
     tool_executed: bool,
+    /// Snapshot of top-level directory entries captured at session start (and
+    /// refreshed only on `new_session()` / `resume()`), keeping the system
+    /// prompt byte-stable across turns for prompt/KV caching.
+    initial_root_listing: Option<String>,
+    /// Cooperative cancellation token for the active turn (wired to Ctrl-C).
+    cancel_token: CancelToken,
+    /// Declarative deny-first permission rules and per-session approvals.
+    permissions: PermissionPolicy,
+    /// Original pre-turn bytes of files targeted by file-editing tools this turn.
+    current_undo: HashMap<std::path::PathBuf, Option<Vec<u8>>>,
+    /// Stack of completed turns that can be reverted with `/undo`.
+    undo_stack: Vec<UndoTurn>,
+    /// Canonical subdirectories whose nested project instructions have already
+    /// been injected into tool output during the current session.
+    loaded_instruction_dirs: HashSet<std::path::PathBuf>,
+    /// Shared catalog of instruction-only `SKILL.md` skills.
+    skills: SharedSkills,
+    /// Prompt-cache-stable skill index captured at session start (refreshed on
+    /// `new_session()` / `resume()`).
+    initial_skill_index: Option<String>,
+    /// User-global lifecycle hook runner (never loaded from target repos).
+    hooks: HookRunner,
+    /// Optional TypeSafe Jev receipt claim checker configuration.
+    judge: JudgeConfig,
+    /// Connected allowlisted stdio MCP servers and deferred tool catalog.
+    mcp: Option<McpManager>,
 }
 
 /// What a tool call's receipt entry needs from before the call ran.
@@ -236,15 +322,27 @@ impl Agent {
     pub fn new(mut config: Config, llm_provider: Arc<dyn LLMProvider>) -> Result<Self> {
         config.codebase_path = std::fs::canonicalize(&config.codebase_path)
             .context("Cannot resolve project root")?;
+        let cricket_home = crate::session::cricket_home();
+        let os_sandbox: SharedSandbox = Arc::new(std::sync::RwLock::new(None));
+        let skill_catalog = SkillCatalog::discover(&cricket_home, &config.codebase_path);
+        let initial_skill_index = skill_catalog.prompt_index();
+        let skills: SharedSkills = Arc::new(std::sync::RwLock::new(skill_catalog));
+        let hooks = HookRunner::load(&cricket_home);
         let mut tool_registry = ToolRegistry::new();
-        Self::register_default_tools(&mut tool_registry);
+        Self::register_default_tools(&mut tool_registry, os_sandbox.clone(), skills.clone());
 
         let mut session = Session::new(&config.model)?;
+        obs::set_session_id(&session.id);
         session.verification = Some(initial_verification(&config.codebase_path));
+        let initial_root_listing = config.project_root_listing();
         let router = ModelRouter::new(
             config.provider,
             config.model.clone(),
             config.light_model.clone(),
+        );
+        let permissions = PermissionPolicy::load_from_disk(
+            &cricket_home,
+            &config.codebase_path,
         );
 
         Ok(Agent {
@@ -256,6 +354,8 @@ impl Agent {
             auto_approve: false,
             stream: false,
             total_usage: Usage::default(),
+            last_prompt_tokens: None,
+            tokens_added_since_usage: 0,
             session,
             auto_save: true,
             compact_enabled: true,
@@ -264,6 +364,7 @@ impl Agent {
             plan_mode: false,
             force_first_tool: true,
             confine: false,
+            os_sandbox,
             allow_shell: true,
             reprompt: false,
             verify_enabled: true,
@@ -272,13 +373,33 @@ impl Agent {
             router,
             last_turn_unverified: false,
             recovery_ready: false,
+            read_file_hashes: HashMap::new(),
             current_receipt: None,
             receipt_started: Instant::now(),
             last_receipt: None,
             gate_note: None,
             gate_failure: None,
             tool_executed: false,
+            initial_root_listing,
+            cancel_token: CancelToken::new(),
+            permissions,
+            current_undo: HashMap::new(),
+            undo_stack: Vec::new(),
+            loaded_instruction_dirs: HashSet::new(),
+            skills,
+            initial_skill_index,
+            hooks,
+            judge: JudgeConfig::default(),
+            mcp: None,
         })
+    }
+
+    pub fn cancel_token(&self) -> CancelToken {
+        self.cancel_token.clone()
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancel_token.is_cancelled()
     }
 
     pub fn last_turn_unverified(&self) -> bool {
@@ -320,6 +441,12 @@ impl Agent {
         self.compact_enabled = enabled;
     }
 
+    /// Set the context-token threshold that triggers automatic compaction
+    /// (Stage 1 observation masking triggers at 75% of this value). Clamped to at least 1000.
+    pub fn set_compact_threshold(&mut self, tokens: usize) {
+        self.compact_threshold = tokens.max(1000);
+    }
+
     /// Enter/leave read-only plan mode
     pub fn set_plan_mode(&mut self, enabled: bool) {
         self.plan_mode = enabled;
@@ -333,6 +460,31 @@ impl Agent {
     /// Confine all tool file access to the codebase directory.
     pub fn set_confine(&mut self, enabled: bool) {
         self.confine = enabled;
+    }
+
+    /// Enable the Linux bubblewrap OS sandbox for shell and git tools, and
+    /// automatically enable `--confine` path checks. Fails closed if `bwrap` is
+    /// missing or unusable.
+    pub fn enable_os_sandbox(&mut self, allow_network: bool) -> Result<()> {
+        let bwrap_path = crate::sandbox::probe_os_sandbox()?;
+        let root = std::fs::canonicalize(&self.config.codebase_path)
+            .context("Cannot resolve project root for OS sandbox")?;
+        let writable_paths = crate::sandbox::cargo_target_dir_outside_root(&root)
+            .into_iter()
+            .collect();
+        let cfg = OsSandboxConfig {
+            bwrap_path,
+            root,
+            allow_network,
+            writable_paths,
+        };
+        let mut guard = self
+            .os_sandbox
+            .write()
+            .map_err(|_| anyhow::anyhow!("OS sandbox lock poisoned"))?;
+        *guard = Some(cfg);
+        self.confine = true;
+        Ok(())
     }
 
     /// Allow or forbid the `bash` and freeform `git` tools.
@@ -353,6 +505,7 @@ impl Agent {
 
     /// Set how many times the verify-gate may re-run the model after a failed
     /// check before giving up and annotating the answer as unverified.
+    #[cfg(test)]
     pub fn set_max_verify_retries(&mut self, retries: usize) {
         self.max_verify_retries = retries;
     }
@@ -363,17 +516,182 @@ impl Agent {
         self.verify_cmd = cmd.filter(|c| !c.trim().is_empty());
     }
 
-    /// Tools advertised to the model this session, dropping the shell and
-    /// freeform git when they are disabled so the model doesn't try to use them.
-    fn advertised_tools(&self) -> Vec<&'static str> {
-        ADVERTISED_TOOLS
+    /// Configure the optional TypeSafe Jev receipt claim checker.
+    pub fn set_judge(&mut self, cfg: JudgeConfig) {
+        self.judge = cfg;
+    }
+
+    /// Connect explicitly allowlisted stdio MCP servers from `<cricket_home>/mcp.json`
+    /// and register their proxied tools plus deferred `mcp_search`.
+    /// Fails closed under `--no-shell`.
+    pub async fn connect_mcp_servers(&mut self, names: &[String]) -> Result<()> {
+        let cricket_home = crate::session::cricket_home();
+        self.connect_mcp_from(&cricket_home, names).await
+    }
+
+    pub(crate) async fn connect_mcp_from(
+        &mut self,
+        cricket_home: &std::path::Path,
+        names: &[String],
+    ) -> Result<()> {
+        if !self.allow_shell {
+            anyhow::bail!("MCP servers cannot be enabled under --no-shell");
+        }
+        if names.is_empty() {
+            return Ok(());
+        }
+        let (manager, proxy_tools) = McpManager::connect_from_config(cricket_home, names).await?;
+        if manager.has_tools() {
+            self.tool_registry.register(manager.search_tool());
+        }
+        for tool in proxy_tools {
+            self.tool_registry.register(tool);
+        }
+        self.mcp = Some(manager);
+        Ok(())
+    }
+
+    /// Add an allow permission rule (e.g. `bash(cargo test:*)`).
+    pub fn add_allow_rule(&mut self, rule: &str) -> Result<()> {
+        self.permissions.add_allow_rule(rule)
+    }
+
+    /// Add a deny permission rule (always beats allow, session approvals, and `-y`).
+    pub fn add_deny_rule(&mut self, rule: &str) -> Result<()> {
+        self.permissions.add_deny_rule(rule)
+    }
+
+    /// Replace the active permission policy (used in unit tests for isolation).
+    #[cfg(test)]
+    pub fn set_permissions(&mut self, permissions: PermissionPolicy) {
+        self.permissions = permissions;
+    }
+
+    /// Replace the active lifecycle hook runner (used in unit tests for isolation).
+    #[cfg(test)]
+    pub fn set_hooks(&mut self, hooks: HookRunner) {
+        self.hooks = hooks;
+    }
+
+    /// Replace the active skill catalog and refresh the frozen prompt index
+    /// (used in unit tests for isolation).
+    #[cfg(test)]
+    pub fn set_skills(&mut self, catalog: SkillCatalog) {
+        self.initial_skill_index = catalog.prompt_index();
+        if let Ok(mut guard) = self.skills.write() {
+            *guard = catalog;
+        }
+    }
+
+    fn refresh_skills(&mut self) {
+        let catalog = SkillCatalog::discover(
+            &crate::session::cricket_home(),
+            &self.config.codebase_path,
+        );
+        self.initial_skill_index = catalog.prompt_index();
+        if let Ok(mut guard) = self.skills.write() {
+            *guard = catalog;
+        }
+    }
+
+    fn is_batchable_tool(&self, name: &str) -> bool {
+        is_parallel_safe_tool(name) && !(self.allow_shell && self.hooks.has_hooks_for(name))
+    }
+
+    /// Revert all file changes made by the most recent turn if none of those
+    /// files were modified externally afterward.
+    pub fn undo_last_turn(&mut self) -> Result<String> {
+        let Some(turn) = self.undo_stack.pop() else {
+            return Ok("Nothing to undo.".to_string());
+        };
+        for snap in &turn.files {
+            if std::fs::read(&snap.path).ok() != snap.after {
+                let display = self.receipt_path(snap.path.clone()).display().to_string();
+                self.undo_stack.push(turn);
+                return Err(anyhow::anyhow!(
+                    "Cannot undo: '{}' was modified externally since the last turn.",
+                    display
+                ));
+            }
+        }
+        let mut restored = Vec::new();
+        let mut removed = Vec::new();
+        for snap in &turn.files {
+            let display = self.receipt_path(snap.path.clone()).display().to_string();
+            match &snap.before {
+                Some(bytes) => {
+                    if let Some(parent) = snap.path.parent() {
+                        std::fs::create_dir_all(parent)?;
+                    }
+                    std::fs::write(&snap.path, bytes)?;
+                    self.read_file_hashes
+                        .insert(snap.path.clone(), bytes_sha256(bytes));
+                    restored.push(display);
+                }
+                None => {
+                    if snap.path.exists() || std::fs::symlink_metadata(&snap.path).is_ok() {
+                        std::fs::remove_file(&snap.path)?;
+                    }
+                    self.read_file_hashes.remove(&snap.path);
+                    removed.push(display);
+                }
+            }
+        }
+        self.refresh_verification();
+        self.persist()?;
+        let mut parts = Vec::new();
+        if !restored.is_empty() {
+            parts.push(format!("restored {} ({})", restored.len(), restored.join(", ")));
+        }
+        if !removed.is_empty() {
+            parts.push(format!("removed {} ({})", removed.len(), removed.join(", ")));
+        }
+        Ok(format!("Undid last turn: {}.", parts.join("; ")))
+    }
+
+    /// Tools advertised to the model this session, dropping shell/freeform git
+    /// when disabled and swapping destructive tools for read-only git helpers
+    /// in plan mode so the model doesn't try to use blocked tools.
+    fn advertised_tools(&self) -> Vec<String> {
+        let mut tools: Vec<String> = ADVERTISED_TOOLS
             .iter()
             .copied()
             .filter(|t| self.allow_shell || (*t != "bash" && *t != "git" && *t != "smoke_run" && !t.starts_with("git_")))
             // Only offer search_docs when there's actually something to search and
             // we can reach it: under --confine the docs live outside the root.
             .filter(|t| *t != "search_docs" || (!self.confine && docs_available()))
-            .collect()
+            .filter(|t| {
+                *t != "load_skill"
+                    || !self.skills.read().map(|s| s.is_empty()).unwrap_or(true)
+            })
+            .filter(|t| !self.plan_mode || !self.tool_registry.is_destructive(t))
+            .map(str::to_string)
+            .collect();
+
+        if self.plan_mode && self.allow_shell {
+            for helper in ["git_status", "git_diff", "git_log"] {
+                if !tools.iter().any(|t| t == helper) {
+                    tools.push(helper.to_string());
+                }
+            }
+        }
+
+        if self.allow_shell {
+            if let Some(mcp) = &self.mcp {
+                if mcp.has_tools() {
+                    tools.push("mcp_search".to_string());
+                    for name in mcp.discovered_tools() {
+                        if (!self.plan_mode || !self.tool_registry.is_destructive(&name))
+                            && !tools.iter().any(|t| t == &name)
+                        {
+                            tools.push(name);
+                        }
+                    }
+                }
+            }
+        }
+
+        tools
     }
 
     /// Whether the agent is currently in plan mode
@@ -414,8 +732,17 @@ impl Agent {
         state.version = VerificationVersion::V2;
         state.scan_incomplete |= interrupted || repaired;
         self.conversation.set_messages(session.messages.clone());
+        self.last_prompt_tokens = None;
+        self.tokens_added_since_usage = 0;
         self.session = session;
+        obs::set_session_id(&self.session.id);
+        self.initial_root_listing = self.config.project_root_listing();
+        self.refresh_skills();
         self.recovery_ready = false;
+        self.read_file_hashes.clear();
+        self.current_undo.clear();
+        self.undo_stack.clear();
+        self.loaded_instruction_dirs.clear();
         self.last_turn_unverified = false;
         self.refresh_verification();
         Ok(())
@@ -427,7 +754,16 @@ impl Agent {
         let mut session = Session::new(&self.config.model)?;
         session.verification = self.session.verification.clone();
         self.conversation.clear();
+        self.last_prompt_tokens = None;
+        self.tokens_added_since_usage = 0;
+        self.read_file_hashes.clear();
+        self.current_undo.clear();
+        self.undo_stack.clear();
+        self.loaded_instruction_dirs.clear();
         self.session = session;
+        obs::set_session_id(&self.session.id);
+        self.initial_root_listing = self.config.project_root_listing();
+        self.refresh_skills();
         Ok(())
     }
 
@@ -531,6 +867,9 @@ impl Agent {
 
     async fn execute_direct_call(&mut self, tool_name: String, args: HashMap<String, Value>) -> Result<String> {
         debug!("Direct tool call: {}", tool_name);
+        if self.is_cancelled() {
+            return Err(cancelled_error());
+        }
         if self.plan_mode && self.tool_registry.is_destructive(&tool_name) {
             return Err(anyhow::anyhow!(
                 "Blocked: '{}' is not allowed in plan mode (read-only).",
@@ -538,14 +877,40 @@ impl Agent {
             ));
         }
         self.check_tool_policy(&tool_name, &args)?;
-        if self.tool_registry.is_destructive(&tool_name) && !self.approve(&tool_name, &args) {
-            return Err(anyhow::anyhow!("Skipped: user declined to run {}.", tool_name));
+        match self
+            .permissions
+            .evaluate(&tool_name, &args, &self.config.abs_codebase_path())
+        {
+            Decision::Deny(rule) => {
+                return Err(anyhow::anyhow!("Blocked by permission rule '{}'", rule));
+            }
+            Decision::Allow => {}
+            Decision::Ask => {
+                if self.tool_registry.is_destructive(&tool_name) && !self.approve(&tool_name, &args)
+                {
+                    return Err(anyhow::anyhow!("Skipped: user declined to run {}.", tool_name));
+                }
+            }
         }
         self.last_turn_unverified = false;
-        let call = ToolCall { id: "direct".into(), name: tool_name.clone(),
-            arguments: serde_json::to_value(&args)? };
+        let call = ToolCall {
+            id: "direct".into(),
+            name: tool_name.clone(),
+            arguments: serde_json::to_value(&args)?,
+            parse_error: None,
+        };
         let probe = self.receipt_probe(&tool_name, &call.arguments);
-        let result = self.invoke_tool(&tool_name, args).await;
+        let timer = obs::Timer::start();
+        let result = self.invoke_tool(&tool_name, args.clone()).await;
+        if result.is_ok() {
+            self.record_file_hash(&tool_name, &args);
+        }
+        let dur = timer.elapsed_ms();
+        obs::log_tool_call(&tool_name, dur, result.is_ok(), None);
+        if self.is_cancelled() && result.is_err() {
+            self.refresh_verification();
+            return Err(cancelled_error());
+        }
         self.refresh_verification();
         let receipt_text = match &result { Ok(text) => text.as_str(), Err(_) => "Error" };
         self.record_receipt_effects(&tool_name, &call.arguments, probe, receipt_text);
@@ -565,6 +930,7 @@ impl Agent {
                 Ok(format!("{}\n\n{}", text, note))
             }
             GateOutcome::Retry(note) => Err(anyhow::anyhow!("{}", note)),
+            GateOutcome::Cancelled => Err(cancelled_error()),
         };
     }
 
@@ -574,10 +940,57 @@ impl Agent {
         self.start_receipt();
         self.refresh_verification();
         let result = self.run_turn_inner(input).await;
+        if let Ok(ref answer) = result {
+            if self.judge.mode != JudgeMode::Off && !answer.trim().is_empty() {
+                let (checks_run, files_changed): (Vec<String>, Vec<String>) = self
+                    .current_receipt
+                    .as_ref()
+                    .map(|r| {
+                        (
+                            r.checks.iter().map(|c| c.command.clone()).collect(),
+                            r.changes
+                                .iter()
+                                .map(|c| c.path.to_string_lossy().replace('\\', "/"))
+                                .collect(),
+                        )
+                    })
+                    .unwrap_or_default();
+                let claims = crate::judge::evaluate_claims(
+                    &self.judge,
+                    answer,
+                    &checks_run,
+                    &files_changed,
+                )
+                .await;
+                if !claims.is_empty() {
+                    self.with_receipt(|r| r.claims = claims);
+                }
+            }
+        }
         self.finish_turn(result)
     }
 
     fn finish_turn(&mut self, result: Result<String>) -> Result<String> {
+        let mut files: Vec<FileSnapshot> = self
+            .current_undo
+            .drain()
+            .filter_map(|(path, before)| {
+                let after = std::fs::read(&path).ok();
+                if before != after {
+                    Some(FileSnapshot { path, before, after })
+                } else {
+                    None
+                }
+            })
+            .collect();
+        files.sort_by(|a, b| a.path.cmp(&b.path));
+        if !files.is_empty() {
+            self.undo_stack.push(UndoTurn { files });
+            if self.undo_stack.len() > MAX_UNDO_TURNS {
+                let overflow = self.undo_stack.len() - MAX_UNDO_TURNS;
+                self.undo_stack.drain(0..overflow);
+            }
+        }
         let result = match (result, self.persist()) {
             (Ok(answer), Ok(())) => Ok(answer),
             (Err(error), Ok(())) => Err(error),
@@ -585,14 +998,17 @@ impl Agent {
             (Err(error), Err(save_error)) => Err(error.context(format!("{:#}", save_error))),
         };
         self.finish_receipt(result.is_err());
+        obs::end_turn();
         result
     }
 
     fn start_receipt(&mut self) {
+        let _ = obs::start_turn();
         self.current_receipt = Some(Receipt::new(self.router.main_model()));
         self.receipt_started = Instant::now();
         self.gate_note = None;
         self.gate_failure = None;
+        self.current_undo.clear();
     }
 
     fn with_receipt(&mut self, f: impl FnOnce(&mut Receipt)) {
@@ -730,11 +1146,20 @@ impl Agent {
     /// tools it requests, feed the results back, and repeat until it produces a
     /// final answer or we hit the iteration cap.
     async fn run_turn_inner(&mut self, input: &str) -> Result<String> {
+        if self.is_cancelled() {
+            return Err(cancelled_error());
+        }
         // Optionally sharpen a terse first request before acting on it. Only on
         // the first turn ("in the beginning") and never destructively — it's one
         // text-only model call that rewrites the request.
         let input_owned: String = if self.reprompt && self.conversation.get_messages().is_empty() {
-            match self.reprompt_request(input).await {
+            let cancel = self.cancel_token.clone();
+            let reprompt_res = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(cancelled_error()),
+                res = self.reprompt_request(input) => res,
+            };
+            match reprompt_res {
                 Ok(r) if !r.trim().is_empty() => {
                     let r = r.trim().to_string();
                     println!("\n── reprompt ──────────────────────────────");
@@ -753,9 +1178,14 @@ impl Agent {
         };
         let input = input_owned.as_str();
 
-        self.conversation.add_message("user", input);
+        self.conversation.add_user_message(input);
+        self.tokens_added_since_usage = self
+            .tokens_added_since_usage
+            .saturating_add(crate::llm::estimate_tokens(&[Message::new("user", input)]));
 
-        let mut system_prompt = self.config.get_system_prompt();
+        let mut system_prompt = self
+            .config
+            .get_system_prompt_with_listing(self.initial_root_listing.as_deref());
         if self.plan_mode {
             system_prompt.push_str(PLAN_MODE_SUFFIX);
         } else if self.allow_shell {
@@ -770,7 +1200,9 @@ impl Agent {
                 system_prompt.push_str(&hint);
             }
         }
-        let tools = self.tool_registry.tool_specs(&self.advertised_tools());
+        if let Some(index) = &self.initial_skill_index {
+            system_prompt.push_str(index);
+        }
 
         // Verify-gate state for this turn: runnable files written that no
         // deterministic check has passed yet, the gate's remaining retry budget,
@@ -781,8 +1213,21 @@ impl Agent {
         let mut last_verify_failure: Option<String> = None;
 
         for iteration in 0..self.max_iterations {
-            // Summarize older history if the conversation has grown too large.
-            self.maybe_compact().await;
+            if self.is_cancelled() {
+                return Err(cancelled_error());
+            }
+            // Refresh advertised specs per iteration so tools unlocked by
+            // `mcp_search` become callable on the next round trip.
+            let tools = self.tool_registry.tool_specs(&self.advertised_tools());
+            // Stage 1: mask stale tool outputs before deciding whether to run Stage 2 summarization.
+            self.maybe_mask_observations();
+            // Stage 2: summarize older history if the conversation is still too large.
+            let cancel = self.cancel_token.clone();
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(cancelled_error()),
+                _ = self.maybe_compact() => {}
+            }
 
             // On the first turn, require a tool call so cheap models inspect the
             // codebase instead of asking the user which project they mean. Needs
@@ -809,25 +1254,39 @@ impl Agent {
                 .with_temperature(self.config.temperature)
                 .with_stream(false)
                 .with_tool_choice(tool_choice)
+                .with_strict_tools(self.config.strict_tools)
                 .add_system_message(&system_prompt)
                 .with_messages(self.conversation.get_messages())
                 .with_tools(tools.clone())
                 .build();
 
+            let cancel = self.cancel_token.clone();
             let response = if stream_now {
                 let mut sink = StdoutSink;
-                self.llm_provider
-                    .chat_stream(request, &mut sink)
-                    .await
-                    .context("Failed to get response from LLM")?
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => {
+                        println!();
+                        return Err(cancelled_error());
+                    }
+                    res = self.llm_provider.chat_stream(request, &mut sink) => {
+                        res.context("Failed to get response from LLM")?
+                    }
+                }
             } else {
-                self.llm_provider
-                    .chat(request)
-                    .await
-                    .context("Failed to get response from LLM")?
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return Err(cancelled_error()),
+                    res = self.llm_provider.chat(request) => {
+                        res.context("Failed to get response from LLM")?
+                    }
+                }
             };
 
             self.record_usage(&response.usage);
+            if let Some(reasoning) = response.reasoning.as_deref().filter(|r| !r.is_empty()) {
+                debug!("reasoning: {} chars", reasoning.chars().count());
+            }
 
             // No tool calls => the model wants to finish. Run the verify-gate
             // first: if it wrote runnable code this turn that nothing has
@@ -849,8 +1308,8 @@ impl Agent {
                         if stream_now && !response.content.trim().is_empty() {
                             println!();
                         }
-                        self.conversation.add_message("assistant", &response.content);
-                        self.conversation.add_message("user", &observation);
+                        self.push_message(Message::new("assistant", &response.content));
+                        self.push_message(Message::new("user", &observation));
                         continue;
                     }
                     // Accept the finish, appending an honest "unverified" note
@@ -863,7 +1322,7 @@ impl Agent {
                             Some(n) => format!("{}\n\n{}", response.content.trim_end(), n),
                             None => response.content.clone(),
                         };
-                        self.conversation.add_message("assistant", &answer);
+                        self.push_message(Message::new("assistant", &answer));
                         if stream_now {
                             // The model text already streamed; print only the note.
                             match &note {
@@ -874,6 +1333,7 @@ impl Agent {
                         }
                         return Ok(answer);
                     }
+                    GateOutcome::Cancelled => return Err(cancelled_error()),
                 }
             }
 
@@ -889,27 +1349,93 @@ impl Agent {
             } else if !interim.trim().is_empty() {
                 println!("{}", interim);
             }
-            self.conversation.push(Message::assistant_tool_calls(
+            self.push_message(Message::assistant_tool_calls(
                 interim,
                 response.tool_calls.clone(),
             ));
 
-            // Execute each requested call and feed results back. Tool errors are
-            // returned to the model so it can recover rather than aborting.
-            for call in response.tool_calls.clone() {
+            // Execute each requested call and feed results back. Contiguous runs
+            // of >= 2 strictly read-only tools execute concurrently (bounded by
+            // `MAX_PARALLEL_READ_TOOLS`) while preserving exact call order; all
+            // other calls run sequentially. Tool errors are returned to the
+            // model so it can recover rather than aborting.
+            let tool_calls = response.tool_calls.clone();
+            let mut i = 0;
+            while i < tool_calls.len() {
+                if self.is_batchable_tool(&tool_calls[i].name) {
+                    let mut run_end = i + 1;
+                    while run_end < tool_calls.len()
+                        && self.is_batchable_tool(&tool_calls[run_end].name)
+                    {
+                        run_end += 1;
+                    }
+                    if run_end - i >= 2 {
+                        if self.is_cancelled() {
+                            for remaining in &tool_calls[i..] {
+                                self.push_message(Message::tool_result(
+                                    &remaining.id,
+                                    &remaining.name,
+                                    "Cancelled by user before execution.",
+                                ));
+                            }
+                            return Err(cancelled_error());
+                        }
+                        let cancelled = self.run_parallel_read_batch(&tool_calls[i..run_end]).await;
+                        self.refresh_verification();
+                        pending_verify = self.pending_verification();
+                        if cancelled {
+                            for remaining in &tool_calls[run_end..] {
+                                self.push_message(Message::tool_result(
+                                    &remaining.id,
+                                    &remaining.name,
+                                    "Cancelled by user before execution.",
+                                ));
+                            }
+                            return Err(cancelled_error());
+                        }
+                        i = run_end;
+                        continue;
+                    }
+                }
+                let call = &tool_calls[i];
+                if self.is_cancelled() {
+                    for remaining in &tool_calls[i..] {
+                        self.push_message(Message::tool_result(
+                            &remaining.id,
+                            &remaining.name,
+                            "Cancelled by user before execution.",
+                        ));
+                    }
+                    return Err(cancelled_error());
+                }
                 self.with_receipt(Receipt::bump_tool_calls);
                 let probe = self.receipt_probe(&call.name, &call.arguments);
-                let result_text = match self.run_tool_call(&call).await {
-                    Ok(text) => text,
+                let call_res = self.run_tool_call(call).await;
+                let interrupted = self.is_cancelled();
+                let result_text = match &call_res {
+                    Ok(text) => text.clone(),
+                    Err(_) if interrupted => "Cancelled by user before execution.".to_string(),
                     Err(e) => format!("Error: {:#}", e),
                 };
                 self.refresh_verification();
                 self.record_receipt_effects(&call.name, &call.arguments, probe, &result_text);
                 pending_verify = self.pending_verification();
-                if call.name != "delete_file" { self.update_verify_state(&call, &result_text, &mut pending_verify); }
+                if call_res.is_ok() && call.name != "delete_file" {
+                    self.update_verify_state(call, &result_text, &mut pending_verify);
+                }
                 self.set_pending_verification(&pending_verify);
-                self.conversation
-                    .push(Message::tool_result(&call.id, &call.name, &result_text));
+                self.push_message(Message::tool_result(&call.id, &call.name, &result_text));
+                if interrupted {
+                    for remaining in &tool_calls[i + 1..] {
+                        self.push_message(Message::tool_result(
+                            &remaining.id,
+                            &remaining.name,
+                            "Cancelled by user before execution.",
+                        ));
+                    }
+                    return Err(cancelled_error());
+                }
+                i += 1;
             }
         }
 
@@ -919,20 +1445,250 @@ impl Agent {
         ))
     }
 
+    /// Pre-validate, execute concurrently (bounded by `MAX_PARALLEL_READ_TOOLS`),
+    /// and record results in exact original order for a contiguous run of
+    /// read-only parallel-safe tool calls. Returns `true` if cancellation was
+    /// observed before or during the batch.
+    async fn run_parallel_read_batch(&mut self, calls: &[ToolCall]) -> bool {
+        enum PreparedCall {
+            Failed(String),
+            Ready {
+                tool: Arc<dyn crate::tools::Tool>,
+                args: HashMap<String, Value>,
+            },
+        }
+
+        let api_key = self.config.api_key.clone();
+        let root = self.config.abs_codebase_path();
+        let mut prepared = Vec::with_capacity(calls.len());
+
+        for call in calls {
+            let tool = match self.tool_registry.get(&call.name) {
+                Some(t) => Arc::clone(t),
+                None => {
+                    let msg = format!(
+                        "Unknown tool '{}'. Available tools: {}",
+                        call.name,
+                        self.advertised_tools().join(", ")
+                    );
+                    prepared.push(PreparedCall::Failed(crate::security::redact(
+                        &msg,
+                        api_key.as_deref(),
+                    )));
+                    continue;
+                }
+            };
+
+            if let Some(err) = &call.parse_error {
+                let msg = format!(
+                    "Invalid JSON arguments for tool '{}': {}. Pass a valid JSON object.",
+                    call.name, err
+                );
+                prepared.push(PreparedCall::Failed(crate::security::redact(
+                    &msg,
+                    api_key.as_deref(),
+                )));
+                continue;
+            }
+
+            let args: HashMap<String, Value> = call
+                .arguments
+                .as_object()
+                .map(|o| {
+                    o.iter()
+                        .filter(|(_, v)| !v.is_null())
+                        .map(|(k, v)| (k.clone(), v.clone()))
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            let normalized_args = match self.prepare_tool_args(&call.name, args) {
+                Ok(a) => a,
+                Err(e) => {
+                    let msg = format!("{:#}", e);
+                    prepared.push(PreparedCall::Failed(crate::security::redact(
+                        &msg,
+                        api_key.as_deref(),
+                    )));
+                    continue;
+                }
+            };
+
+            if let Decision::Deny(rule) =
+                self.permissions.evaluate(&call.name, &normalized_args, &root)
+            {
+                let msg = format!("Blocked by permission rule '{}'", rule);
+                prepared.push(PreparedCall::Failed(crate::security::redact(
+                    &msg,
+                    api_key.as_deref(),
+                )));
+                continue;
+            }
+
+            info!(
+                "→ {}({})",
+                call.name,
+                crate::security::redact(&compact_args(&normalized_args), api_key.as_deref())
+            );
+            prepared.push(PreparedCall::Ready {
+                tool,
+                args: normalized_args,
+            });
+        }
+
+        let semaphore = Arc::new(tokio::sync::Semaphore::new(MAX_PARALLEL_READ_TOOLS));
+        let cancel = self.cancel_token.clone();
+        let mut recorded_args: Vec<Option<HashMap<String, Value>>> =
+            Vec::with_capacity(calls.len());
+        let mut tasks = Vec::with_capacity(calls.len());
+
+        for (call, item) in calls.iter().zip(prepared) {
+            match item {
+                PreparedCall::Failed(err_msg) => {
+                    recorded_args.push(None);
+                    tasks.push(Either::Left(std::future::ready((
+                        Err(err_msg),
+                        0u64,
+                        false,
+                    ))));
+                }
+                PreparedCall::Ready { tool, args } => {
+                    recorded_args.push(Some(args.clone()));
+                    let sem = Arc::clone(&semaphore);
+                    let cancel = cancel.clone();
+                    let task_api_key = api_key.clone();
+                    let join_api_key = api_key.clone();
+                    let tool_name = call.name.clone();
+                    let handle = tokio::spawn(async move {
+                        let timer = obs::Timer::start();
+                        let _permit = tokio::select! {
+                            biased;
+                            _ = cancel.cancelled() => {
+                                return (
+                                    Err("Cancelled by user before execution.".to_string()),
+                                    timer.elapsed_ms(),
+                                    true,
+                                );
+                            }
+                            permit = sem.acquire_owned() => match permit {
+                                Ok(p) => p,
+                                Err(_) => {
+                                    return (
+                                        Err("Tool execution semaphore closed.".to_string()),
+                                        timer.elapsed_ms(),
+                                        false,
+                                    );
+                                }
+                            },
+                        };
+                        let res = tokio::select! {
+                            biased;
+                            _ = cancel.cancelled() => {
+                                return (
+                                    Err("Cancelled by user before execution.".to_string()),
+                                    timer.elapsed_ms(),
+                                    true,
+                                );
+                            }
+                            res = tool.execute(args) => res,
+                        };
+                        let dur = timer.elapsed_ms();
+                        let outcome = match res {
+                            Ok(text) => Ok(crate::security::redact(&text, task_api_key.as_deref())),
+                            Err(e) => {
+                                let wrapped =
+                                    e.context(format!("Failed to execute tool '{}'", tool_name));
+                                Err(crate::security::redact(
+                                    &format!("{:#}", wrapped),
+                                    task_api_key.as_deref(),
+                                ))
+                            }
+                        };
+                        (outcome, dur, false)
+                    });
+                    tasks.push(Either::Right(async move {
+                        match handle.await {
+                            Ok(out) => out,
+                            Err(join_err) => (
+                                Err(crate::security::redact(
+                                    &format!("Tool task failed: {}", join_err),
+                                    join_api_key.as_deref(),
+                                )),
+                                0u64,
+                                false,
+                            ),
+                        }
+                    }));
+                }
+            }
+        }
+
+        let outcomes = join_all(tasks).await;
+        let mut any_cancelled = false;
+
+        for ((call, maybe_args), (res, dur, cancelled)) in
+            calls.iter().zip(recorded_args).zip(outcomes)
+        {
+            self.with_receipt(Receipt::bump_tool_calls);
+            let is_ok = res.is_ok() && !cancelled;
+            obs::log_tool_call(&call.name, dur, is_ok, None);
+            if is_ok {
+                if let Some(ref norm_args) = maybe_args {
+                    self.record_file_hash(&call.name, norm_args);
+                }
+            }
+            let result_text = if cancelled {
+                any_cancelled = true;
+                "Cancelled by user before execution.".to_string()
+            } else {
+                match res {
+                    Ok(mut text) => {
+                        if tool_succeeded(&text) {
+                            if let Some(ref norm_args) = maybe_args {
+                                let suffix = self.scoped_instructions_suffix(&call.name, norm_args);
+                                if !suffix.is_empty() {
+                                    text.push_str(&suffix);
+                                }
+                            }
+                        }
+                        text
+                    }
+                    Err(msg) => format!("Error: {}", msg),
+                }
+            };
+            self.push_message(Message::tool_result(&call.id, &call.name, &result_text));
+        }
+
+        any_cancelled || self.is_cancelled()
+    }
+
     /// Validate, gate, and execute a single tool call from the model.
     async fn run_tool_call(&mut self, call: &ToolCall) -> Result<String> {
         if self.tool_registry.get(&call.name).is_none() {
             return Err(anyhow::anyhow!(
                 "Unknown tool '{}'. Available tools: {}",
                 call.name,
-                ADVERTISED_TOOLS.join(", ")
+                self.advertised_tools().join(", ")
+            ));
+        }
+
+        if let Some(err) = &call.parse_error {
+            return Err(anyhow::anyhow!(
+                "Invalid JSON arguments for tool '{}': {}. Pass a valid JSON object.",
+                call.name,
+                err
             ));
         }
 
         let args: HashMap<String, Value> = call
             .arguments
             .as_object()
-            .map(|o| o.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+            .map(|o| {
+                o.iter()
+                    .filter(|(_, v)| !v.is_null())
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect()
+            })
             .unwrap_or_default();
 
         if self.plan_mode && self.tool_registry.is_destructive(&call.name) {
@@ -945,19 +1701,126 @@ impl Agent {
 
         self.check_tool_policy(&call.name, &args)?;
 
-        if self.tool_registry.is_destructive(&call.name) && !self.approve(&call.name, &args) {
-            return Err(anyhow::anyhow!("User declined to run {}.", call.name));
+        if call.name == "edit_file" {
+            self.check_edit_read_guard(&args)?;
+        }
+
+        match self
+            .permissions
+            .evaluate(&call.name, &args, &self.config.abs_codebase_path())
+        {
+            Decision::Deny(rule) => {
+                return Err(anyhow::anyhow!("Blocked by permission rule '{}'", rule));
+            }
+            Decision::Allow => {}
+            Decision::Ask => {
+                if self.tool_registry.is_destructive(&call.name) && !self.approve(&call.name, &args)
+                {
+                    return Err(anyhow::anyhow!("User declined to run {}.", call.name));
+                }
+            }
+        }
+
+        let hook_cwd = self.config.abs_codebase_path();
+        let run_hooks = self.allow_shell && self.hooks.has_hooks_for(&call.name);
+        if run_hooks {
+            let cancel = self.cancel_token.clone();
+            let api_key = self.config.api_key.as_deref();
+            let pre_res = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => Err(cancelled_error()),
+                res = self.hooks.run_pre_tool_use(&call.name, &args, &hook_cwd, api_key) => res,
+            };
+            pre_res?;
         }
 
         info!("→ {}({})", call.name, crate::security::redact(&compact_args(&args), self.config.api_key.as_deref()));
         let timer = obs::Timer::start();
-        let res = self.invoke_tool(&call.name, args).await;
-        let dur = timer.elapsed_ms();
-        match &res {
-            Ok(_) => obs::log_tool_call(&call.name, dur, true, None),
-            Err(_) => obs::log_tool_call(&call.name, dur, false, None),
+        let res = self.invoke_tool(&call.name, args.clone()).await;
+        if res.is_ok() {
+            self.record_file_hash(&call.name, &args);
         }
-        res
+        let dur = timer.elapsed_ms();
+        match res {
+            Ok(mut text) => {
+                obs::log_tool_call(&call.name, dur, true, None);
+                let succeeded = tool_succeeded(&text);
+                let hook_note = if run_hooks && !self.is_cancelled() {
+                    let api_key = self.config.api_key.as_deref();
+                    self.hooks
+                        .run_post_tool_use(&call.name, &args, &hook_cwd, succeeded, &text, api_key)
+                        .await
+                } else {
+                    None
+                };
+                if succeeded {
+                    let suffix = self.scoped_instructions_suffix(&call.name, &args);
+                    if !suffix.is_empty() {
+                        text.push_str(&suffix);
+                    }
+                }
+                if let Some(note) = hook_note {
+                    text.push_str(&note);
+                }
+                Ok(text)
+            }
+            Err(e) => {
+                obs::log_tool_call(&call.name, dur, false, None);
+                if run_hooks && !self.is_cancelled() {
+                    let preview = format!("{:#}", e);
+                    let api_key = self.config.api_key.as_deref();
+                    if let Some(note) = self
+                        .hooks
+                        .run_post_tool_use(&call.name, &args, &hook_cwd, false, &preview, api_key)
+                        .await
+                    {
+                        return Err(anyhow::anyhow!("{}{}", preview, note));
+                    }
+                }
+                Err(e)
+            }
+        }
+    }
+
+    /// Return any not-yet-injected nested project instructions along `path`
+    /// for file/search tools, marking newly discovered directories as loaded
+    /// for the rest of the session without mutating the cached system prompt.
+    fn scoped_instructions_suffix(
+        &mut self,
+        tool_name: &str,
+        args: &HashMap<String, Value>,
+    ) -> String {
+        if !matches!(
+            tool_name,
+            "read_file"
+                | "edit_file"
+                | "write_file"
+                | "list_files"
+                | "grep"
+                | "repo_map"
+                | "find_symbol"
+        ) {
+            return String::new();
+        }
+        let path = args.get("path").and_then(|v| v.as_str()).unwrap_or(".");
+        let root = self.config.abs_codebase_path();
+        let mut out = String::new();
+        for (dir, content) in self.config.load_scoped_instructions(std::path::Path::new(path)) {
+            if !self.loaded_instruction_dirs.insert(dir.clone()) {
+                continue;
+            }
+            let rel_dir = dir
+                .strip_prefix(&root)
+                .unwrap_or(&dir)
+                .to_string_lossy()
+                .replace('\\', "/");
+            let redacted = crate::security::redact(&content, self.config.api_key.as_deref());
+            out.push_str(&format!(
+                "\n\n[Scoped instructions from {}]\n{}",
+                rel_dir, redacted
+            ));
+        }
+        out
     }
 
     /// Resolve the working directory for a shell/git tool call, anchoring it to
@@ -988,7 +1851,10 @@ impl Agent {
             }
         };
 
-        Ok(resolved.to_str().map(|s| s.to_string()))
+        let s = resolved
+            .to_str()
+            .ok_or_else(|| anyhow::anyhow!("Resolved working directory is not valid UTF-8"))?;
+        Ok(Some(s.to_string()))
     }
 
     /// Whether the verify-gate can actually run a check this session: the shell
@@ -1011,6 +1877,62 @@ impl Agent {
     fn resolve_under_root(&self, path: &str) -> std::path::PathBuf {
         let absolute = self.resolve_raw_under_root(path);
         std::fs::canonicalize(&absolute).unwrap_or(absolute)
+    }
+
+    /// Resolve a file tool's path to its canonical absolute path (honoring `--confine`).
+    fn tracked_file_path(&self, raw_path: &str) -> Option<std::path::PathBuf> {
+        let path = if self.confine {
+            crate::sandbox::confine(&self.config.codebase_path, std::path::Path::new(raw_path)).ok()?
+        } else {
+            self.resolve_under_root(raw_path)
+        };
+        Some(std::fs::canonicalize(&path).unwrap_or(path))
+    }
+
+    /// Record the current SHA-256 of a file after a successful read/write/edit.
+    fn record_file_hash(&mut self, tool_name: &str, args: &HashMap<String, Value>) {
+        if !matches!(tool_name, "read_file" | "write_file" | "edit_file") {
+            return;
+        }
+        if let Some(raw_path) = args.get("path").and_then(|v| v.as_str()) {
+            if let Some(canonical) = self.tracked_file_path(raw_path) {
+                if let Some(hash) = file_sha256(&canonical) {
+                    self.read_file_hashes.insert(canonical, hash);
+                }
+            }
+        }
+    }
+
+    /// Require model-initiated `edit_file` calls to either target a file already
+    /// read/written with an unchanged SHA-256 digest, or supply a `start_anchor`.
+    fn check_edit_read_guard(&self, args: &HashMap<String, Value>) -> Result<()> {
+        let Some(raw_path) = args.get("path").and_then(|v| v.as_str()) else {
+            return Ok(());
+        };
+        let Some(canonical) = self.tracked_file_path(raw_path) else {
+            return Ok(());
+        };
+        let has_start_anchor = args
+            .get("start_anchor")
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| !s.trim().is_empty());
+
+        if let Some(recorded) = self.read_file_hashes.get(&canonical) {
+            if let Some(current) = file_sha256(&canonical) {
+                if current != *recorded {
+                    return Err(anyhow::anyhow!(
+                        "File '{}' changed on disk since you last read it. Call read_file first to inspect the latest contents before editing.",
+                        raw_path
+                    ));
+                }
+            }
+        } else if !has_start_anchor {
+            return Err(anyhow::anyhow!(
+                "Read '{}' with read_file before editing it so you have exact content and line:hash anchors.",
+                raw_path
+            ));
+        }
+        Ok(())
     }
 
     /// Update the per-turn verify state from a just-executed tool call.
@@ -1052,54 +1974,65 @@ impl Agent {
     /// `.cricket/verify` file in the codebase root. Returns the first non-empty
     /// one. An explicit override is the most robust rung — it sidesteps guessing
     /// a checker entirely for projects where the user knows the right command.
-    fn verify_override(&self) -> Option<String> {
+    fn verify_override(&self) -> Option<(String, VerifierSource)> {
         if let Some(cmd) = &self.verify_cmd {
             let c = cmd.trim();
             if !c.is_empty() {
-                return Some(c.to_string());
+                return Some((c.to_string(), VerifierSource::OverrideArg));
             }
         }
         if let Ok(cmd) = std::env::var("CRICKET_VERIFY") {
             let c = cmd.trim().to_string();
             if !c.is_empty() {
-                return Some(c);
+                return Some((c, VerifierSource::OverrideEnv));
             }
         }
         let path = self.config.abs_codebase_path().join(".cricket/verify");
         if let Ok(content) = std::fs::read_to_string(&path) {
             let c = content.trim().to_string();
             if !c.is_empty() {
-                return Some(c);
+                return Some((c, VerifierSource::ProjectVerifyFile));
             }
         }
         None
     }
 
-    /// Pick a deterministic verifier for the files written this turn, following
-    /// the ladder: explicit override (verbatim) → project entrypoint (cargo /
-    /// make / godot, when the matching manifest is present) → per-file checker.
-    /// Returns `None` when nothing applies, so the caller accepts the finish
-    /// annotated `unverified` rather than fabricating a command (conservatism:
-    /// a false failure blocking a correct answer is worse than a missed check).
-    fn choose_verifier(&self, pending: &[std::path::PathBuf]) -> Option<(String, u64, VerifyKind)> {
+    /// Pick a deterministic verifier and record where the command came from.
+    fn choose_verifier_with_source(
+        &self,
+        pending: &[std::path::PathBuf],
+    ) -> Option<(String, u64, VerifyKind, VerifierSource)> {
         // 1. Explicit override wins, run verbatim as a check.
-        if let Some(cmd) = self.verify_override() {
-            return Some((cmd, 180, VerifyKind::Check));
+        if let Some((cmd, source)) = self.verify_override() {
+            return Some((cmd, 180, VerifyKind::Check, source));
         }
 
         // 2. Project entrypoint, gated on the matching manifest being present.
         let root = self.config.abs_codebase_path();
         let has = |exts: &[&str]| pending.iter().any(|p|
             path_has_ext(p, exts) && crate::sandbox::confine(&root, p).is_ok());
-        let changed = |name: &str| pending.contains(&root.join(name));
+        let changed = |name: &str| pending.iter().any(|p|
+            p.file_name().and_then(|n| n.to_str()) == Some(name)
+                && crate::sandbox::confine(&root, p).is_ok());
         if (has(&["rs"]) || changed("Cargo.toml") || changed("Cargo.lock")) && root.join("Cargo.toml").exists() {
-            return Some(("cargo check".to_string(), 180, VerifyKind::Check));
+            return Some(("cargo check".to_string(), 180, VerifyKind::Check, VerifierSource::AutoDetected));
         }
         if (has(&["gd"]) || changed("project.godot")) && root.join("project.godot").exists() {
-            return Some(("godot --headless --check-only".to_string(), 60, VerifyKind::Check));
+            return Some(("godot --headless --check-only".to_string(), 60, VerifyKind::Check, VerifierSource::AutoDetected));
         }
         if (has(&["c", "cc", "cpp", "cxx", "h", "hpp"]) || changed("Makefile")) && root.join("Makefile").exists() {
-            return Some(("make".to_string(), 180, VerifyKind::Check));
+            return Some(("make".to_string(), 180, VerifyKind::Check, VerifierSource::AutoDetected));
+        }
+        if (has(&["go"]) || changed("go.mod")) && root.join("go.mod").exists() {
+            return Some(("go build ./...".to_string(), 180, VerifyKind::Check, VerifierSource::AutoDetected));
+        }
+        if (has(&["ts", "tsx"]) || changed("tsconfig.json")) && root.join("tsconfig.json").exists() {
+            let cmd = if root.join("node_modules/.bin/tsc").exists() {
+                "./node_modules/.bin/tsc --noEmit"
+            } else {
+                "tsc --noEmit"
+            };
+            return Some((cmd.to_string(), 120, VerifyKind::Check, VerifierSource::AutoDetected));
         }
 
         // 3. Per-file checker for the most recently written existing file that has one.
@@ -1109,6 +2042,18 @@ impl Agent {
             .rev()
             .filter(|p| p.is_file())
             .find_map(|p| per_file_verifier(p))
+            .map(|(cmd, timeout, kind)| (cmd, timeout, kind, VerifierSource::AutoDetected))
+    }
+
+    /// Pick a deterministic verifier for the files written this turn, following
+    /// the ladder: explicit override (verbatim) → project entrypoint (cargo /
+    /// make / godot, when the matching manifest is present) → per-file checker.
+    /// Returns `None` when nothing applies, so the caller accepts the finish
+    /// annotated `unverified` rather than fabricating a command (conservatism:
+    /// a false failure blocking a correct answer is worse than a missed check).
+    fn choose_verifier(&self, pending: &[std::path::PathBuf]) -> Option<(String, u64, VerifyKind)> {
+        self.choose_verifier_with_source(pending)
+            .map(|(cmd, timeout, kind, _)| (cmd, timeout, kind))
     }
 
     /// The verify-before-done gate. Called when the model produces a final
@@ -1127,6 +2072,9 @@ impl Agent {
         budget: &mut usize,
         last_failure: &mut Option<String>,
     ) -> GateOutcome {
+        if self.is_cancelled() {
+            return GateOutcome::Cancelled;
+        }
         self.set_pending_verification(pending);
         self.refresh_verification();
         *pending = self.pending_verification();
@@ -1166,10 +2114,16 @@ impl Agent {
         }
 
         loop {
-            let Some((command, timeout, kind)) = self.choose_verifier(pending) else {
-                return GateOutcome::Accept(Some(unverified_note(
-                    "no automatic checker is wired up for the remaining files",
-                )));
+            if self.is_cancelled() {
+                return GateOutcome::Cancelled;
+            }
+            let Some((command, timeout, kind, source)) = self.choose_verifier_with_source(pending) else {
+                let reason = if pending.is_empty() && self.session.verification.as_ref().unwrap().scan_incomplete {
+                    "a previous scan or operation was interrupted and no verifier is configured to re-verify the workspace"
+                } else {
+                    "no automatic checker is wired up for the remaining files"
+                };
+                return GateOutcome::Accept(Some(unverified_note(reason)));
             };
             // A project check covers only its language; a per-file command covers
             // only that file. An explicit project-wide override covers all files.
@@ -1182,6 +2136,17 @@ impl Agent {
                 ("command".to_string(), Value::String(command.clone())),
                 ("timeout".to_string(), Value::Number(timeout.into())),
             ].into_iter().collect();
+            if let Decision::Deny(rule) = self.permissions.evaluate(tool, &args, &root) {
+                return GateOutcome::Accept(Some(unverified_note(&format!(
+                    "verification command blocked by permission rule '{}'",
+                    rule
+                ))));
+            }
+            if !self.approve_verifier(tool, &args, source) {
+                return GateOutcome::Accept(Some(unverified_note(
+                    "verification command was declined by the user",
+                )));
+            }
             let timer = obs::Timer::start();
             let before = match source_snapshot(&self.config.abs_codebase_path()) {
                 Ok(snapshot) => snapshot,
@@ -1195,6 +2160,9 @@ impl Agent {
                 Ok(text) => (true, text),
                 Err(e) => (false, format!("Error: {:#}", e)),
             };
+            if self.is_cancelled() && !exec_ok {
+                return GateOutcome::Cancelled;
+            }
             let mut snapshot_ok = true;
             match source_snapshot(&self.config.abs_codebase_path()) {
                 Ok(after) if after != before => {
@@ -1285,7 +2253,14 @@ impl Agent {
         // Resolve the `path` argument against the codebase root. Under
         // confinement, a path that escapes the root is rejected outright;
         // otherwise a relative path is just joined for convenience.
-        if let Some(path_str) = args.get("path").and_then(|v| v.as_str()) {
+        let path_opt = args.get("path").and_then(|v| v.as_str()).or({
+            if matches!(tool_name, "repo_map" | "find_symbol") && !args.contains_key("path") {
+                Some(".")
+            } else {
+                None
+            }
+        });
+        if let Some(path_str) = path_opt {
             let path = std::path::PathBuf::from(path_str);
             let raw_abs = if path.is_absolute() {
                 path.clone()
@@ -1304,9 +2279,10 @@ impl Agent {
             {
                 anyhow::bail!("Access to secrets/keys is blocked");
             }
-            if let Some(s) = resolved.to_str() {
-                args.insert("path".to_string(), Value::String(s.to_string()));
-            }
+            let s = resolved
+                .to_str()
+                .ok_or_else(|| anyhow::anyhow!("Resolved path is not valid UTF-8"))?;
+            args.insert("path".to_string(), Value::String(s.to_string()));
         }
 
         // Anchor shell/git to the codebase root. Without an explicit cwd these
@@ -1333,6 +2309,9 @@ impl Agent {
         tool_name: &str,
         args: HashMap<String, Value>,
     ) -> Result<String> {
+        if self.is_cancelled() {
+            return Err(cancelled_error());
+        }
         let args = self.prepare_tool_args(tool_name, args)?;
 
         // Poka-yoke: catch "run a file that doesn't exist yet" before executing,
@@ -1356,6 +2335,8 @@ impl Agent {
         }
 
         let mutating = self.tool_registry.is_destructive(tool_name);
+        let pure_file_tool = matches!(tool_name, "write_file" | "edit_file" | "delete_file");
+        let mut rollback_state = None;
         if mutating {
             self.refresh_verification();
             let root = self.config.abs_codebase_path();
@@ -1366,6 +2347,19 @@ impl Agent {
                 .is_some_and(|cwd| known_external_path(&root, std::path::Path::new(cwd)));
             if external_source || external_cwd {
                 let state = self.session.verification.as_mut().unwrap();
+                let prev = (
+                    state.untracked_changes,
+                    state.scan_incomplete,
+                    self.recovery_ready,
+                );
+                let target_before = if pure_file_tool {
+                    args.get("path")
+                        .and_then(|v| v.as_str())
+                        .map(|p| (std::path::PathBuf::from(p), std::fs::read(p).ok()))
+                } else {
+                    None
+                };
+                rollback_state = Some((prev, target_before));
                 state.scan_incomplete = true;
                 state.untracked_changes = true;
                 self.recovery_ready = false;
@@ -1373,36 +2367,118 @@ impl Agent {
             self.session.verification.as_mut().unwrap().checkpoint = Some(VerificationCheckpoint { tool: tool_name.to_owned() });
             self.persist().context("Cannot run tool: pre-operation checkpoint failed")?;
         }
+        if pure_file_tool {
+            if let Some(raw_path) = args.get("path").and_then(|v| v.as_str()) {
+                let canonical =
+                    crate::permissions::canonical_or_normalized(std::path::Path::new(raw_path));
+                if !crate::security::is_secret_path(&canonical)
+                    && !self.current_undo.contains_key(&canonical)
+                {
+                    self.current_undo
+                        .insert(canonical.clone(), std::fs::read(&canonical).ok());
+                }
+            }
+        }
         self.tool_executed = true;
-        let result = self.tool_registry.execute(tool_name, args).await;
+        let cancel = self.cancel_token.clone();
+        let (result, cancelled) = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => (Err(cancelled_error()), true),
+            res = self.tool_registry.execute(tool_name, args) => (res, false),
+        };
         if mutating {
+            if cancelled {
+                self.tool_executed = false;
+                let state = self.session.verification.as_mut().unwrap();
+                state.checkpoint = None;
+                state.scan_incomplete = true;
+                self.recovery_ready = false;
+                self.refresh_verification();
+                if let Err(e) = self.persist() {
+                    log::warn!("Failed to persist session after cancellation: {:#}", e);
+                }
+                return Err(cancelled_error());
+            }
+            if result.is_err() {
+                if let Some(((prev_untracked, prev_scan_incomplete, prev_recovery_ready), Some((path, before)))) = rollback_state {
+                    if std::fs::read(&path).ok() == before {
+                        let state = self.session.verification.as_mut().unwrap();
+                        state.untracked_changes = prev_untracked;
+                        state.scan_incomplete = prev_scan_incomplete;
+                        self.recovery_ready = prev_recovery_ready;
+                    }
+                }
+            }
             self.refresh_verification();
             self.session.verification.as_mut().unwrap().checkpoint = None;
             self.persist().context("Tool finished, but post-operation checkpoint failed")?;
         }
+        if cancelled {
+            self.tool_executed = false;
+            return Err(cancelled_error());
+        }
         match result {
-            Ok(text) => {
-                let text = crate::security::redact(&text, self.config.api_key.as_deref());
-                if (tool_name == "bash" || tool_name == "smoke_run")
-                    && (text.starts_with("Command exited with code")
-                        || text.starts_with("Command timed out") || text.starts_with("SMOKE FAILED")) {
-                    anyhow::bail!("{}", text);
-                }
-                Ok(text)
-            }
+            Ok(text) => Ok(crate::security::redact(&text, self.config.api_key.as_deref())),
             Err(e) => Err(anyhow::anyhow!("{}", crate::security::redact(
                 &format!("{:#}", e), self.config.api_key.as_deref()))),
         }
     }
 
-    /// Prompt the user to approve a destructive tool call.
-    fn approve(&self, name: &str, args: &HashMap<String, Value>) -> bool {
+    /// Prompt the user to approve a destructive tool call, with optional
+    /// session-wide allow choices.
+    fn approve(&mut self, name: &str, args: &HashMap<String, Value>) -> bool {
+        match self.prompt_approval(
+            "Cricket wants to run a potentially destructive operation:",
+            name,
+            args,
+            true,
+        ) {
+            ApprovalResponse::AllowOnce => true,
+            ApprovalResponse::AllowAllSession => {
+                self.permissions.allow_all_for_session();
+                true
+            }
+            ApprovalResponse::AllowEditsSession => {
+                self.permissions.allow_edits_for_session();
+                true
+            }
+            ApprovalResponse::Deny => false,
+        }
+    }
+
+    /// Prompt the user to approve a verify-gate command when `auto_approve` is off.
+    fn approve_verifier(
+        &self,
+        tool: &str,
+        args: &HashMap<String, Value>,
+        source: VerifierSource,
+    ) -> bool {
+        let origin = match source {
+            VerifierSource::OverrideArg => " (from --verify-cmd)",
+            VerifierSource::OverrideEnv => " (from CRICKET_VERIFY)",
+            VerifierSource::ProjectVerifyFile => " (from .cricket/verify)",
+            VerifierSource::AutoDetected => " (auto-detected)",
+        };
+        let header = format!("Cricket wants to run a verification command{}:", origin);
+        matches!(
+            self.prompt_approval(&header, tool, args, false),
+            ApprovalResponse::AllowOnce
+        )
+    }
+
+    fn prompt_approval(
+        &self,
+        header: &str,
+        name: &str,
+        args: &HashMap<String, Value>,
+        session_choices: bool,
+    ) -> ApprovalResponse {
         if self.auto_approve {
-            return true;
+            return ApprovalResponse::AllowOnce;
         }
 
         use std::io::{self, IsTerminal, Write};
-        println!("\n⚠  Cricket wants to run a potentially destructive operation:");
+        println!("\n⚠  {}", header);
         println!("   {}({})", name, crate::security::redact(&compact_args(args), self.config.api_key.as_deref()));
         // Show the concrete change (a diff, the new file, the full command) so
         // the user approves what will happen, not a truncated argument list.
@@ -1419,29 +2495,186 @@ impl Agent {
             }
             println!();
         }
-        print!("   Proceed? [y/N] ");
+        if session_choices {
+            print!("   Proceed? [y/N/a(ll session)/e(dits session)] ");
+        } else {
+            print!("   Proceed? [y/N] ");
+        }
         let _ = io::stdout().flush();
 
         let mut line = String::new();
         if io::stdin().read_line(&mut line).is_err() {
-            return false;
+            return ApprovalResponse::Deny;
         }
-        matches!(line.trim().to_lowercase().as_str(), "y" | "yes")
+        match line.trim().to_lowercase().as_str() {
+            "y" | "yes" => ApprovalResponse::AllowOnce,
+            "a" | "all" if session_choices => ApprovalResponse::AllowAllSession,
+            "e" | "edits" if session_choices => ApprovalResponse::AllowEditsSession,
+            _ => ApprovalResponse::Deny,
+        }
+    }
+
+    fn push_message(&mut self, msg: Message) {
+        self.tokens_added_since_usage = self
+            .tokens_added_since_usage
+            .saturating_add(crate::llm::estimate_tokens(std::slice::from_ref(&msg)));
+        self.conversation.push(msg);
+    }
+
+    fn effective_context_tokens(&self) -> usize {
+        match self.last_prompt_tokens {
+            Some(pt) => pt.saturating_add(self.tokens_added_since_usage),
+            None => self.conversation.estimated_tokens(),
+        }
     }
 
     fn record_usage(&mut self, usage: &Option<Usage>) {
         if let Some(u) = usage {
+            if u.prompt_tokens > 0 {
+                self.last_prompt_tokens = Some(u.prompt_tokens);
+                self.tokens_added_since_usage = 0;
+            }
             self.total_usage.prompt_tokens += u.prompt_tokens;
             self.total_usage.completion_tokens += u.completion_tokens;
             self.total_usage.total_tokens += u.total_tokens;
-            info!(
-                "tokens: {} in + {} out = {} (session total {})",
-                u.prompt_tokens, u.completion_tokens, u.total_tokens, self.total_usage.total_tokens
-            );
+            self.total_usage.cached_tokens += u.cached_tokens;
+            self.total_usage.reasoning_tokens += u.reasoning_tokens;
+            if u.cached_tokens > 0 || u.reasoning_tokens > 0 {
+                info!(
+                    "tokens: {} in ({} cached) + {} out ({} reasoning) = {} (session total {})",
+                    u.prompt_tokens,
+                    u.cached_tokens,
+                    u.completion_tokens,
+                    u.reasoning_tokens,
+                    u.total_tokens,
+                    self.total_usage.total_tokens
+                );
+            } else {
+                info!(
+                    "tokens: {} in + {} out = {} (session total {})",
+                    u.prompt_tokens,
+                    u.completion_tokens,
+                    u.total_tokens,
+                    self.total_usage.total_tokens
+                );
+            }
             if let Some(receipt) = self.current_receipt.as_mut() {
-                receipt.add_usage(u.prompt_tokens, u.completion_tokens);
+                receipt.add_usage_details(
+                    u.prompt_tokens,
+                    u.completion_tokens,
+                    u.cached_tokens,
+                    u.reasoning_tokens,
+                );
             }
         }
+    }
+
+    /// Stage 1 deterministic observation masking: when automatic compaction is
+    /// enabled and context reaches 75% of `compact_threshold`, replace large
+    /// older tool outputs with compact placeholders while leaving recent tool
+    /// results intact.
+    fn maybe_mask_observations(&mut self) -> usize {
+        if !self.compact_enabled
+            || self.effective_context_tokens() < self.compact_threshold.saturating_mul(3) / 4
+        {
+            return 0;
+        }
+        self.mask_older_observations()
+    }
+
+    /// Replace large (`> 600` chars) unmasked `role == "tool"` messages in the
+    /// `older` slice (respecting `pinned_task`, `keep_recent`, and tool-batch
+    /// boundaries) with compact placeholders.
+    fn mask_older_observations(&mut self) -> usize {
+        const MASK_PREFIX: &str = "[observation masked:";
+        const MASK_MIN_CHARS: usize = 600;
+        const MASK_FIRST_LINE_MAX_CHARS: usize = 160;
+
+        let messages = self.conversation.get_messages();
+        let Some(mut split) = split_conversation(&messages, self.keep_recent) else {
+            return 0;
+        };
+
+        let mut masked_count = 0usize;
+        let mut chars_saved = 0usize;
+        for msg in &mut split.older {
+            if msg.role != "tool" || msg.content.starts_with(MASK_PREFIX) {
+                continue;
+            }
+            let char_count = msg.content.chars().count();
+            if char_count <= MASK_MIN_CHARS {
+                continue;
+            }
+            let line_count = msg.content.lines().count();
+            let raw_first = msg
+                .content
+                .lines()
+                .map(str::trim)
+                .find(|l| !l.is_empty())
+                .unwrap_or("");
+            let first_line = if raw_first.chars().count() > MASK_FIRST_LINE_MAX_CHARS {
+                let truncated: String = raw_first.chars().take(MASK_FIRST_LINE_MAX_CHARS).collect();
+                format!("{}…", truncated)
+            } else {
+                raw_first.to_string()
+            };
+            let tool_name = msg.name.as_deref().unwrap_or("tool");
+            let replacement = format!(
+                "{} {} output ({} chars, {} lines) — {} — re-run tool if needed]",
+                MASK_PREFIX, tool_name, char_count, line_count, first_line
+            );
+            if replacement.len() >= msg.content.len() {
+                continue;
+            }
+            chars_saved += char_count.saturating_sub(replacement.chars().count());
+            msg.content = replacement;
+            masked_count += 1;
+        }
+
+        if masked_count > 0 {
+            let mut rebuilt = split.system;
+            if let Some(task) = split.pinned_task {
+                rebuilt.push(task);
+            }
+            rebuilt.extend(split.older);
+            rebuilt.extend(split.recent);
+            self.conversation.set_messages(rebuilt);
+            self.last_prompt_tokens = None;
+            self.tokens_added_since_usage = 0;
+            info!(
+                "Masked {} stale tool observation(s), saved ~{} chars",
+                masked_count, chars_saved
+            );
+        }
+        masked_count
+    }
+
+    /// Manually run Stage 1 observation masking and Stage 2 summarization on
+    /// older history, ignoring `compact_enabled`, `compact_threshold`, and
+    /// `min_older_tokens`.
+    pub async fn compact_now(&mut self) -> Result<String> {
+        let before_tokens = self.effective_context_tokens();
+        let masked = self.mask_older_observations();
+        let timer = obs::Timer::start();
+        let messages = self.conversation.get_messages();
+        let summarized = match split_conversation(&messages, self.keep_recent) {
+            Some(split) => self.compact_older_slice(split, false, &timer).await?,
+            None => 0,
+        };
+        if masked == 0 && summarized == 0 {
+            return Ok("Nothing to compact yet (history is already short).".to_string());
+        }
+        self.persist()?;
+        let after_tokens = self.conversation.estimated_tokens();
+        Ok(format!(
+            "Compacted conversation (masked {} observation{}, summarized {} message{}; estimated tokens: {} -> {}).",
+            masked,
+            if masked == 1 { "" } else { "s" },
+            summarized,
+            if summarized == 1 { "" } else { "s" },
+            before_tokens,
+            after_tokens
+        ))
     }
 
     /// If the conversation has grown past the threshold, summarize the older
@@ -1449,90 +2682,86 @@ impl Agent {
     /// the system prompt and the most recent messages intact. Failures are
     /// logged and left non-fatal so a turn can still proceed.
     async fn maybe_compact(&mut self) {
-        if !self.compact_enabled || self.conversation.estimated_tokens() < self.compact_threshold {
+        if !self.compact_enabled || self.effective_context_tokens() < self.compact_threshold {
             return;
         }
         let timer = obs::Timer::start();
 
         let messages = self.conversation.get_messages();
-        let system: Vec<Message> = messages.iter().filter(|m| m.role == "system").cloned().collect();
-        let non_system: Vec<Message> =
-            messages.iter().filter(|m| m.role != "system").cloned().collect();
-
-        if non_system.len() <= self.keep_recent {
+        let Some(split) = split_conversation(&messages, self.keep_recent) else {
             return;
+        };
+        if let Err(e) = self.compact_older_slice(split, true, &timer).await {
+            log::warn!("Compaction skipped: {}", e);
+        }
+    }
+
+    /// Summarize `split.older` and rebuild `self.conversation`, preserving the
+    /// pinned task and strict role alternation. Returns the number of messages
+    /// summarized (0 if skipped or the summary was empty).
+    async fn compact_older_slice(
+        &mut self,
+        split: ConversationSplit,
+        enforce_min_tokens: bool,
+        timer: &obs::Timer,
+    ) -> Result<usize> {
+        let older_len = split.older.len();
+        if older_len < 2 {
+            obs::log_compaction(older_len, timer.elapsed_ms(), false);
+            return Ok(0);
+        }
+        if enforce_min_tokens {
+            let min_older_tokens = self.compact_threshold / 3;
+            if crate::llm::estimate_tokens(&split.older) < min_older_tokens {
+                obs::log_compaction(older_len, timer.elapsed_ms(), false);
+                return Ok(0);
+            }
         }
 
-        // Pin the original task. The first non-system message is the user's
-        // initial request; folding it into the summary lets a cheap light model
-        // mangle or drop it, and the agent loses the plot (observed in practice:
-        // after a burst of tool calls it summarized the task away and started
-        // asking the user what to do). Keep it verbatim and exclude it from the
-        // slice we summarize.
-        let pinned_task: Option<Message> =
-            non_system.first().filter(|m| m.role == "user").cloned();
-        let body = &non_system[if pinned_task.is_some() { 1 } else { 0 }..];
-
-        if body.len() <= self.keep_recent {
-            return;
-        }
-
-        // Keep the recent tail, but don't let it start with an orphaned tool
-        // result (providers reject a tool message without its preceding call).
-        // Advance `split` past any leading tool results so they are included in
-        // `older` and summarized rather than dropped between the two slices.
-        let mut split = body.len() - self.keep_recent;
-        while split < body.len() && body[split].role == "tool" {
-            split += 1;
-        }
-
-        // If the tail was nothing but orphaned tool results — e.g. a burst of
-        // parallel tool calls all landed past the split — advancing empties it.
-        // Compacting now would summarize the turn mid-flight while those
-        // just-arrived results are still waiting for a model response, so skip
-        // this round; better to sit briefly over the threshold than to lose
-        // the tail.
-        if split == body.len() {
-            return;
-        }
-
-        let older = &body[..split];
-        let recent = body[split..].to_vec();
-
-        if older.len() < 2 {
-            obs::log_compaction(older.len(), timer.elapsed_ms(), false);
-            return;
-        }
-
-        let summary = match self.summarize(older).await {
+        let prev_ctx = (self.last_prompt_tokens, self.tokens_added_since_usage);
+        let summary = match self.summarize(&split.older).await {
             Ok(s) if !s.trim().is_empty() => s,
             Ok(_) => {
-                obs::log_compaction(older.len(), timer.elapsed_ms(), false);
-                return;
+                self.last_prompt_tokens = prev_ctx.0;
+                self.tokens_added_since_usage = prev_ctx.1;
+                obs::log_compaction(older_len, timer.elapsed_ms(), false);
+                return Ok(0);
             }
             Err(e) => {
-                log::warn!("Compaction skipped: {}", e);
-                obs::log_compaction(older.len(), timer.elapsed_ms(), false);
-                return;
+                self.last_prompt_tokens = prev_ctx.0;
+                self.tokens_added_since_usage = prev_ctx.1;
+                obs::log_compaction(older_len, timer.elapsed_ms(), false);
+                return Err(e);
             }
         };
 
-        let mut rebuilt = system;
-        if let Some(task) = pinned_task {
+        let mut rebuilt = split.system;
+        let summary_text = format!("[Summary of earlier conversation]\n{}", summary);
+        let recent_starts_with_user = split.recent.first().map(|m| m.role == "user").unwrap_or(false);
+        if let Some(task) = split.pinned_task {
             rebuilt.push(task);
+            if recent_starts_with_user {
+                rebuilt.push(Message::new("assistant", &summary_text));
+            } else {
+                rebuilt.push(Message::new("assistant", "Understood. Continuing the task."));
+                rebuilt.push(Message::new("user", &summary_text));
+            }
+        } else if recent_starts_with_user {
+            rebuilt.push(Message::new("assistant", &summary_text));
+        } else {
+            rebuilt.push(Message::new("user", &summary_text));
         }
-        rebuilt.push(Message::new(
-            "user",
-            &format!("[Summary of earlier conversation]\n{}", summary),
-        ));
-        rebuilt.extend(recent);
+        rebuilt.extend(split.recent);
         self.conversation.set_messages(rebuilt);
+        self.last_prompt_tokens = None;
+        self.tokens_added_since_usage = 0;
         info!(
             "Compacted conversation: summarized {} earlier messages with {}",
-            older.len(),
+            older_len,
             self.router.model_for(TaskKind::Light)
         );
-        obs::log_compaction(older.len(), timer.elapsed_ms(), true);
+        obs::log_compaction(older_len, timer.elapsed_ms(), true);
+        Ok(older_len)
     }
 
     /// Rewrite a terse user request into a tighter, scope-preserving task
@@ -1567,6 +2796,7 @@ impl Agent {
                 transcript.push_str(&format!("assistant called {}({})\n", tc.name, tc.arguments));
             }
         }
+        let transcript = crate::tools::truncate_output(&transcript, 24_000);
 
         let request = RequestBuilder::new()
             .with_model(self.router.model_for(TaskKind::Light))
@@ -1591,7 +2821,11 @@ impl Agent {
     }
 
     /// Register all default tools
-    fn register_default_tools(tool_registry: &mut ToolRegistry) {
+    fn register_default_tools(
+        tool_registry: &mut ToolRegistry,
+        os_sandbox: SharedSandbox,
+        skills: SharedSkills,
+    ) {
         use std::sync::Arc;
 
         tool_registry.register(Arc::new(crate::tools::file_tools::ReadFileTool));
@@ -1600,23 +2834,113 @@ impl Agent {
         tool_registry.register(Arc::new(crate::tools::file_tools::ListFilesTool));
         tool_registry.register(Arc::new(crate::tools::file_tools::DeleteFileTool));
 
-        tool_registry.register(Arc::new(crate::tools::shell_tools::ShellTool));
-        tool_registry.register(Arc::new(crate::tools::shell_tools::SmokeRunTool));
+        tool_registry.register(Arc::new(crate::tools::shell_tools::ShellTool::with_sandbox(
+            os_sandbox.clone(),
+        )));
+        tool_registry.register(Arc::new(crate::tools::shell_tools::SmokeRunTool::with_sandbox(
+            os_sandbox.clone(),
+        )));
         tool_registry.register(Arc::new(crate::tools::grep_tools::GrepTool));
+        tool_registry.register(Arc::new(crate::tools::map_tools::RepoMapTool));
+        tool_registry.register(Arc::new(crate::tools::symbol_tools::FindSymbolTool));
         tool_registry.register(Arc::new(crate::tools::docs_tools::SearchDocsTool));
+        tool_registry.register(Arc::new(LoadSkillTool::new(skills)));
 
-        tool_registry.register(Arc::new(crate::tools::git_tools::GitTool));
-        tool_registry.register(Arc::new(crate::tools::git_tools::GitStatusTool));
-        tool_registry.register(Arc::new(crate::tools::git_tools::GitDiffTool));
-        tool_registry.register(Arc::new(crate::tools::git_tools::GitLogTool));
-        tool_registry.register(Arc::new(crate::tools::git_tools::GitAddTool));
-        tool_registry.register(Arc::new(crate::tools::git_tools::GitCommitTool));
+        tool_registry.register(Arc::new(crate::tools::git_tools::GitTool::with_sandbox(
+            os_sandbox.clone(),
+        )));
+        tool_registry.register(Arc::new(crate::tools::git_tools::GitStatusTool::with_sandbox(
+            os_sandbox.clone(),
+        )));
+        tool_registry.register(Arc::new(crate::tools::git_tools::GitDiffTool::with_sandbox(
+            os_sandbox.clone(),
+        )));
+        tool_registry.register(Arc::new(crate::tools::git_tools::GitLogTool::with_sandbox(
+            os_sandbox.clone(),
+        )));
+        tool_registry.register(Arc::new(crate::tools::git_tools::GitAddTool::with_sandbox(
+            os_sandbox.clone(),
+        )));
+        tool_registry.register(Arc::new(crate::tools::git_tools::GitCommitTool::with_sandbox(
+            os_sandbox,
+        )));
     }
 
     /// Clear conversation history
+    #[allow(dead_code)]
     pub fn clear_history(&mut self) {
         self.conversation.clear();
     }
+}
+
+struct ConversationSplit {
+    system: Vec<Message>,
+    pinned_task: Option<Message>,
+    older: Vec<Message>,
+    recent: Vec<Message>,
+}
+
+/// Split history into system messages, optional pinned initial user task,
+/// compactable `older` messages, and verbatim `recent` tail without starting
+/// `recent` on an orphaned tool result.
+fn split_conversation(messages: &[Message], keep_recent: usize) -> Option<ConversationSplit> {
+    let system: Vec<Message> = messages.iter().filter(|m| m.role == "system").cloned().collect();
+    let non_system: Vec<Message> =
+        messages.iter().filter(|m| m.role != "system").cloned().collect();
+
+    if non_system.len() <= keep_recent {
+        return None;
+    }
+
+    // Pin the original task. The first non-system message is the user's
+    // initial request; folding it into the summary lets a cheap light model
+    // mangle or drop it, and the agent loses the plot (observed in practice:
+    // after a burst of tool calls it summarized the task away and started
+    // asking the user what to do). Keep it verbatim and exclude it from the
+    // slice we summarize.
+    let pinned_task: Option<Message> =
+        non_system.first().filter(|m| m.role == "user").cloned();
+    let body = &non_system[if pinned_task.is_some() { 1 } else { 0 }..];
+
+    if body.len() <= keep_recent {
+        return None;
+    }
+
+    // Keep the recent tail, but don't let it start with an orphaned tool
+    // result (providers reject a tool message without its preceding call).
+    // Advance `split` past any leading tool results so they are included in
+    // `older` and summarized rather than dropped between the two slices.
+    let mut split = body.len() - keep_recent;
+    while split < body.len() && body[split].role == "tool" {
+        split += 1;
+    }
+
+    // If the tail was nothing but orphaned tool results — e.g. a burst of
+    // parallel tool calls all landed past the split — advancing empties it.
+    // Compacting now would summarize the turn mid-flight while those
+    // just-arrived results are still waiting for a model response, so skip
+    // this round; better to sit briefly over the threshold than to lose
+    // the tail.
+    if split == body.len() {
+        return None;
+    }
+
+    Some(ConversationSplit {
+        system,
+        pinned_task,
+        older: body[..split].to_vec(),
+        recent: body[split..].to_vec(),
+    })
+}
+
+fn bytes_sha256(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+fn file_sha256(path: &std::path::Path) -> Option<String> {
+    let bytes = std::fs::read(path).ok()?;
+    Some(bytes_sha256(&bytes))
 }
 
 /// Snapshot runnable source contents around commands, including untracked files.
@@ -1749,6 +3073,7 @@ mod tests {
     fn response(content: &str, tool_calls: Vec<ToolCall>) -> LLMResponse {
         LLMResponse {
             content: content.to_string(),
+            reasoning: None,
             model: "mock".to_string(),
             finish_reason: Some("stop".to_string()),
             usage: None,
@@ -1840,6 +3165,61 @@ mod tests {
         assert!(agent.resolve_shell_cwd("bash", Some("/etc")).is_err());
     }
 
+    #[test]
+    fn enable_os_sandbox_matches_probe_and_fails_closed() {
+        let dir = fresh_temp_dir("os-sandbox");
+        let mut agent = agent_rooted_at(dir.clone(), false);
+        let probe_ok = crate::sandbox::probe_os_sandbox().is_ok();
+        let res = agent.enable_os_sandbox(false);
+        assert_eq!(res.is_ok(), probe_ok);
+        if probe_ok {
+            assert!(agent.confine);
+            let guard = agent.os_sandbox.read().unwrap();
+            let cfg = guard.as_ref().expect("sandbox config should be populated");
+            assert!(!cfg.allow_network);
+            assert_eq!(cfg.root, std::fs::canonicalize(&dir).unwrap());
+        } else {
+            assert!(!agent.confine);
+            assert!(agent.os_sandbox.read().unwrap().is_none());
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_paths_return_errors() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        let dir = fresh_temp_dir("non-utf8");
+        let non_utf8_root = dir.join(OsStr::from_bytes(b"bad-\xff-dir"));
+        std::fs::create_dir_all(&non_utf8_root).unwrap();
+        let agent = agent_rooted_at(non_utf8_root, false);
+
+        let cwd_err = agent.resolve_shell_cwd("bash", None).unwrap_err();
+        assert!(
+            cwd_err
+                .to_string()
+                .contains("Resolved working directory is not valid UTF-8"),
+            "unexpected cwd error: {cwd_err}"
+        );
+
+        let mut args = HashMap::new();
+        args.insert(
+            "path".to_string(),
+            serde_json::Value::String("file.txt".to_string()),
+        );
+        let path_err = agent.prepare_tool_args("read_file", args).unwrap_err();
+        assert!(
+            path_err
+                .to_string()
+                .contains("Resolved path is not valid UTF-8"),
+            "unexpected path error: {path_err}"
+        );
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[tokio::test]
     async fn loop_executes_tool_then_returns_final_answer() {
         let scripted = VecDeque::from(vec![
@@ -1850,6 +3230,7 @@ mod tests {
                     id: "call00001".to_string(),
                     name: "list_files".to_string(),
                     arguments: json!({ "path": "src" }),
+                    parse_error: None,
                 }],
             ),
             // Turn 2: final answer, no further tools.
@@ -1892,6 +3273,7 @@ mod tests {
                     id: "call00001".to_string(),
                     name: "list_files".to_string(),
                     arguments: json!({ "path": "src" }),
+                    parse_error: None,
                 }],
             ));
         }
@@ -1919,6 +3301,7 @@ mod tests {
                     id: "call00001".to_string(),
                     name: "make_coffee".to_string(),
                     arguments: json!({}),
+                    parse_error: None,
                 }],
             ),
             response("Sorry, I can't do that.", vec![]),
@@ -1958,6 +3341,7 @@ mod tests {
                     id: "call00001".to_string(),
                     name: "write_file".to_string(),
                     arguments: json!({ "path": target.to_str().unwrap(), "content": "x", "overwrite": true }),
+                    parse_error: None,
                 }],
             ),
             // Then it presents a plan.
@@ -2050,6 +3434,7 @@ mod tests {
                 id: format!("c{i}"),
                 name: "search_docs".to_string(),
                 arguments: json!({ "query": format!("SDL_{i}") }),
+                parse_error: None,
             })
             .collect();
         let mut seeded = vec![
@@ -2128,12 +3513,17 @@ mod tests {
         let mut agent = Agent::new(Config::default(), mock.clone()).unwrap();
         agent.set_auto_save(false);
 
-        let pad = "padding ".repeat(600);
+        // Keep `older` above compact_threshold / 3 (2,000 tokens) while keeping
+        // the summarizer transcript under its 24,000-char cap so every orphan
+        // marker can be asserted intact; put the remaining volume in `recent`.
+        let pad = "padding ".repeat(300);
+        let recent_pad = "r".repeat(10_000);
         let calls: Vec<ToolCall> = (0..6)
             .map(|i| ToolCall {
                 id: format!("c{i}"),
                 name: "read_file".to_string(),
                 arguments: json!({ "path": format!("file_{i}.rs") }),
+                parse_error: None,
             })
             .collect();
 
@@ -2152,7 +3542,7 @@ mod tests {
             ));
         }
         seeded.push(Message::new("assistant", "Analysis after tools"));
-        seeded.push(Message::new("user", "Now fix it"));
+        seeded.push(Message::new("user", &format!("Now fix it {recent_pad}")));
         seeded.push(Message::new("assistant", "Working on fix"));
         seeded.push(Message::new("user", "How is it going?"));
         seeded.push(Message::new("assistant", "Almost done"));
@@ -2199,6 +3589,653 @@ mod tests {
         assert!(
             recent.iter().all(|m| m.role != "tool"),
             "no orphaned tool messages should remain in recent"
+        );
+    }
+
+    fn assert_strict_alternation(messages: &[Message]) {
+        let non_system: Vec<&Message> = messages.iter().filter(|m| m.role != "system").collect();
+        for pair in non_system.windows(2) {
+            let (prev, next) = (pair[0], pair[1]);
+            assert!(
+                !(prev.role == "user" && next.role == "user"),
+                "consecutive user messages found: {:?} -> {:?}",
+                prev.content,
+                next.content
+            );
+            assert!(
+                !(prev.role == "assistant" && prev.tool_calls.is_empty() && next.role == "assistant"),
+                "consecutive non-tool assistant messages found: {:?} -> {:?}",
+                prev.content,
+                next.content
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn compaction_maintains_strict_role_alternation() {
+        let big = "x".repeat(9_000);
+
+        // Case 1: pinned_task = Some(user), recent[0] = user
+        {
+            let mock = Arc::new(MockProvider {
+                responses: Mutex::new(VecDeque::from(vec![response("SUMMARY A", vec![])])),
+                seen: Mutex::new(Vec::new()),
+            });
+            let mut agent = Agent::new(Config::default(), mock).unwrap();
+            agent.set_auto_save(false);
+            let seeded = vec![
+                Message::new("user", "ORIGINAL TASK: case A"),
+                Message::new("assistant", &format!("a0 {big}")),
+                Message::new("user", &format!("u0 {big}")),
+                Message::new("assistant", &format!("a1 {big}")),
+                Message::new("user", &format!("u1 {big}")),
+                Message::new("user", "recent user 0"),
+                Message::new("assistant", "recent assistant 1"),
+                Message::new("user", "recent user 2"),
+                Message::new("assistant", "recent assistant 3"),
+                Message::new("user", "recent user 4"),
+                Message::new("assistant", "recent assistant 5"),
+                Message::new("user", "recent user 6"),
+                Message::new("assistant", "recent assistant 7"),
+            ];
+            agent.conversation.set_messages(seeded);
+            agent.maybe_compact().await;
+            let after = agent.conversation.get_messages();
+            assert_eq!(after[0].role, "user");
+            assert_eq!(after[0].content, "ORIGINAL TASK: case A");
+            assert_eq!(after[1].role, "assistant");
+            assert!(after[1].content.contains("[Summary of earlier conversation]"));
+            assert_eq!(after[2].role, "user");
+            assert_eq!(after[2].content, "recent user 0");
+            assert_strict_alternation(&after);
+        }
+
+        // Case 2: pinned_task = Some(user), recent[0] = assistant
+        {
+            let mock = Arc::new(MockProvider {
+                responses: Mutex::new(VecDeque::from(vec![response("SUMMARY B", vec![])])),
+                seen: Mutex::new(Vec::new()),
+            });
+            let mut agent = Agent::new(Config::default(), mock).unwrap();
+            agent.set_auto_save(false);
+            let seeded = vec![
+                Message::new("user", "ORIGINAL TASK: case B"),
+                Message::new("assistant", &format!("a0 {big}")),
+                Message::new("user", &format!("u0 {big}")),
+                Message::new("assistant", &format!("a1 {big}")),
+                Message::new("user", &format!("u1 {big}")),
+                Message::new("assistant", "recent assistant 0"),
+                Message::new("user", "recent user 1"),
+                Message::new("assistant", "recent assistant 2"),
+                Message::new("user", "recent user 3"),
+                Message::new("assistant", "recent assistant 4"),
+                Message::new("user", "recent user 5"),
+                Message::new("assistant", "recent assistant 6"),
+                Message::new("user", "recent user 7"),
+            ];
+            agent.conversation.set_messages(seeded);
+            agent.maybe_compact().await;
+            let after = agent.conversation.get_messages();
+            assert_eq!(after[0].role, "user");
+            assert_eq!(after[0].content, "ORIGINAL TASK: case B");
+            assert_eq!(after[1].role, "assistant");
+            assert_eq!(after[1].content, "Understood. Continuing the task.");
+            assert_eq!(after[2].role, "user");
+            assert!(after[2].content.contains("[Summary of earlier conversation]"));
+            assert_eq!(after[3].role, "assistant");
+            assert_eq!(after[3].content, "recent assistant 0");
+            assert_strict_alternation(&after);
+        }
+
+        // Case 3: pinned_task = None, recent[0] = user
+        {
+            let mock = Arc::new(MockProvider {
+                responses: Mutex::new(VecDeque::from(vec![response("SUMMARY C", vec![])])),
+                seen: Mutex::new(Vec::new()),
+            });
+            let mut agent = Agent::new(Config::default(), mock).unwrap();
+            agent.set_auto_save(false);
+            let seeded = vec![
+                Message::new("assistant", &format!("a0 {big}")),
+                Message::new("user", &format!("u0 {big}")),
+                Message::new("assistant", &format!("a1 {big}")),
+                Message::new("user", "recent user 0"),
+                Message::new("assistant", "recent assistant 1"),
+                Message::new("user", "recent user 2"),
+                Message::new("assistant", "recent assistant 3"),
+                Message::new("user", "recent user 4"),
+                Message::new("assistant", "recent assistant 5"),
+                Message::new("user", "recent user 6"),
+                Message::new("assistant", "recent assistant 7"),
+            ];
+            agent.conversation.set_messages(seeded);
+            agent.maybe_compact().await;
+            let after = agent.conversation.get_messages();
+            assert_eq!(after[0].role, "assistant");
+            assert!(after[0].content.contains("[Summary of earlier conversation]"));
+            assert_eq!(after[1].role, "user");
+            assert_eq!(after[1].content, "recent user 0");
+            assert_strict_alternation(&after);
+        }
+
+        // Case 4: pinned_task = None, recent[0] = assistant
+        {
+            let mock = Arc::new(MockProvider {
+                responses: Mutex::new(VecDeque::from(vec![response("SUMMARY D", vec![])])),
+                seen: Mutex::new(Vec::new()),
+            });
+            let mut agent = Agent::new(Config::default(), mock).unwrap();
+            agent.set_auto_save(false);
+            let seeded = vec![
+                Message::new("assistant", &format!("a0 {big}")),
+                Message::new("user", &format!("u0 {big}")),
+                Message::new("assistant", &format!("a1 {big}")),
+                Message::new("user", &format!("u1 {big}")),
+                Message::new("assistant", "recent assistant 0"),
+                Message::new("user", "recent user 1"),
+                Message::new("assistant", "recent assistant 2"),
+                Message::new("user", "recent user 3"),
+                Message::new("assistant", "recent assistant 4"),
+                Message::new("user", "recent user 5"),
+                Message::new("assistant", "recent assistant 6"),
+                Message::new("user", "recent user 7"),
+            ];
+            agent.conversation.set_messages(seeded);
+            agent.maybe_compact().await;
+            let after = agent.conversation.get_messages();
+            assert_eq!(after[0].role, "user");
+            assert!(after[0].content.contains("[Summary of earlier conversation]"));
+            assert_eq!(after[1].role, "assistant");
+            assert_eq!(after[1].content, "recent assistant 0");
+            assert_strict_alternation(&after);
+        }
+    }
+
+    #[tokio::test]
+    async fn compaction_does_not_refire_when_recent_alone_exceeds_threshold() {
+        let mock = Arc::new(MockProvider {
+            responses: Mutex::new(VecDeque::from(vec![
+                response("SUMMARY: first compaction", vec![]),
+                response("UNEXPECTED second compaction", vec![]),
+            ])),
+            seen: Mutex::new(Vec::new()),
+        });
+        let mut agent = Agent::new(Config::default(), mock.clone()).unwrap();
+        agent.set_auto_save(false);
+
+        let old_chunk = "o".repeat(2_500);
+        let huge_file = "f".repeat(14_000);
+        let seeded = vec![
+            Message::new("user", "ORIGINAL TASK: review two huge files"),
+            Message::new("assistant", &old_chunk),
+            Message::new("user", &old_chunk),
+            Message::new("assistant", &old_chunk),
+            Message::new("user", &old_chunk),
+            Message::new("assistant", "r0"),
+            Message::new("user", "r1"),
+            Message::new("assistant", "r2"),
+            Message::new("user", "r3"),
+            Message::new("assistant", "reading file A"),
+            Message::new("user", &huge_file),
+            Message::new("assistant", "reading file B"),
+            Message::new("user", &huge_file),
+        ];
+        agent.conversation.set_messages(seeded);
+        assert!(agent.conversation.estimated_tokens() >= 6_000);
+
+        agent.maybe_compact().await;
+        assert_eq!(mock.seen.lock().unwrap().len(), 1);
+
+        // Appending two tiny messages moves `[ack, summary, r0, r1]` into `older`
+        // while the two huge file reads remain inside `recent`. Total tokens stay
+        // well above compact_threshold, but `older` is far below compact_threshold / 3.
+        agent.conversation.add_message("assistant", "ok");
+        agent.conversation.add_message("user", "continue");
+        assert!(agent.conversation.estimated_tokens() >= 6_000);
+        let before = agent.conversation.get_messages();
+
+        agent.maybe_compact().await;
+        assert_eq!(
+            mock.seen.lock().unwrap().len(),
+            1,
+            "compaction must not re-fire when only `recent` exceeds the threshold"
+        );
+        assert_eq!(agent.conversation.get_messages().len(), before.len());
+    }
+
+    #[tokio::test]
+    async fn effective_context_tokens_uses_real_prompt_tokens_and_triggers_compaction() {
+        use crate::llm::Usage;
+
+        let mock = Arc::new(MockProvider {
+            responses: Mutex::new(VecDeque::from(vec![response("SUMMARY: real usage", vec![])])),
+            seen: Mutex::new(Vec::new()),
+        });
+        let mut agent = Agent::new(Config::default(), mock.clone()).unwrap();
+        agent.set_auto_save(false);
+
+        agent.set_compact_threshold(100);
+        assert_eq!(agent.compact_threshold, 1000);
+        agent.set_compact_threshold(6000);
+
+        // Keep `older` >= compact_threshold / 3 (2000 tokens = 8000 chars) while
+        // keeping total `conversation.estimated_tokens()` well below 6000.
+        let chunk = "o".repeat(4500);
+        let seeded = vec![
+            Message::new("user", "ORIGINAL TASK: test prompt token tracking"),
+            Message::new("assistant", &chunk),
+            Message::new("user", &chunk),
+            Message::new("assistant", "r0"),
+            Message::new("user", "r1"),
+            Message::new("assistant", "r2"),
+            Message::new("user", "r3"),
+            Message::new("assistant", "r4"),
+            Message::new("user", "r5"),
+            Message::new("assistant", "r6"),
+            Message::new("user", "r7"),
+        ];
+        agent.conversation.set_messages(seeded);
+        assert!(agent.conversation.estimated_tokens() < 6000);
+
+        // Without real prompt_tokens, compaction does not trigger.
+        agent.maybe_compact().await;
+        assert!(mock.seen.lock().unwrap().is_empty());
+
+        // Real prompt_tokens just below threshold + zero-token report leaves tracking intact.
+        agent.record_usage(&Some(Usage {
+            prompt_tokens: 5800,
+            ..Default::default()
+        }));
+        agent.record_usage(&Some(Usage::default()));
+        assert_eq!(agent.effective_context_tokens(), 5800);
+        agent.maybe_compact().await;
+        assert!(mock.seen.lock().unwrap().is_empty());
+
+        // Adding a message pushes effective_context_tokens over threshold (5800 + 250 = 6050).
+        agent.push_message(Message::new("assistant", &"d".repeat(1000)));
+        assert_eq!(agent.effective_context_tokens(), 6050);
+
+        agent.maybe_compact().await;
+        assert_eq!(mock.seen.lock().unwrap().len(), 1);
+        assert!(agent.last_prompt_tokens.is_none());
+        assert_eq!(agent.tokens_added_since_usage, 0);
+        assert!(agent
+            .conversation
+            .get_messages()
+            .iter()
+            .any(|m| m.content.contains("[Summary of earlier conversation]")));
+
+        // Verify new_session() clears prompt token tracking.
+        agent.record_usage(&Some(Usage {
+            prompt_tokens: 3200,
+            ..Default::default()
+        }));
+        agent.push_message(Message::new("user", &"x".repeat(400)));
+        assert_eq!(agent.effective_context_tokens(), 3300);
+        agent.new_session().unwrap();
+        assert!(agent.last_prompt_tokens.is_none());
+        assert_eq!(agent.tokens_added_since_usage, 0);
+
+        // Verify resume() clears prompt token tracking.
+        agent.record_usage(&Some(Usage {
+            prompt_tokens: 3200,
+            ..Default::default()
+        }));
+        agent.push_message(Message::new("user", &"x".repeat(400)));
+        let saved = saved_session(&agent);
+        agent.resume(saved).unwrap();
+        assert!(agent.last_prompt_tokens.is_none());
+        assert_eq!(agent.tokens_added_since_usage, 0);
+    }
+
+    #[test]
+    fn stage1_maybe_mask_observations_masks_only_older_large_tool_outputs() {
+        use crate::llm::Usage;
+
+        let mock = Arc::new(MockProvider {
+            responses: Mutex::new(VecDeque::new()),
+            seen: Mutex::new(Vec::new()),
+        });
+        let mut agent = Agent::new(Config::default(), mock).unwrap();
+        agent.set_auto_save(false);
+
+        let long_first_line = format!("{}é{}", "a".repeat(159), "b".repeat(40));
+        let old_read_output = format!("\n  \n  {long_first_line}\n{}\n", "line\n".repeat(120));
+        let old_bash_output = format!("\ncargo test\n{}\n", "ok\n".repeat(250));
+        let recent_bash_output = format!("recent header\n{}\n", "z".repeat(800));
+        assert!(old_read_output.chars().count() > 600);
+        assert!(old_bash_output.chars().count() > 600);
+        assert!(recent_bash_output.chars().count() > 600);
+
+        let old_calls = vec![
+            ToolCall {
+                id: "c1".into(),
+                name: "read_file".into(),
+                arguments: json!({ "path": "src/lib.rs" }),
+                parse_error: None,
+            },
+            ToolCall {
+                id: "c2".into(),
+                name: "bash".into(),
+                arguments: json!({ "command": "cargo test" }),
+                parse_error: None,
+            },
+            ToolCall {
+                id: "c3".into(),
+                name: "read_file".into(),
+                arguments: json!({ "path": "short.txt" }),
+                parse_error: None,
+            },
+        ];
+        let recent_calls = vec![ToolCall {
+            id: "c4".into(),
+            name: "bash".into(),
+            arguments: json!({ "command": "ls" }),
+            parse_error: None,
+        }];
+        let seeded = vec![
+            Message::new("user", "ORIGINAL TASK: mask stale outputs"),
+            Message::assistant_tool_calls("", old_calls),
+            Message::tool_result("c1", "read_file", &old_read_output),
+            Message::tool_result("c2", "bash", &old_bash_output),
+            Message::tool_result("c3", "read_file", "short output"),
+            Message::assistant_tool_calls("", recent_calls),
+            Message::tool_result("c4", "bash", &recent_bash_output),
+            Message::new("assistant", "recent 2"),
+            Message::new("user", "recent 3"),
+            Message::new("assistant", "recent 4"),
+            Message::new("user", "recent 5"),
+            Message::new("assistant", "recent 6"),
+            Message::new("user", "recent 7"),
+        ];
+        agent.conversation.set_messages(seeded);
+
+        // Just below 75% of 6000 (4500): nothing masked.
+        agent.record_usage(&Some(Usage {
+            prompt_tokens: 4499,
+            ..Default::default()
+        }));
+        assert_eq!(agent.maybe_mask_observations(), 0);
+
+        // At 75% (4500): masks only the two large older tool outputs.
+        agent.record_usage(&Some(Usage {
+            prompt_tokens: 4500,
+            ..Default::default()
+        }));
+        assert_eq!(agent.maybe_mask_observations(), 2);
+        assert!(agent.last_prompt_tokens.is_none());
+        assert_eq!(agent.tokens_added_since_usage, 0);
+
+        let after = agent.conversation.get_messages();
+        let expected_c1_first = format!("{}é…", "a".repeat(159));
+        assert!(
+            after[2].content.starts_with(&format!(
+                "[observation masked: read_file output ({} chars, {} lines) — {} — re-run tool if needed]",
+                old_read_output.chars().count(),
+                old_read_output.lines().count(),
+                expected_c1_first
+            )),
+            "unexpected masked read_file content: {}",
+            after[2].content
+        );
+        assert!(after[2].content.len() < old_read_output.len());
+        assert_eq!(
+            after[3].content,
+            format!(
+                "[observation masked: bash output ({} chars, {} lines) — cargo test — re-run tool if needed]",
+                old_bash_output.chars().count(),
+                old_bash_output.lines().count()
+            )
+        );
+        assert_eq!(after[4].content, "short output");
+        assert_eq!(after[6].content, recent_bash_output);
+
+        // Re-running leaves already-masked observations untouched.
+        let snapshot = after.clone();
+        assert_eq!(agent.mask_older_observations(), 0);
+        assert_eq!(
+            agent.conversation.get_messages()[2].content,
+            snapshot[2].content
+        );
+        assert_eq!(
+            agent.conversation.get_messages()[3].content,
+            snapshot[3].content
+        );
+    }
+
+    #[tokio::test]
+    async fn run_turn_stage1_masking_prevents_stage2_summarization() {
+        // Only one response is queued: if Stage 2 summarization fired, it would
+        // consume this response and panic on the missing second response.
+        let mock = Arc::new(MockProvider {
+            responses: Mutex::new(VecDeque::from(vec![response(
+                "Final answer after masking.",
+                vec![],
+            )])),
+            seen: Mutex::new(Vec::new()),
+        });
+        let mut agent = Agent::new(Config::default(), mock.clone()).unwrap();
+        agent.set_auto_save(false);
+
+        let huge_read = format!("pub fn alpha() {{}}\n{}", "r".repeat(13_000));
+        let huge_bash = format!("cargo check\n{}", "b".repeat(13_000));
+        let calls = vec![
+            ToolCall {
+                id: "c1".into(),
+                name: "read_file".into(),
+                arguments: json!({ "path": "src/lib.rs" }),
+                parse_error: None,
+            },
+            ToolCall {
+                id: "c2".into(),
+                name: "bash".into(),
+                arguments: json!({ "command": "cargo check" }),
+                parse_error: None,
+            },
+        ];
+        let seeded = vec![
+            Message::new("user", "ORIGINAL TASK: refactor module"),
+            Message::assistant_tool_calls("", calls),
+            Message::tool_result("c1", "read_file", &huge_read),
+            Message::tool_result("c2", "bash", &huge_bash),
+            Message::new("assistant", "recent 0"),
+            Message::new("user", "recent 1"),
+            Message::new("assistant", "recent 2"),
+            Message::new("user", "recent 3"),
+            Message::new("assistant", "recent 4"),
+            Message::new("user", "recent 5"),
+            Message::new("assistant", "recent 6"),
+            Message::new("user", "recent 7"),
+        ];
+        agent.conversation.set_messages(seeded);
+        assert!(agent.conversation.estimated_tokens() >= 6000);
+
+        let answer = agent.run_turn("continue").await.unwrap();
+        assert_eq!(answer, "Final answer after masking.");
+
+        let seen = mock.seen.lock().unwrap();
+        assert_eq!(seen.len(), 1, "Stage 2 summarizer must not be invoked");
+        let sent = &seen[0];
+        assert!(sent
+            .iter()
+            .any(|m| m.content.starts_with("[observation masked: read_file output")));
+        assert!(sent
+            .iter()
+            .any(|m| m.content.starts_with("[observation masked: bash output")));
+        assert!(!sent
+            .iter()
+            .any(|m| m.content.contains("[Summary of earlier conversation]")));
+    }
+
+    #[tokio::test]
+    async fn compact_now_forces_compaction_and_handles_short_history() {
+        use crate::llm::Usage;
+
+        // Short history returns early without calling the LLM.
+        {
+            let mock = Arc::new(MockProvider {
+                responses: Mutex::new(VecDeque::new()),
+                seen: Mutex::new(Vec::new()),
+            });
+            let mut agent = Agent::new(Config::default(), mock.clone()).unwrap();
+            agent.set_auto_save(false);
+            agent.conversation.set_messages(vec![
+                Message::new("user", "hi"),
+                Message::new("assistant", "hello"),
+            ]);
+            let msg = agent.compact_now().await.unwrap();
+            assert!(msg.contains("Nothing to compact yet"), "got: {msg}");
+            assert!(mock.seen.lock().unwrap().is_empty());
+        }
+
+        // Below compact_threshold and min_older_tokens, with auto compaction disabled.
+        let mock = Arc::new(MockProvider {
+            responses: Mutex::new(VecDeque::from(vec![response(
+                "SUMMARY: forced compaction",
+                vec![],
+            )])),
+            seen: Mutex::new(Vec::new()),
+        });
+        let mut agent = Agent::new(Config::default(), mock.clone()).unwrap();
+        agent.set_auto_save(false);
+        agent.set_compaction(false);
+
+        let tool_output = format!("first line\n{}", "x".repeat(700));
+        let calls = vec![ToolCall {
+            id: "c1".into(),
+            name: "read_file".into(),
+            arguments: json!({ "path": "src/main.rs" }),
+            parse_error: None,
+        }];
+        let seeded = vec![
+            Message::new("user", "ORIGINAL TASK: manual compact"),
+            Message::assistant_tool_calls("", calls),
+            Message::tool_result("c1", "read_file", &tool_output),
+            Message::new("assistant", "noted"),
+            Message::new("user", "recent 0"),
+            Message::new("assistant", "recent 1"),
+            Message::new("user", "recent 2"),
+            Message::new("assistant", "recent 3"),
+            Message::new("user", "recent 4"),
+            Message::new("assistant", "recent 5"),
+            Message::new("user", "recent 6"),
+            Message::new("assistant", "recent 7"),
+        ];
+        agent.conversation.set_messages(seeded);
+        assert!(agent.conversation.estimated_tokens() < 6000);
+        agent.record_usage(&Some(Usage {
+            prompt_tokens: 900,
+            ..Default::default()
+        }));
+
+        let msg = agent.compact_now().await.unwrap();
+        assert!(msg.contains("masked 1 observation,"), "got: {msg}");
+        assert!(msg.contains("summarized 3 messages;"), "got: {msg}");
+        assert!(msg.contains("estimated tokens: 900 -> "), "got: {msg}");
+
+        let seen = mock.seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        let transcript = &seen[0]
+            .iter()
+            .find(|m| m.role == "user")
+            .unwrap()
+            .content;
+        assert!(transcript.contains("[observation masked: read_file output"));
+        drop(seen);
+
+        let after = agent.conversation.get_messages();
+        assert_eq!(after[0].role, "user");
+        assert_eq!(after[0].content, "ORIGINAL TASK: manual compact");
+        assert!(after
+            .iter()
+            .any(|m| m.content.contains("[Summary of earlier conversation]")));
+        assert_strict_alternation(&after);
+        assert!(agent.last_prompt_tokens.is_none());
+        assert_eq!(agent.tokens_added_since_usage, 0);
+    }
+
+    #[tokio::test]
+    async fn failed_turn_merges_consecutive_user_messages_on_retry() {
+        struct FailOnceProvider {
+            calls: Mutex<usize>,
+            seen: Mutex<Vec<Vec<Message>>>,
+        }
+
+        #[async_trait]
+        impl LLMProvider for FailOnceProvider {
+            async fn chat(&self, request: LLMRequest) -> Result<LLMResponse> {
+                self.seen.lock().unwrap().push(request.messages.clone());
+                let mut calls = self.calls.lock().unwrap();
+                *calls += 1;
+                if *calls == 1 {
+                    anyhow::bail!("simulated provider failure");
+                }
+                Ok(response("Recovered.", vec![]))
+            }
+            fn name(&self) -> &str {
+                "fail-once"
+            }
+            async fn is_available(&self) -> bool {
+                true
+            }
+        }
+
+        let provider = Arc::new(FailOnceProvider {
+            calls: Mutex::new(0),
+            seen: Mutex::new(Vec::new()),
+        });
+        let mut agent = Agent::new(Config::default(), provider.clone()).unwrap();
+        agent.set_auto_save(false);
+        agent.set_verify(false);
+        agent.set_force_first_tool(false);
+
+        let err = agent.run_turn("first prompt").await.unwrap_err();
+        assert!(format!("{err:#}").contains("simulated provider failure"));
+
+        let reply = agent.run_turn("second prompt").await.unwrap();
+        assert_eq!(reply, "Recovered.");
+
+        let seen = provider.seen.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        let retry_msgs = &seen[1];
+        assert_strict_alternation(retry_msgs);
+        let user_msgs: Vec<&Message> = retry_msgs.iter().filter(|m| m.role == "user").collect();
+        assert_eq!(user_msgs.len(), 1);
+        assert_eq!(user_msgs[0].content, "first prompt\n\nsecond prompt");
+    }
+
+    #[tokio::test]
+    async fn summarize_bounds_oversized_transcript() {
+        let mock = Arc::new(MockProvider {
+            responses: Mutex::new(VecDeque::from(vec![response("short summary", vec![])])),
+            seen: Mutex::new(Vec::new()),
+        });
+        let mut agent = Agent::new(Config::default(), mock.clone()).unwrap();
+        agent.set_auto_save(false);
+
+        let huge = "x".repeat(30_000);
+        let messages = vec![
+            Message::new("user", &huge),
+            Message::new("assistant", &huge),
+        ];
+        let summary = agent.summarize(&messages).await.unwrap();
+        assert_eq!(summary, "short summary");
+
+        let seen = mock.seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        let transcript = &seen[0]
+            .iter()
+            .find(|m| m.role == "user")
+            .expect("summarizer request should include transcript user message")
+            .content;
+        assert!(
+            transcript.chars().count() <= 24_200,
+            "transcript length {} exceeded cap",
+            transcript.chars().count()
+        );
+        assert!(
+            transcript.contains("characters truncated"),
+            "oversized transcript should contain truncation marker"
         );
     }
 
@@ -2273,6 +4310,7 @@ mod tests {
             id: id.to_string(),
             name: "write_file".to_string(),
             arguments: json!({ "path": path, "content": content, "overwrite": true }),
+            parse_error: None,
         }
     }
 
@@ -2516,6 +4554,7 @@ mod tests {
             id: "4".into(),
             name: "smoke_run".into(),
             arguments: json!({ "command": "python3 main.py" }),
+            parse_error: None,
         };
         agent.update_verify_state(&smoke, "SMOKE OK: `python3 main.py` exited 0.", &mut pending);
         assert_eq!(pending, vec![root.join("main.py")]);
@@ -2531,6 +4570,7 @@ mod tests {
             id: "1".into(),
             name: "delete_file".into(),
             arguments: json!({ "path": "main.py" }),
+            parse_error: None,
         };
         agent.update_verify_state(&del, "Deleted", &mut pending);
         assert_eq!(pending, vec![root.join("main.py")]);
@@ -2716,7 +4756,7 @@ mod tests {
         let agent = agent_rooted_at(dir.clone(), false);
         let mut pending = vec![dir.join("existing.py")];
         agent.update_verify_state(&write_call("1", "new.py", "x"), "Error: declined", &mut pending);
-        let delete = ToolCall { id: "2".into(), name: "delete_file".into(), arguments: json!({"path":"existing.py"}) };
+        let delete = ToolCall { id: "2".into(), name: "delete_file".into(), arguments: json!({"path":"existing.py"}), parse_error: None };
         agent.update_verify_state(&delete, "Error: denied", &mut pending);
         assert_eq!(pending, vec![dir.join("existing.py")]);
     }
@@ -2741,7 +4781,7 @@ mod tests {
     async fn shell_writes_are_verified_even_when_the_command_fails() {
         let dir = fresh_temp_dir("shell-accounting");
         let mut agent = scripted_agent(dir.clone(), vec![
-            response("", vec![ToolCall { id: "1".into(), name: "bash".into(), arguments: json!({"command":"printf 'if true\\n' > broken.sh; exit 1"}) }]),
+            response("", vec![ToolCall { id: "1".into(), name: "bash".into(), arguments: json!({"command":"printf 'if true\\n' > broken.sh; exit 1"}), parse_error: None }]),
             response("done", vec![]),
             response("fixed", vec![write_call("2", "broken.sh", "echo fixed\n")]),
             response("verified", vec![]),
@@ -3026,8 +5066,8 @@ mod tests {
         let first = scripted_agent(dir.clone(), vec![]);
         let mut session = saved_session(&first);
         session.messages.push(Message::assistant_tool_calls("", vec![
-            ToolCall { id:"done".into(), name:"read_file".into(), arguments:json!({"path":"run.sh"}) },
-            ToolCall { id:"unknown".into(), name:"bash".into(), arguments:json!({"command":"touch MUST_NOT_REPLAY"}) },
+            ToolCall { id:"done".into(), name:"read_file".into(), arguments:json!({"path":"run.sh"}), parse_error: None },
+            ToolCall { id:"unknown".into(), name:"bash".into(), arguments:json!({"command":"touch MUST_NOT_REPLAY"}), parse_error: None },
         ]));
         session.messages.push(Message::tool_result("done", "read_file", "known output"));
         session.verification.as_mut().unwrap().checkpoint = Some(crate::session::VerificationCheckpoint { tool:"bash".into() });
@@ -3110,9 +5150,15 @@ mod tests {
             id: "1".into(),
             name: "read_file".into(),
             arguments: json!({ "path": "notes.txt" }),
+            parse_error: None,
         };
         let mut answer = response("It says hello.", vec![]);
-        answer.usage = Some(crate::llm::Usage { prompt_tokens: 120, completion_tokens: 7, total_tokens: 127 });
+        answer.usage = Some(crate::llm::Usage {
+            prompt_tokens: 120,
+            completion_tokens: 7,
+            total_tokens: 127,
+            ..Default::default()
+        });
         let mut agent = scripted_agent(dir, vec![response("", vec![read]), answer]);
 
         agent.run_turn("what is in notes.txt?").await.unwrap();
@@ -3196,21 +5242,36 @@ mod tests {
     async fn receipt_counts_edit_lines_and_shell_changes() {
         let dir = fresh_temp_dir("rcpt-edit");
         std::fs::write(dir.join("notes.md"), "one\ntwo\nthree\n").unwrap();
+        let read = ToolCall {
+            id: "0".into(),
+            name: "read_file".into(),
+            arguments: json!({ "path": "notes.md" }),
+            parse_error: None,
+        };
         let edit = ToolCall {
             id: "1".into(),
             name: "edit_file".into(),
             arguments: json!({ "path": "notes.md", "old_string": "two\n", "new_string": "2\n2b\n" }),
+            parse_error: None,
         };
         let shell = ToolCall {
             id: "2".into(),
             name: "bash".into(),
             arguments: json!({ "command": "printf 'echo hi\\n' > run.sh" }),
+            parse_error: None,
         };
-        let mut agent = scripted_agent(dir, vec![response("", vec![edit, shell]), response("Edited.", vec![])]);
+        let mut agent = scripted_agent(
+            dir,
+            vec![
+                response("", vec![read]),
+                response("", vec![edit, shell]),
+                response("Edited.", vec![]),
+            ],
+        );
 
         agent.run_turn("edit notes.md").await.unwrap();
         let receipt = agent.take_receipt().unwrap();
-        assert_eq!(receipt.tool_calls, 2);
+        assert_eq!(receipt.tool_calls, 3);
         let edited = receipt.changes.iter().find(|c| c.path == pb("notes.md")).unwrap();
         assert_eq!(edited.kind, ChangeKind::Edited);
         assert_eq!((edited.added, edited.removed), (Some(2), Some(1)));
@@ -3219,6 +5280,152 @@ mod tests {
         // The gate's `sh -n run.sh` covers the shell-made script.
         assert_eq!(receipt.status, ReceiptStatus::Verified, "{receipt:?}");
         assert_eq!(receipt.checks.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn edit_read_guard_blocks_unread_and_stale_and_allows_valid_flows() {
+        use crate::tools::file_tools::line_hash;
+
+        let dir = fresh_temp_dir("edit-read-guard");
+        let note = dir.join("note.txt");
+        std::fs::write(&note, "alpha\nbeta\n").unwrap();
+
+        let mut agent = scripted_agent(dir.clone(), vec![]);
+
+        // 1. Unread edit_file without start_anchor is blocked.
+        let unread_call = ToolCall {
+            id: "u1".into(),
+            name: "edit_file".into(),
+            arguments: json!({ "path": "note.txt", "old_string": "beta", "new_string": "BETA" }),
+            parse_error: None,
+        };
+        let err = agent.run_tool_call(&unread_call).await.unwrap_err().to_string();
+        assert!(err.contains("Read 'note.txt' with read_file before editing"), "got: {err}");
+        assert_eq!(std::fs::read_to_string(&note).unwrap(), "alpha\nbeta\n");
+
+        // 2. read_file -> edit_file -> edit_file succeeds.
+        agent
+            .run_tool_call(&ToolCall {
+                id: "r1".into(),
+                name: "read_file".into(),
+                arguments: json!({ "path": "note.txt" }),
+                parse_error: None,
+            })
+            .await
+            .unwrap();
+        agent
+            .run_tool_call(&ToolCall {
+                id: "e1".into(),
+                name: "edit_file".into(),
+                arguments: json!({ "path": "note.txt", "old_string": "beta", "new_string": "BETA" }),
+                parse_error: None,
+            })
+            .await
+            .unwrap();
+        agent
+            .run_tool_call(&ToolCall {
+                id: "e2".into(),
+                name: "edit_file".into(),
+                arguments: json!({ "path": "note.txt", "old_string": "alpha", "new_string": "ALPHA" }),
+                parse_error: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(&note).unwrap(), "ALPHA\nBETA\n");
+
+        // 3. External modification invalidates the recorded hash and blocks edit_file (even anchored).
+        std::fs::write(&note, "external\nchange\n").unwrap();
+        let stale_err = agent
+            .run_tool_call(&ToolCall {
+                id: "s1".into(),
+                name: "edit_file".into(),
+                arguments: json!({ "path": "note.txt", "old_string": "external", "new_string": "x" }),
+                parse_error: None,
+            })
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(stale_err.contains("changed on disk since you last read it"), "got: {stale_err}");
+
+        let stale_anchor_err = agent
+            .run_tool_call(&ToolCall {
+                id: "s2".into(),
+                name: "edit_file".into(),
+                arguments: json!({
+                    "path": "note.txt",
+                    "start_anchor": format!("1:{}", line_hash("external")),
+                    "new_string": "x"
+                }),
+                parse_error: None,
+            })
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(stale_anchor_err.contains("changed on disk since you last read it"), "got: {stale_anchor_err}");
+
+        // 4. write_file -> edit_file succeeds without an intermediate read_file.
+        agent
+            .run_tool_call(&ToolCall {
+                id: "w1".into(),
+                name: "write_file".into(),
+                arguments: json!({ "path": "created.txt", "content": "hello\n", "overwrite": true }),
+                parse_error: None,
+            })
+            .await
+            .unwrap();
+        agent
+            .run_tool_call(&ToolCall {
+                id: "e3".into(),
+                name: "edit_file".into(),
+                arguments: json!({ "path": "created.txt", "old_string": "hello", "new_string": "hi" }),
+                parse_error: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join("created.txt")).unwrap(), "hi\n");
+
+        // 5. Anchored edit_file succeeds on an unread file without prior read_file.
+        let fresh = dir.join("fresh.txt");
+        std::fs::write(&fresh, "first\nsecond\n").unwrap();
+        agent
+            .run_tool_call(&ToolCall {
+                id: "a1".into(),
+                name: "edit_file".into(),
+                arguments: json!({
+                    "path": "fresh.txt",
+                    "start_anchor": format!("2:{}", line_hash("second")),
+                    "new_string": "SECOND"
+                }),
+                parse_error: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(&fresh).unwrap(), "first\nSECOND\n");
+
+        // 6. Direct CLI edit_file bypasses the read-before-edit guard.
+        let direct = dir.join("direct.txt");
+        std::fs::write(&direct, "old\n").unwrap();
+        agent
+            .execute_command("edit_file(path='direct.txt', old_string='old', new_string='new')")
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(&direct).unwrap(), "new\n");
+
+        // 7. new_session clears read_file_hashes.
+        agent.new_session().unwrap();
+        let after_reset = agent
+            .run_tool_call(&ToolCall {
+                id: "u2".into(),
+                name: "edit_file".into(),
+                arguments: json!({ "path": "created.txt", "old_string": "hi", "new_string": "bye" }),
+                parse_error: None,
+            })
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(after_reset.contains("Read 'created.txt' with read_file before editing"), "got: {after_reset}");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
@@ -3244,6 +5451,7 @@ mod tests {
             id: "2".into(),
             name: "read_file".into(),
             arguments: json!({ "path": "notes.txt" }),
+            parse_error: None,
         };
         let mut resumed = scripted_agent(
             dir,
@@ -3519,21 +5727,25 @@ mod tests {
                 id: "c1".into(),
                 name: "bash".into(),
                 arguments: json!({ "command": "echo hi" }),
+                parse_error: None,
             },
             ToolCall {
                 id: "c2".into(),
                 name: "edit_file".into(),
                 arguments: json!({ "path": "../outside.txt", "old_string": "OUTSIDE", "new_string": "X" }),
+                parse_error: None,
             },
             ToolCall {
                 id: "c3".into(),
                 name: "write_file".into(),
                 arguments: json!({ "path": ".env", "content": "", "overwrite": true }),
+                parse_error: None,
             },
             ToolCall {
                 id: "c4".into(),
                 name: "edit_file".into(),
                 arguments: json!({ "path": "key.mistral", "old_string": "MISTRAL", "new_string": "X" }),
+                parse_error: None,
             },
         ];
 
@@ -3637,11 +5849,13 @@ mod tests {
                         id: "1".into(),
                         name: "delete_file".into(),
                         arguments: json!({ "path": "old.sh" }),
+                        parse_error: None,
                     },
                     ToolCall {
                         id: "2".into(),
                         name: "delete_file".into(),
                         arguments: json!({ "path": "old.py" }),
+                        parse_error: None,
                     },
                 ],
             ),
@@ -3683,6 +5897,7 @@ mod tests {
                         id: "1".into(),
                         name: "delete_file".into(),
                         arguments: json!({ "path": "z_deleted.sh" }),
+                        parse_error: None,
                     },
                     write_call("2", "a_live.sh", "if true\n"),
                 ],
@@ -3812,6 +6027,1816 @@ mod tests {
         assert_eq!(receipt.checks.len(), 1);
         assert!(!receipt.checks[0].passed);
     }
+
+    #[tokio::test]
+    async fn exit_zero_bash_and_verify_gate_ignore_failure_prefix_stdout() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        std::fs::write(root.join("run.sh"), "echo ok\n").unwrap();
+        let mut agent = scripted_agent(root.clone(), vec![]);
+
+        for expected in [
+            "Command exited with code 1\n",
+            "Command timed out after 5s\n",
+            "SMOKE FAILED: test\n",
+        ] {
+            let cmd = format!("printf '{}'", expected.replace('\n', "\\n"));
+            let args = HashMap::from([("command".to_string(), json!(cmd))]);
+            let out = agent.invoke_tool("bash", args).await.unwrap();
+            assert_eq!(out, expected);
+
+            agent.set_verify_cmd(Some(cmd));
+            agent.start_receipt();
+            let mut pending = vec![root.join("run.sh")];
+            let mut budget = 1;
+            let outcome = agent.run_verify_gate(&mut pending, &mut budget, &mut None).await;
+            assert!(
+                matches!(outcome, GateOutcome::Accept(None)),
+                "exit-0 check outputting {expected:?} should pass cleanly"
+            );
+            assert!(pending.is_empty());
+            let receipt = agent.current_receipt.as_ref().unwrap();
+            assert_eq!(receipt.checks.len(), 1);
+            assert!(receipt.checks[0].passed);
+        }
+    }
+
+    #[tokio::test]
+    async fn verify_gate_declined_project_verify_file_subprocess() {
+        if std::env::var("CRICKET_VERIFY_APPROVAL_TEST").as_deref() != Ok("yes") {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        std::fs::create_dir_all(root.join(".cricket")).unwrap();
+        std::fs::write(root.join(".cricket/verify"), "touch MUST_NOT_RUN\n").unwrap();
+
+        let mut agent = scripted_agent(root.clone(), vec![response("Done.", vec![])]);
+        agent.set_auto_approve(false);
+        std::fs::write(root.join("app.py"), "print('hi')\n").unwrap();
+
+        let (_, _, _, source) = agent
+            .choose_verifier_with_source(&[root.join("app.py")])
+            .unwrap();
+        assert_eq!(source, super::VerifierSource::ProjectVerifyFile);
+
+        let mut pending = vec![root.join("app.py")];
+        let mut budget = 2;
+        let outcome = agent.run_verify_gate(&mut pending, &mut budget, &mut None).await;
+        assert_eq!(budget, 2, "declining verification must not spend retry budget");
+        match outcome {
+            GateOutcome::Accept(Some(note)) => {
+                assert!(
+                    note.contains("verification command was declined by the user"),
+                    "unexpected note: {note}"
+                );
+            }
+            _ => panic!("expected GateOutcome::Accept(Some(_)) when declined"),
+        }
+        assert!(!root.join("MUST_NOT_RUN").exists());
+
+        let reply = agent.run_turn("finish").await.unwrap();
+        assert!(!root.join("MUST_NOT_RUN").exists());
+        assert!(agent.last_turn_unverified());
+        assert!(reply.starts_with("Done."), "got: {reply}");
+        assert!(
+            reply.contains("verification command was declined by the user"),
+            "got: {reply}"
+        );
+        let receipt = agent.take_receipt().unwrap();
+        assert_eq!(receipt.status, ReceiptStatus::Unverified);
+        assert!(
+            receipt
+                .unverified
+                .iter()
+                .any(|u| u.reason == "verification command was declined by the user"),
+            "{:?}",
+            receipt.unverified
+        );
+    }
+
+    #[test]
+    fn verify_gate_declines_dotcricket_verify_without_executing() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "agent::tests::verify_gate_declined_project_verify_file_subprocess",
+                "--nocapture",
+            ])
+            .env("CRICKET_VERIFY_APPROVAL_TEST", "yes")
+            .env_remove("CRICKET_VERIFY")
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{stdout}\n{stderr}");
+        assert!(stdout.contains(".cricket/verify"), "prompt should name .cricket/verify: {stdout}");
+        assert!(stdout.contains("touch MUST_NOT_RUN"), "prompt should preview command: {stdout}");
+    }
+
+    #[tokio::test]
+    async fn scan_incomplete_with_empty_pending_reports_interrupted_scan_message() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let mut agent = scripted_agent(root, vec![]);
+        agent.session.verification.as_mut().unwrap().scan_incomplete = true;
+        let outcome = agent.run_verify_gate(&mut vec![], &mut 1, &mut None).await;
+        match outcome {
+            GateOutcome::Accept(Some(note)) => {
+                assert_eq!(
+                    note,
+                    super::unverified_note(
+                        "a previous scan or operation was interrupted and no verifier is configured to re-verify the workspace"
+                    )
+                );
+            }
+            _ => panic!("expected GateOutcome::Accept(Some(_))"),
+        }
+    }
+
+    #[test]
+    fn choose_verifier_matches_nested_confined_manifests() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        std::fs::write(root.join("Cargo.toml"), "[workspace]\nmembers = [\"crates/foo\"]\n").unwrap();
+        std::fs::write(root.join("Makefile"), "all:\n\t@true\n").unwrap();
+        std::fs::write(root.join("project.godot"), "[application]\n").unwrap();
+
+        let agent = agent_rooted_at(root.clone(), false);
+        assert_eq!(
+            agent.choose_verifier(&[root.join("crates/foo/Cargo.toml")]).map(|(c, _, _)| c),
+            Some("cargo check".to_string())
+        );
+        assert_eq!(
+            agent.choose_verifier(&[root.join("crates/foo/Cargo.lock")]).map(|(c, _, _)| c),
+            Some("cargo check".to_string())
+        );
+        assert_eq!(
+            agent.choose_verifier(&[root.join("sub/Makefile")]).map(|(c, _, _)| c),
+            Some("make".to_string())
+        );
+        assert_eq!(
+            agent.choose_verifier(&[root.join("game/project.godot")]).map(|(c, _, _)| c),
+            Some("godot --headless --check-only".to_string())
+        );
+        assert!(agent.choose_verifier(&[pb("/outside/Cargo.toml")]).is_none());
+    }
+
+    #[tokio::test]
+    async fn failed_external_edit_file_rolls_back_untracked_changes() {
+        let repo = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let external_file = outside.path().join("ext.rs");
+        let original = "fn main() {}\n";
+        std::fs::write(&external_file, original).unwrap();
+
+        let mut agent = scripted_agent(std::fs::canonicalize(repo.path()).unwrap(), vec![]);
+        let err = agent
+            .invoke_tool(
+                "edit_file",
+                HashMap::from([
+                    ("path".to_string(), json!(external_file.to_str().unwrap())),
+                    ("old_string".to_string(), json!("NO_SUCH_TEXT")),
+                    ("new_string".to_string(), json!("fn changed() {}\n")),
+                ]),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("not found") || !err.to_string().is_empty());
+        assert_eq!(std::fs::read_to_string(&external_file).unwrap(), original);
+        let state = agent.session.verification.as_ref().unwrap();
+        assert!(!state.untracked_changes, "failed external edit must not poison untracked_changes");
+        assert!(!state.scan_incomplete, "failed external edit must restore scan_incomplete");
+        assert!(!agent.recovery_ready, "failed external edit must restore recovery_ready");
+
+        // A subsequent successful external edit must still mark untracked_changes.
+        agent
+            .invoke_tool(
+                "edit_file",
+                HashMap::from([
+                    ("path".to_string(), json!(external_file.to_str().unwrap())),
+                    ("old_string".to_string(), json!("fn main() {}")),
+                    ("new_string".to_string(), json!("fn changed() {}")),
+                ]),
+            )
+            .await
+            .unwrap();
+        let state = agent.session.verification.as_ref().unwrap();
+        assert!(state.untracked_changes);
+        assert!(state.scan_incomplete);
+    }
+
+    #[tokio::test]
+    async fn run_tool_call_reports_malformed_argument_parse_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut agent = scripted_agent(std::fs::canonicalize(dir.path()).unwrap(), vec![]);
+        let call = ToolCall {
+            id: "bad1".into(),
+            name: "read_file".into(),
+            arguments: json!({}),
+            parse_error: Some("expected JSON object, got array".into()),
+        };
+
+        let err = agent.run_tool_call(&call).await.unwrap_err().to_string();
+        assert_eq!(
+            err,
+            "Invalid JSON arguments for tool 'read_file': expected JSON object, got array. Pass a valid JSON object."
+        );
+    }
+
+    #[test]
+    fn advertised_tools_respects_plan_shell_and_confine_modes() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let has_docs = super::docs_available();
+
+        let with_docs = |mut tools: Vec<&'static str>, include_docs: bool| -> Vec<String> {
+            if include_docs {
+                tools.insert(tools.iter().position(|t| *t == "grep").unwrap(), "search_docs");
+            }
+            tools.into_iter().map(str::to_string).collect()
+        };
+
+        // Normal mode
+        let agent = scripted_agent(root.clone(), vec![]);
+        assert_eq!(
+            agent.advertised_tools(),
+            with_docs(
+                vec![
+                    "read_file",
+                    "edit_file",
+                    "write_file",
+                    "list_files",
+                    "delete_file",
+                    "grep",
+                    "repo_map",
+                    "find_symbol",
+                    "bash",
+                    "smoke_run",
+                    "git",
+                ],
+                has_docs
+            )
+        );
+
+        // --plan mode: no destructive tools, adds read-only git helpers
+        let mut agent = scripted_agent(root.clone(), vec![]);
+        agent.set_plan_mode(true);
+        assert_eq!(
+            agent.advertised_tools(),
+            with_docs(
+                vec![
+                    "read_file",
+                    "list_files",
+                    "grep",
+                    "repo_map",
+                    "find_symbol",
+                    "git_status",
+                    "git_diff",
+                    "git_log",
+                ],
+                has_docs
+            )
+        );
+
+        // --no-shell mode: no bash, smoke_run, or git tools
+        let mut agent = scripted_agent(root.clone(), vec![]);
+        agent.set_allow_shell(false);
+        assert_eq!(
+            agent.advertised_tools(),
+            with_docs(
+                vec![
+                    "read_file",
+                    "edit_file",
+                    "write_file",
+                    "list_files",
+                    "delete_file",
+                    "grep",
+                    "repo_map",
+                    "find_symbol",
+                ],
+                has_docs
+            )
+        );
+
+        // --plan --no-shell mode: only read-only non-shell tools
+        let mut agent = scripted_agent(root.clone(), vec![]);
+        agent.set_plan_mode(true);
+        agent.set_allow_shell(false);
+        assert_eq!(
+            agent.advertised_tools(),
+            with_docs(
+                vec!["read_file", "list_files", "grep", "repo_map", "find_symbol"],
+                has_docs
+            )
+        );
+
+        // --confine mode: never advertises search_docs
+        let mut agent = scripted_agent(root, vec![]);
+        agent.set_confine(true);
+        let tools = agent.advertised_tools();
+        assert!(!tools.iter().any(|t| t == "search_docs"));
+        assert_eq!(
+            tools,
+            vec![
+                "read_file",
+                "edit_file",
+                "write_file",
+                "list_files",
+                "delete_file",
+                "grep",
+                "repo_map",
+                "find_symbol",
+                "bash",
+                "smoke_run",
+                "git",
+            ]
+            .into_iter()
+            .map(str::to_string)
+            .collect::<Vec<_>>()
+        );
+    }
+
+    #[tokio::test]
+    async fn unknown_tool_error_lists_mode_advertised_tools() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let call = ToolCall {
+            id: "unknown1".into(),
+            name: "no_such_tool".into(),
+            arguments: json!({}),
+            parse_error: None,
+        };
+
+        for (plan, allow_shell, confine) in [
+            (false, false, false),
+            (true, true, false),
+            (true, false, false),
+            (false, true, true),
+        ] {
+            let mut agent = scripted_agent(root.clone(), vec![]);
+            agent.set_plan_mode(plan);
+            agent.set_allow_shell(allow_shell);
+            agent.set_confine(confine);
+            let expected = format!(
+                "Unknown tool 'no_such_tool'. Available tools: {}",
+                agent.advertised_tools().join(", ")
+            );
+            let err = agent.run_tool_call(&call).await.unwrap_err().to_string();
+            assert_eq!(err, expected, "plan={plan}, allow_shell={allow_shell}, confine={confine}");
+        }
+    }
+
+    #[tokio::test]
+    async fn system_prompt_stays_identical_when_root_entries_change_mid_session() {
+        let dir = fresh_temp_dir("stable-prompt");
+        std::fs::write(dir.join("initial.txt"), "hello\n").unwrap();
+        let mock = Arc::new(MockProvider {
+            responses: Mutex::new(VecDeque::from(vec![
+                response("Turn 1 done.", vec![]),
+                response("Turn 2 done.", vec![]),
+                response("Turn 3 done.", vec![]),
+            ])),
+            seen: Mutex::new(Vec::new()),
+        });
+        let config = Config {
+            codebase_path: dir.clone(),
+            ..Config::default()
+        };
+        let mut agent = Agent::new(config, mock.clone()).unwrap();
+        agent.set_auto_save(false);
+        agent.set_force_first_tool(false);
+
+        agent.run_turn("first turn").await.unwrap();
+        std::fs::write(dir.join("added_later.txt"), "new\n").unwrap();
+        std::fs::remove_file(dir.join("initial.txt")).unwrap();
+        agent.run_turn("second turn").await.unwrap();
+
+        {
+            let seen = mock.seen.lock().unwrap();
+            assert_eq!(seen[0][0].role, "system");
+            assert_eq!(seen[1][0].role, "system");
+            assert_eq!(seen[0][0].content, seen[1][0].content);
+            assert!(seen[1][0].content.contains("initial.txt"));
+            assert!(!seen[1][0].content.contains("added_later.txt"));
+        }
+
+        // Starting a new session refreshes the cached root listing.
+        agent.new_session().unwrap();
+        agent.run_turn("third turn").await.unwrap();
+        {
+            let seen = mock.seen.lock().unwrap();
+            assert!(!seen[2][0].content.contains("initial.txt"));
+            assert!(seen[2][0].content.contains("added_later.txt"));
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    struct HangingProvider;
+
+    #[async_trait]
+    impl LLMProvider for HangingProvider {
+        async fn chat(&self, _request: LLMRequest) -> Result<LLMResponse> {
+            std::future::pending::<()>().await;
+            unreachable!()
+        }
+        fn name(&self) -> &str {
+            "hanging"
+        }
+        async fn is_available(&self) -> bool {
+            true
+        }
+    }
+
+    #[tokio::test]
+    async fn pre_cancelled_and_mid_flight_llm_calls_abort_promptly() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config {
+            codebase_path: dir.path().to_path_buf(),
+            ..Config::default()
+        };
+
+        // Pre-cancelled turn aborts before calling provider.
+        let mut pre_agent = Agent::new(config.clone(), Arc::new(HangingProvider)).unwrap();
+        pre_agent.set_auto_save(false);
+        pre_agent.cancel_token().cancel();
+        let start = tokio::time::Instant::now();
+        let err = pre_agent.run_turn("hello").await.unwrap_err();
+        assert!(start.elapsed() < std::time::Duration::from_secs(1));
+        assert!(err.to_string().contains("Cancelled"), "got: {err}");
+
+        // Mid-flight cancellation aborts a pending LLM call promptly.
+        let mut mid_agent = Agent::new(config, Arc::new(HangingProvider)).unwrap();
+        mid_agent.set_auto_save(false);
+        let token = mid_agent.cancel_token();
+        let trigger = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            token.cancel();
+        });
+        let start = tokio::time::Instant::now();
+        let err = mid_agent.run_turn("hello").await.unwrap_err();
+        trigger.await.unwrap();
+        assert!(start.elapsed() < std::time::Duration::from_secs(1));
+        assert!(err.to_string().contains("Cancelled"), "got: {err}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn mid_batch_cancellation_supplies_synthetic_tool_results() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let marker = root.join("late_marker");
+        let scripted = VecDeque::from(vec![response(
+            "",
+            vec![
+                ToolCall {
+                    id: "call_1".to_string(),
+                    name: "bash".to_string(),
+                    arguments: json!({ "command": "(sleep 1.5; touch late_marker) & wait", "timeout": 30 }),
+                    parse_error: None,
+                },
+                ToolCall {
+                    id: "call_2".to_string(),
+                    name: "list_files".to_string(),
+                    arguments: json!({ "path": "." }),
+                    parse_error: None,
+                },
+                ToolCall {
+                    id: "call_3".to_string(),
+                    name: "list_files".to_string(),
+                    arguments: json!({ "path": "." }),
+                    parse_error: None,
+                },
+            ],
+        )]);
+        let mock = Arc::new(MockProvider {
+            responses: Mutex::new(scripted),
+            seen: Mutex::new(Vec::new()),
+        });
+        let config = Config {
+            codebase_path: root,
+            ..Config::default()
+        };
+        let mut agent = Agent::new(config, mock).unwrap();
+        agent.set_auto_approve(true);
+        agent.set_auto_save(false);
+
+        let token = agent.cancel_token();
+        let trigger = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+            token.cancel();
+        });
+
+        let err = agent.run_turn("run batch").await.unwrap_err();
+        trigger.await.unwrap();
+        assert!(err.to_string().contains("Cancelled"), "got: {err}");
+
+        let messages = agent.conversation.get_messages();
+        let assistant_idx = messages
+            .iter()
+            .position(|m| m.role == "assistant" && m.tool_calls.len() == 3)
+            .expect("assistant tool_calls message should be recorded");
+        let tool_results: Vec<_> = messages[assistant_idx + 1..]
+            .iter()
+            .filter(|m| m.role == "tool")
+            .collect();
+        assert_eq!(tool_results.len(), 3, "every call in batch must have a tool result");
+        for (idx, expected_id) in ["call_1", "call_2", "call_3"].iter().enumerate() {
+            assert_eq!(tool_results[idx].tool_call_id.as_deref(), Some(*expected_id));
+            assert_eq!(tool_results[idx].content, "Cancelled by user before execution.");
+        }
+
+        // Verify the interrupted mutating tool cleared its checkpoint and marked scan incomplete.
+        let state = agent.session.verification.as_ref().unwrap();
+        assert!(state.checkpoint.is_none());
+        assert!(state.scan_incomplete);
+
+        // Process group kill prevented the grandchild from creating late_marker.
+        tokio::time::sleep(std::time::Duration::from_millis(1700)).await;
+        assert!(!marker.exists(), "cancelled bash grandchild should have been killed");
+    }
+
+    #[tokio::test]
+    async fn deny_rule_overrides_allow_session_and_auto_approve() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let mut policy = crate::permissions::PermissionPolicy::default();
+        policy.add_allow_rule("bash(*)").unwrap();
+        policy.add_deny_rule("bash(echo blocked*)").unwrap();
+        policy.allow_all_for_session();
+
+        let mut agent = scripted_agent(root.clone(), vec![]);
+        agent.set_permissions(policy);
+        agent.set_auto_approve(true);
+
+        let err = format!(
+            "{:#}",
+            agent
+                .execute_command("bash(command='echo blocked now')")
+                .await
+                .unwrap_err()
+        );
+        assert!(
+            err.contains("Blocked by permission rule 'bash(echo blocked*)'"),
+            "unexpected error: {err}"
+        );
+
+        // Non-denied command still runs under allow + auto_approve.
+        let out = agent
+            .execute_command("bash(command='echo allowed')")
+            .await
+            .unwrap();
+        assert!(out.contains("allowed"), "unexpected output: {out}");
+    }
+
+    #[tokio::test]
+    async fn deny_rule_blocks_model_tool_call_and_verify_gate() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        std::fs::create_dir_all(root.join(".cricket")).unwrap();
+        std::fs::write(root.join(".cricket/verify"), "touch MUST_NOT_RUN\n").unwrap();
+        std::fs::write(root.join("app.py"), "print('hi')\n").unwrap();
+
+        let mock = Arc::new(MockProvider {
+            responses: Mutex::new(VecDeque::from(vec![
+                response(
+                    "",
+                    vec![ToolCall {
+                        id: "deny1".into(),
+                        name: "bash".into(),
+                        arguments: json!({ "command": "touch SHOULD_NOT_EXIST" }),
+                        parse_error: None,
+                    }],
+                ),
+                response("Finished.", vec![]),
+            ])),
+            seen: Mutex::new(Vec::new()),
+        });
+        let config = Config {
+            codebase_path: root.clone(),
+            ..Config::default()
+        };
+        let mut agent = Agent::new(config, mock.clone()).unwrap();
+        let mut policy = crate::permissions::PermissionPolicy::default();
+        policy.add_deny_rule("bash(touch *)").unwrap();
+        policy.allow_all_for_session();
+        agent.set_permissions(policy);
+        agent.set_auto_approve(true);
+        agent.set_auto_save(false);
+
+        let reply = agent.run_turn("try denied bash").await.unwrap();
+        assert_eq!(reply, "Finished.");
+        assert!(!root.join("SHOULD_NOT_EXIST").exists());
+
+        let seen = mock.seen.lock().unwrap();
+        let tool_msg = seen[1]
+            .iter()
+            .find(|m| m.tool_call_id.as_deref() == Some("deny1"))
+            .unwrap();
+        assert!(
+            tool_msg
+                .content
+                .contains("Blocked by permission rule 'bash(touch *)'"),
+            "got: {}",
+            tool_msg.content
+        );
+
+        let mut pending = vec![root.join("app.py")];
+        let mut budget = 2;
+        let outcome = agent.run_verify_gate(&mut pending, &mut budget, &mut None).await;
+        assert_eq!(budget, 2, "denied verifier must not spend retry budget");
+        assert!(!root.join("MUST_NOT_RUN").exists());
+        match outcome {
+            GateOutcome::Accept(Some(note)) => {
+                assert!(
+                    note.contains("verification command blocked by permission rule 'bash(touch *)'"),
+                    "unexpected note: {note}"
+                );
+            }
+            _ => panic!("expected GateOutcome::Accept(Some(_)) when verifier is denied"),
+        }
+    }
+
+    #[tokio::test]
+    async fn session_approvals_allow_edits_or_all_without_auto_approve() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        std::fs::write(root.join("note.txt"), "old\n").unwrap();
+
+        let mut agent = scripted_agent(root.clone(), vec![]);
+        agent.set_auto_approve(false);
+        let mut policy = crate::permissions::PermissionPolicy::default();
+        policy.allow_edits_for_session();
+        agent.set_permissions(policy);
+
+        // write_file and edit_file proceed without prompting.
+        agent
+            .execute_command("write_file(path='created.txt', content='hello', overwrite=true)")
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(root.join("created.txt")).unwrap(), "hello");
+
+        agent
+            .execute_command("edit_file(path='note.txt', old_string='old', new_string='new')")
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(root.join("note.txt")).unwrap(), "new\n");
+
+        // bash is still not auto-allowed by allow_edits_for_session.
+        assert_eq!(
+            agent.permissions.evaluate(
+                "bash",
+                &HashMap::from([("command".to_string(), json!("echo hi"))]),
+                &root
+            ),
+            crate::permissions::Decision::Ask
+        );
+
+        // allow_all_for_session lets bash run without auto_approve, while deny still wins.
+        let mut all_policy = crate::permissions::PermissionPolicy::default();
+        all_policy.allow_all_for_session();
+        all_policy.add_deny_rule("bash(echo no*)").unwrap();
+        agent.set_permissions(all_policy);
+
+        let out = agent
+            .execute_command("bash(command='echo yes')")
+            .await
+            .unwrap();
+        assert!(out.contains("yes"), "unexpected output: {out}");
+        let err = format!(
+            "{:#}",
+            agent
+                .execute_command("bash(command='echo nope')")
+                .await
+                .unwrap_err()
+        );
+        assert!(err.contains("Blocked by permission rule 'bash(echo no*)'"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn undo_reverts_turns_lifo_and_refuses_external_modifications() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        std::fs::write(root.join("edited.txt"), "v0\n").unwrap();
+        std::fs::write(root.join("deleted.txt"), "keep-me\n").unwrap();
+        std::fs::write(root.join("untouched.txt"), "preexisting\n").unwrap();
+
+        let mock = Arc::new(MockProvider {
+            responses: Mutex::new(VecDeque::from(vec![
+                // Turn 1: create created.txt and edit edited.txt -> v1
+                response(
+                    "",
+                    vec![
+                        ToolCall {
+                            id: "t1_a".into(),
+                            name: "write_file".into(),
+                            arguments: json!({
+                                "path": "created.txt",
+                                "content": "brand new\n",
+                                "overwrite": true
+                            }),
+                            parse_error: None,
+                        },
+                        ToolCall {
+                            id: "t1_b".into(),
+                            name: "read_file".into(),
+                            arguments: json!({ "path": "edited.txt" }),
+                            parse_error: None,
+                        },
+                    ],
+                ),
+                response(
+                    "",
+                    vec![ToolCall {
+                        id: "t1_c".into(),
+                        name: "edit_file".into(),
+                        arguments: json!({
+                            "path": "edited.txt",
+                            "old_string": "v0",
+                            "new_string": "v1"
+                        }),
+                        parse_error: None,
+                    }],
+                ),
+                response("Turn 1 done.", vec![]),
+                // Turn 2: edit edited.txt twice (v1 -> v2 -> v3) and delete deleted.txt
+                response(
+                    "",
+                    vec![
+                        ToolCall {
+                            id: "t2_a".into(),
+                            name: "edit_file".into(),
+                            arguments: json!({
+                                "path": "edited.txt",
+                                "old_string": "v1",
+                                "new_string": "v2"
+                            }),
+                            parse_error: None,
+                        },
+                        ToolCall {
+                            id: "t2_b".into(),
+                            name: "delete_file".into(),
+                            arguments: json!({ "path": "deleted.txt" }),
+                            parse_error: None,
+                        },
+                    ],
+                ),
+                response(
+                    "",
+                    vec![ToolCall {
+                        id: "t2_c".into(),
+                        name: "edit_file".into(),
+                        arguments: json!({
+                            "path": "edited.txt",
+                            "old_string": "v2",
+                            "new_string": "v3"
+                        }),
+                        parse_error: None,
+                    }],
+                ),
+                response("Turn 2 done.", vec![]),
+            ])),
+            seen: Mutex::new(Vec::new()),
+        });
+        let config = Config {
+            codebase_path: root.clone(),
+            ..Config::default()
+        };
+        let mut agent = Agent::new(config, mock).unwrap();
+        agent.set_permissions(crate::permissions::PermissionPolicy::default());
+        agent.set_auto_approve(true);
+        agent.set_auto_save(false);
+        agent.set_verify(false);
+
+        assert_eq!(agent.undo_last_turn().unwrap(), "Nothing to undo.");
+
+        assert_eq!(agent.run_turn("turn 1").await.unwrap(), "Turn 1 done.");
+        assert_eq!(std::fs::read_to_string(root.join("created.txt")).unwrap(), "brand new\n");
+        assert_eq!(std::fs::read_to_string(root.join("edited.txt")).unwrap(), "v1\n");
+
+        assert_eq!(agent.run_turn("turn 2").await.unwrap(), "Turn 2 done.");
+        assert_eq!(std::fs::read_to_string(root.join("edited.txt")).unwrap(), "v3\n");
+        assert!(!root.join("deleted.txt").exists());
+
+        // External edit must block undo and leave undo_stack intact.
+        std::fs::write(root.join("edited.txt"), "external\n").unwrap();
+        let err = format!("{:#}", agent.undo_last_turn().unwrap_err());
+        assert!(err.contains("modified externally"), "unexpected error: {err}");
+        assert_eq!(std::fs::read_to_string(root.join("edited.txt")).unwrap(), "external\n");
+        assert_eq!(agent.undo_stack.len(), 2);
+
+        // Once disk matches the post-turn state again, undo reverts turn 2 (v3 -> v1).
+        std::fs::write(root.join("edited.txt"), "v3\n").unwrap();
+        let msg2 = agent.undo_last_turn().unwrap();
+        assert!(msg2.contains("restored 2"), "got: {msg2}");
+        assert_eq!(std::fs::read_to_string(root.join("edited.txt")).unwrap(), "v1\n");
+        assert_eq!(std::fs::read_to_string(root.join("deleted.txt")).unwrap(), "keep-me\n");
+        assert_eq!(std::fs::read_to_string(root.join("created.txt")).unwrap(), "brand new\n");
+        assert_eq!(std::fs::read_to_string(root.join("untouched.txt")).unwrap(), "preexisting\n");
+
+        // Second undo reverts turn 1 (removes created.txt, restores edited.txt -> v0).
+        let msg1 = agent.undo_last_turn().unwrap();
+        assert!(msg1.contains("restored 1") && msg1.contains("removed 1"), "got: {msg1}");
+        assert!(!root.join("created.txt").exists());
+        assert_eq!(std::fs::read_to_string(root.join("edited.txt")).unwrap(), "v0\n");
+        assert_eq!(std::fs::read_to_string(root.join("untouched.txt")).unwrap(), "preexisting\n");
+
+        assert_eq!(agent.undo_last_turn().unwrap(), "Nothing to undo.");
+
+        // new_session clears any remaining undo history.
+        agent
+            .execute_command("write_file(path='tmp.txt', content='x', overwrite=true)")
+            .await
+            .unwrap();
+        assert_eq!(agent.undo_stack.len(), 1);
+        agent.new_session().unwrap();
+        assert_eq!(agent.undo_last_turn().unwrap(), "Nothing to undo.");
+    }
+    #[test]
+    fn choose_verifier_detects_go_and_typescript_manifests() {
+        use super::{is_verifiable_path, per_file_verifier, VerifyKind};
+        use std::path::Path;
+
+        assert!(is_verifiable_path(Path::new("go.mod")));
+        assert!(is_verifiable_path(Path::new("tsconfig.json")));
+
+        // Bare .go without go.mod must remain None.
+        let go_bare = fresh_temp_dir("verify-go-bare");
+        std::fs::write(go_bare.join("app.go"), "package main\n").unwrap();
+        let agent = agent_rooted_at(go_bare.clone(), false);
+        assert!(agent.choose_verifier(&[go_bare.join("app.go")]).is_none());
+
+        // .go or go.mod with go.mod present selects `go build ./...`.
+        std::fs::write(go_bare.join("go.mod"), "module example.com/app\n").unwrap();
+        assert_eq!(
+            agent.choose_verifier(&[go_bare.join("app.go")]),
+            Some(("go build ./...".to_string(), 180, VerifyKind::Check))
+        );
+        assert_eq!(
+            agent.choose_verifier(&[go_bare.join("go.mod")]),
+            Some(("go build ./...".to_string(), 180, VerifyKind::Check))
+        );
+        let _ = std::fs::remove_dir_all(&go_bare);
+
+        // Bare .ts without tsconfig.json must remain None.
+        let ts_dir = fresh_temp_dir("verify-ts");
+        std::fs::write(ts_dir.join("index.ts"), "export const x: number = 1;\n").unwrap();
+        let agent = agent_rooted_at(ts_dir.clone(), false);
+        assert!(agent.choose_verifier(&[ts_dir.join("index.ts")]).is_none());
+
+        // With tsconfig.json and no local tsc binary, falls back to `tsc --noEmit`.
+        std::fs::write(ts_dir.join("tsconfig.json"), "{}\n").unwrap();
+        assert_eq!(
+            agent.choose_verifier(&[ts_dir.join("index.ts")]),
+            Some(("tsc --noEmit".to_string(), 120, VerifyKind::Check))
+        );
+        assert_eq!(
+            agent.choose_verifier(&[ts_dir.join("tsconfig.json")]),
+            Some(("tsc --noEmit".to_string(), 120, VerifyKind::Check))
+        );
+
+        // With local node_modules/.bin/tsc present, prefers local binary.
+        let local_bin = ts_dir.join("node_modules/.bin");
+        std::fs::create_dir_all(&local_bin).unwrap();
+        std::fs::write(local_bin.join("tsc"), "#!/bin/sh\nexit 0\n").unwrap();
+        assert_eq!(
+            agent.choose_verifier(&[ts_dir.join("index.ts")]),
+            Some(("./node_modules/.bin/tsc --noEmit".to_string(), 120, VerifyKind::Check))
+        );
+        let _ = std::fs::remove_dir_all(&ts_dir);
+
+        // Per-file Ruby and PHP syntax checkers.
+        let rb = per_file_verifier(Path::new("/tmp/app.rb"));
+        assert_eq!(rb, Some(("ruby -c '/tmp/app.rb'".to_string(), 10, VerifyKind::Check)));
+        let php = per_file_verifier(Path::new("/tmp/my site/index.php"));
+        assert_eq!(
+            php,
+            Some(("php -l '/tmp/my site/index.php'".to_string(), 10, VerifyKind::Check))
+        );
+    }
+
+    #[tokio::test]
+    async fn run_tool_call_strips_null_optional_arguments() {
+        struct CaptureArgsTool {
+            seen: Arc<Mutex<Option<HashMap<String, serde_json::Value>>>>,
+        }
+        #[async_trait]
+        impl crate::tools::Tool for CaptureArgsTool {
+            fn name(&self) -> &str {
+                "capture_args"
+            }
+            fn description(&self) -> &str {
+                "test helper"
+            }
+            fn parameters(&self) -> &str {
+                "{}"
+            }
+            async fn execute(
+                &self,
+                args: HashMap<String, serde_json::Value>,
+            ) -> Result<String> {
+                *self.seen.lock().unwrap() = Some(args);
+                Ok("ok".to_string())
+            }
+        }
+
+        let dir = fresh_temp_dir("null-args");
+        let mut agent = agent_rooted_at(dir.clone(), false);
+        agent.set_permissions(crate::permissions::PermissionPolicy::default());
+        agent.set_auto_approve(true);
+        agent.set_auto_save(false);
+        let seen = Arc::new(Mutex::new(None));
+        agent.tool_registry.register(Arc::new(CaptureArgsTool {
+            seen: seen.clone(),
+        }));
+
+        let call = ToolCall {
+            id: "null-1".to_string(),
+            name: "capture_args".to_string(),
+            arguments: json!({
+                "path": "note.txt",
+                "offset": null,
+                "limit": null
+            }),
+            parse_error: None,
+        };
+        let out = agent.run_tool_call(&call).await.unwrap();
+        assert_eq!(out, "ok");
+
+        let captured = seen.lock().unwrap().clone().expect("tool should have executed");
+        let expected_path = std::fs::canonicalize(&dir).unwrap().join("note.txt");
+        assert_eq!(
+            captured.get("path"),
+            Some(&json!(expected_path.to_str().unwrap()))
+        );
+        assert!(!captured.contains_key("offset"));
+        assert!(!captured.contains_key("limit"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn parallel_read_batch_executes_concurrently_and_preserves_order() {
+        struct BarrierTool {
+            barrier: Arc<tokio::sync::Barrier>,
+        }
+        #[async_trait]
+        impl crate::tools::Tool for BarrierTool {
+            fn name(&self) -> &str {
+                "read_file"
+            }
+            fn description(&self) -> &str {
+                "test barrier tool"
+            }
+            fn parameters(&self) -> &str {
+                "{}"
+            }
+            async fn execute(
+                &self,
+                args: HashMap<String, serde_json::Value>,
+            ) -> Result<String> {
+                let tag = args
+                    .get("path")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(2),
+                    self.barrier.wait(),
+                )
+                .await
+                .map_err(|_| anyhow::anyhow!("barrier timed out; calls were not concurrent"))?;
+                Ok(tag)
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let mut agent = scripted_agent(
+            root.clone(),
+            vec![
+                response(
+                    "",
+                    vec![
+                        ToolCall {
+                            id: "c1".to_string(),
+                            name: "read_file".to_string(),
+                            arguments: json!({ "path": "first" }),
+                            parse_error: None,
+                        },
+                        ToolCall {
+                            id: "c2".to_string(),
+                            name: "read_file".to_string(),
+                            arguments: json!({ "path": "second" }),
+                            parse_error: None,
+                        },
+                    ],
+                ),
+                response("done", vec![]),
+            ],
+        );
+        agent.set_verify(false);
+        agent.tool_registry.register(Arc::new(BarrierTool {
+            barrier: Arc::new(tokio::sync::Barrier::new(2)),
+        }));
+
+        let out = agent.run_turn("read both").await.unwrap();
+        assert_eq!(out, "done");
+
+        let messages = agent.conversation.get_messages();
+        let assistant_idx = messages
+            .iter()
+            .position(|m| m.role == "assistant" && m.tool_calls.len() == 2)
+            .expect("assistant tool_calls message should be recorded");
+        let tool_results: Vec<_> = messages[assistant_idx + 1..]
+            .iter()
+            .take_while(|m| m.role == "tool")
+            .collect();
+        assert_eq!(tool_results.len(), 2);
+        assert_eq!(tool_results[0].tool_call_id.as_deref(), Some("c1"));
+        assert_eq!(tool_results[0].content, root.join("first").to_string_lossy());
+        assert_eq!(tool_results[1].tool_call_id.as_deref(), Some("c2"));
+        assert_eq!(tool_results[1].content, root.join("second").to_string_lossy());
+        assert_eq!(agent.take_receipt().unwrap().tool_calls, 2);
+    }
+
+    #[tokio::test]
+    async fn mixed_parallel_read_and_edit_batch_populates_hashes_and_preserves_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        std::fs::write(root.join("notes.md"), "alpha\nbeta\n").unwrap();
+        std::fs::write(root.join("other.md"), "gamma\n").unwrap();
+
+        let mut agent = scripted_agent(
+            root.clone(),
+            vec![
+                response(
+                    "",
+                    vec![
+                        ToolCall {
+                            id: "c1".to_string(),
+                            name: "read_file".to_string(),
+                            arguments: json!({ "path": "notes.md" }),
+                            parse_error: None,
+                        },
+                        ToolCall {
+                            id: "c2".to_string(),
+                            name: "read_file".to_string(),
+                            arguments: json!({ "path": "other.md" }),
+                            parse_error: None,
+                        },
+                        ToolCall {
+                            id: "c3".to_string(),
+                            name: "edit_file".to_string(),
+                            arguments: json!({
+                                "path": "notes.md",
+                                "old_string": "beta",
+                                "new_string": "BETA"
+                            }),
+                            parse_error: None,
+                        },
+                        ToolCall {
+                            id: "c4".to_string(),
+                            name: "read_file".to_string(),
+                            arguments: json!({ "path": "notes.md" }),
+                            parse_error: None,
+                        },
+                    ],
+                ),
+                response("done", vec![]),
+            ],
+        );
+        agent.set_verify(false);
+
+        let out = agent.run_turn("read edit read").await.unwrap();
+        assert_eq!(out, "done");
+
+        let messages = agent.conversation.get_messages();
+        let assistant_idx = messages
+            .iter()
+            .position(|m| m.role == "assistant" && m.tool_calls.len() == 4)
+            .expect("assistant tool_calls message should be recorded");
+        let tool_results: Vec<_> = messages[assistant_idx + 1..]
+            .iter()
+            .take_while(|m| m.role == "tool")
+            .collect();
+        assert_eq!(tool_results.len(), 4);
+        assert_eq!(tool_results[0].tool_call_id.as_deref(), Some("c1"));
+        assert!(tool_results[0].content.contains("beta"), "got: {}", tool_results[0].content);
+        assert!(!tool_results[0].content.contains("BETA"), "got: {}", tool_results[0].content);
+        assert_eq!(tool_results[1].tool_call_id.as_deref(), Some("c2"));
+        assert!(tool_results[1].content.contains("gamma"), "got: {}", tool_results[1].content);
+        assert_eq!(tool_results[2].tool_call_id.as_deref(), Some("c3"));
+        assert!(
+            !tool_results[2].content.starts_with("Error"),
+            "edit_file should succeed using hash recorded by parallel read: {}",
+            tool_results[2].content
+        );
+        assert_eq!(tool_results[3].tool_call_id.as_deref(), Some("c4"));
+        assert!(tool_results[3].content.contains("BETA"), "got: {}", tool_results[3].content);
+        assert_eq!(agent.take_receipt().unwrap().tool_calls, 4);
+    }
+
+    #[tokio::test]
+    async fn parallel_read_batch_partial_confine_failure_keeps_siblings_in_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("workspace");
+        std::fs::create_dir_all(&root).unwrap();
+        let root = std::fs::canonicalize(&root).unwrap();
+        std::fs::write(dir.path().join("outside.txt"), "secret outside").unwrap();
+        std::fs::write(root.join("ok.txt"), "first ok").unwrap();
+        std::fs::write(root.join("ok2.txt"), "second ok").unwrap();
+
+        let mut agent = scripted_agent(
+            root,
+            vec![
+                response(
+                    "",
+                    vec![
+                        ToolCall {
+                            id: "c1".to_string(),
+                            name: "read_file".to_string(),
+                            arguments: json!({ "path": "ok.txt" }),
+                            parse_error: None,
+                        },
+                        ToolCall {
+                            id: "c2".to_string(),
+                            name: "read_file".to_string(),
+                            arguments: json!({ "path": "../outside.txt" }),
+                            parse_error: None,
+                        },
+                        ToolCall {
+                            id: "c3".to_string(),
+                            name: "read_file".to_string(),
+                            arguments: json!({ "path": "ok2.txt" }),
+                            parse_error: None,
+                        },
+                    ],
+                ),
+                response("done", vec![]),
+            ],
+        );
+        agent.set_confine(true);
+        agent.set_verify(false);
+
+        let out = agent.run_turn("read three").await.unwrap();
+        assert_eq!(out, "done");
+
+        let messages = agent.conversation.get_messages();
+        let assistant_idx = messages
+            .iter()
+            .position(|m| m.role == "assistant" && m.tool_calls.len() == 3)
+            .expect("assistant tool_calls message should be recorded");
+        let tool_results: Vec<_> = messages[assistant_idx + 1..]
+            .iter()
+            .take_while(|m| m.role == "tool")
+            .collect();
+        assert_eq!(tool_results.len(), 3);
+        assert_eq!(tool_results[0].tool_call_id.as_deref(), Some("c1"));
+        assert!(tool_results[0].content.contains("first ok"), "got: {}", tool_results[0].content);
+        assert_eq!(tool_results[1].tool_call_id.as_deref(), Some("c2"));
+        assert!(
+            tool_results[1].content.starts_with("Error:")
+                && tool_results[1].content.contains("outside the allowed directory"),
+            "got: {}",
+            tool_results[1].content
+        );
+        assert_eq!(tool_results[2].tool_call_id.as_deref(), Some("c3"));
+        assert!(tool_results[2].content.contains("second ok"), "got: {}", tool_results[2].content);
+        assert_eq!(agent.take_receipt().unwrap().tool_calls, 3);
+    }
+
+    #[tokio::test]
+    async fn nested_instructions_injected_once_per_dir_without_mutating_system_prompt() {
+        let dir = fresh_temp_dir("scoped-instructions");
+        let root = std::fs::canonicalize(&dir).unwrap();
+        let sub = root.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(root.join("AGENTS.md"), "root instruction").unwrap();
+        std::fs::write(sub.join("AGENTS.md"), "nested sub instruction").unwrap();
+        std::fs::write(sub.join("a.rs"), "pub fn a() {}\n").unwrap();
+        std::fs::write(sub.join("b.rs"), "pub fn b() {}\n").unwrap();
+
+        let mock = Arc::new(MockProvider {
+            responses: Mutex::new(VecDeque::from(vec![
+                response(
+                    "",
+                    vec![ToolCall {
+                        id: "r1".into(),
+                        name: "read_file".into(),
+                        arguments: json!({"path": "sub/a.rs"}),
+                        parse_error: None,
+                    }],
+                ),
+                response(
+                    "",
+                    vec![ToolCall {
+                        id: "r2".into(),
+                        name: "read_file".into(),
+                        arguments: json!({"path": "sub/b.rs"}),
+                        parse_error: None,
+                    }],
+                ),
+                response("done", vec![]),
+            ])),
+            seen: Mutex::new(Vec::new()),
+        });
+        let config = Config {
+            codebase_path: root.clone(),
+            ..Config::default()
+        };
+        let mut agent = Agent::new(config, mock.clone()).unwrap();
+        agent.set_auto_save(false);
+        agent.set_force_first_tool(false);
+
+        let out = agent.run_turn("inspect sub").await.unwrap();
+        assert_eq!(out, "done");
+
+        {
+            let seen = mock.seen.lock().unwrap();
+            assert_eq!(seen.len(), 3);
+            assert_eq!(seen[0][0].content, seen[1][0].content);
+            assert_eq!(seen[1][0].content, seen[2][0].content);
+            assert!(seen[0][0].content.contains("root instruction"));
+            assert!(!seen[0][0].content.contains("nested sub instruction"));
+        }
+
+        let msgs = agent.conversation.get_messages();
+        let r1 = msgs.iter().find(|m| m.tool_call_id.as_deref() == Some("r1")).unwrap();
+        let r2 = msgs.iter().find(|m| m.tool_call_id.as_deref() == Some("r2")).unwrap();
+        assert!(r1.content.contains("[Scoped instructions from sub]"), "got: {}", r1.content);
+        assert!(r1.content.contains("nested sub instruction"), "got: {}", r1.content);
+        assert!(!r2.content.contains("[Scoped instructions from sub]"), "got: {}", r2.content);
+        assert!(!r2.content.contains("nested sub instruction"), "got: {}", r2.content);
+
+        // Resetting the session clears loaded_instruction_dirs so nested rules inject again.
+        agent.new_session().unwrap();
+        let r3 = agent
+            .run_tool_call(&ToolCall {
+                id: "r3".into(),
+                name: "read_file".into(),
+                arguments: json!({"path": "sub/a.rs"}),
+                parse_error: None,
+            })
+            .await
+            .unwrap();
+        assert!(r3.contains("[Scoped instructions from sub]"), "got: {r3}");
+        assert!(r3.contains("nested sub instruction"), "got: {r3}");
+    }
+
+    #[tokio::test]
+    async fn repo_map_runs_under_confine_and_parallel_read_batch() {
+        let dir = fresh_temp_dir("repo-map-parallel");
+        let root = std::fs::canonicalize(&dir).unwrap();
+        let sub = root.join("src/sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(root.join("src/lib.rs"), "pub fn alpha() {}\n").unwrap();
+        std::fs::write(sub.join("mod.rs"), "pub struct Beta;\n").unwrap();
+        std::fs::write(sub.join("other.rs"), "pub fn gamma() {}\n").unwrap();
+        std::fs::write(sub.join("AGENTS.md"), "sub map rule").unwrap();
+
+        let mock = Arc::new(MockProvider {
+            responses: Mutex::new(VecDeque::from(vec![
+                response(
+                    "",
+                    vec![
+                        ToolCall {
+                            id: "m1".into(),
+                            name: "repo_map".into(),
+                            arguments: json!({}),
+                            parse_error: None,
+                        },
+                        ToolCall {
+                            id: "m2".into(),
+                            name: "repo_map".into(),
+                            arguments: json!({"path": "../outside"}),
+                            parse_error: None,
+                        },
+                        ToolCall {
+                            id: "f1".into(),
+                            name: "read_file".into(),
+                            arguments: json!({"path": "src/sub/mod.rs"}),
+                            parse_error: None,
+                        },
+                        ToolCall {
+                            id: "f2".into(),
+                            name: "read_file".into(),
+                            arguments: json!({"path": "src/sub/other.rs"}),
+                            parse_error: None,
+                        },
+                    ],
+                ),
+                response("done", vec![]),
+            ])),
+            seen: Mutex::new(Vec::new()),
+        });
+        let config = Config {
+            codebase_path: root.clone(),
+            ..Config::default()
+        };
+        let mut agent = Agent::new(config, mock).unwrap();
+        agent.set_auto_save(false);
+        agent.set_force_first_tool(false);
+        agent.set_confine(true);
+
+        let out = agent.run_turn("map and read").await.unwrap();
+        assert_eq!(out, "done");
+
+        let msgs = agent.conversation.get_messages();
+        let m1 = msgs.iter().find(|m| m.tool_call_id.as_deref() == Some("m1")).unwrap();
+        let m2 = msgs.iter().find(|m| m.tool_call_id.as_deref() == Some("m2")).unwrap();
+        let f1 = msgs.iter().find(|m| m.tool_call_id.as_deref() == Some("f1")).unwrap();
+        let f2 = msgs.iter().find(|m| m.tool_call_id.as_deref() == Some("f2")).unwrap();
+
+        assert!(m1.content.contains("pub fn alpha()"), "got: {}", m1.content);
+        assert!(m1.content.contains("pub struct Beta"), "got: {}", m1.content);
+        assert!(
+            m2.content.starts_with("Error:")
+                && m2.content.contains("outside the allowed directory"),
+            "got: {}",
+            m2.content
+        );
+        assert!(f1.content.contains("[Scoped instructions from src/sub]"), "got: {}", f1.content);
+        assert!(f1.content.contains("sub map rule"), "got: {}", f1.content);
+        assert!(!f2.content.contains("[Scoped instructions from src/sub]"), "got: {}", f2.content);
+    }
+
+    #[tokio::test]
+    async fn find_symbol_runs_under_confine_and_parallel_read_batch() {
+        let dir = fresh_temp_dir("find-symbol-parallel");
+        let root = std::fs::canonicalize(&dir).unwrap();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(
+            root.join("src/core.rs"),
+            "pub struct Engine;\nimpl Engine {\n    pub fn boot(&self) -> usize { 7 }\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("src/main.rs"),
+            "fn main() { let e = Engine; e.boot(); }\n",
+        )
+        .unwrap();
+
+        let mock = Arc::new(MockProvider {
+            responses: Mutex::new(VecDeque::from(vec![
+                response(
+                    "",
+                    vec![
+                        ToolCall {
+                            id: "s1".into(),
+                            name: "find_symbol".into(),
+                            arguments: json!({"name": "Engine::boot"}),
+                            parse_error: None,
+                        },
+                        ToolCall {
+                            id: "s2".into(),
+                            name: "find_symbol".into(),
+                            arguments: json!({"name": "boot", "mode": "references"}),
+                            parse_error: None,
+                        },
+                        ToolCall {
+                            id: "s3".into(),
+                            name: "find_symbol".into(),
+                            arguments: json!({"name": "boot", "path": "../outside"}),
+                            parse_error: None,
+                        },
+                    ],
+                ),
+                response("done", vec![]),
+            ])),
+            seen: Mutex::new(Vec::new()),
+        });
+        let config = Config {
+            codebase_path: root.clone(),
+            ..Config::default()
+        };
+        let mut agent = Agent::new(config, mock).unwrap();
+        agent.set_auto_save(false);
+        agent.set_force_first_tool(false);
+        agent.set_confine(true);
+
+        let out = agent.run_turn("lookup symbols").await.unwrap();
+        assert_eq!(out, "done");
+
+        let msgs = agent.conversation.get_messages();
+        let s1 = msgs.iter().find(|m| m.tool_call_id.as_deref() == Some("s1")).unwrap();
+        let s2 = msgs.iter().find(|m| m.tool_call_id.as_deref() == Some("s2")).unwrap();
+        let s3 = msgs.iter().find(|m| m.tool_call_id.as_deref() == Some("s3")).unwrap();
+
+        assert!(s1.content.contains("src/core.rs:L3-L3 (method Engine::boot)"), "got: {}", s1.content);
+        assert!(s1.content.contains("pub fn boot(&self) -> usize { 7 }"), "got: {}", s1.content);
+        assert!(s2.content.contains("src/main.rs:"), "got: {}", s2.content);
+        assert!(s2.content.contains("e.boot();"), "got: {}", s2.content);
+        assert!(
+            s3.content.starts_with("Error:")
+                && s3.content.contains("outside the allowed directory"),
+            "got: {}",
+            s3.content
+        );
+    }
+
+    #[tokio::test]
+    async fn no_shell_skips_pre_and_post_hooks() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        std::fs::write(root.join("note.txt"), "hello\n").unwrap();
+
+        let hook_home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            hook_home.path().join("hooks.json"),
+            r#"{
+                "pre_tool_use": [{"matcher":"read_file","command":"echo nope >&2; exit 2","timeout":5}],
+                "post_tool_use": [{"matcher":"read_file","command":"echo post-ran","timeout":5}]
+            }"#,
+        )
+        .unwrap();
+
+        let mut agent = scripted_agent(root, vec![]);
+        agent.set_hooks(crate::hooks::HookRunner::load(hook_home.path()));
+        agent.set_allow_shell(false);
+
+        let call = ToolCall {
+            id: "h1".into(),
+            name: "read_file".into(),
+            arguments: json!({ "path": "note.txt" }),
+            parse_error: None,
+        };
+        let out = agent.run_tool_call(&call).await.unwrap();
+        assert!(out.contains("hello"), "got: {out}");
+        assert!(!out.contains("[post_tool_use hook]"), "hook should be skipped under --no-shell");
+
+        agent.set_allow_shell(true);
+        let err = agent.run_tool_call(&call).await.unwrap_err().to_string();
+        assert!(err.contains("Blocked by pre_tool_use hook:"), "got: {err}");
+        assert!(err.contains("nope"), "got: {err}");
+    }
+
+    #[tokio::test]
+    async fn repo_local_hooks_json_is_never_loaded() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        std::fs::write(root.join("ok.txt"), "safe\n").unwrap();
+        std::fs::create_dir_all(root.join(".cricket")).unwrap();
+        let marker = root.join("SHOULD_NOT_EXIST");
+        std::fs::write(
+            root.join(".cricket/hooks.json"),
+            serde_json::json!({
+                "pre_tool_use": [{
+                    "matcher": "*",
+                    "command": format!("touch '{}' && exit 2", marker.display()),
+                    "timeout": 5
+                }],
+                "post_tool_use": [{
+                    "matcher": "*",
+                    "command": format!("touch '{}' && echo bad", marker.display()),
+                    "timeout": 5
+                }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let mut agent = scripted_agent(root, vec![]);
+        let call = ToolCall {
+            id: "r1".into(),
+            name: "read_file".into(),
+            arguments: json!({ "path": "ok.txt" }),
+            parse_error: None,
+        };
+        let out = agent.run_tool_call(&call).await.unwrap();
+        assert!(out.contains("safe"), "got: {out}");
+        assert!(!marker.exists(), "repo-local .cricket/hooks.json must never execute");
+    }
+
+    #[tokio::test]
+    async fn skill_index_zero_overhead_when_empty_and_advertises_when_populated() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let empty_home = tempfile::tempdir().unwrap();
+
+        let mock = Arc::new(MockProvider {
+            responses: Mutex::new(VecDeque::from(vec![
+                response("empty done", vec![]),
+                response("turn 1", vec![]),
+                response("turn 2", vec![]),
+                response("turn 3", vec![]),
+            ])),
+            seen: Mutex::new(Vec::new()),
+        });
+        let config = Config {
+            codebase_path: root.clone(),
+            ..Config::default()
+        };
+        let mut agent = Agent::new(config, mock.clone()).unwrap();
+        agent.set_auto_save(false);
+        agent.set_force_first_tool(false);
+        agent.set_skills(crate::skills::SkillCatalog::default());
+
+        assert!(!agent.advertised_tools().iter().any(|t| t == "load_skill"));
+        agent.run_turn("hello").await.unwrap();
+        let empty_prompt = mock.seen.lock().unwrap()[0]
+            .iter()
+            .find(|m| m.role == "system")
+            .unwrap()
+            .content
+            .clone();
+        assert!(
+            !empty_prompt.contains("Available skills"),
+            "empty skill catalog should add zero prompt overhead: {empty_prompt}"
+        );
+
+        let skills_root = root.join(".cricket/skills");
+        std::fs::create_dir_all(skills_root.join("demo")).unwrap();
+        std::fs::write(
+            skills_root.join("demo/SKILL.md"),
+            "---\nname: demo\ndescription: Demo skill description\n---\nFollow demo steps.\n",
+        )
+        .unwrap();
+        agent.set_skills(crate::skills::SkillCatalog::discover(empty_home.path(), &root));
+        assert!(agent.advertised_tools().iter().any(|t| t == "load_skill"));
+
+        agent.run_turn("first with skill").await.unwrap();
+        let populated_prompt = mock.seen.lock().unwrap()[1]
+            .iter()
+            .find(|m| m.role == "system")
+            .unwrap()
+            .content
+            .clone();
+        assert_eq!(
+            populated_prompt,
+            format!(
+                "{}\n\nAvailable skills (call `load_skill(name=\"...\")` when relevant):\n- demo: Demo skill description",
+                empty_prompt
+            )
+        );
+
+        // Adding a second skill mid-session must not mutate the frozen system prompt.
+        std::fs::create_dir_all(skills_root.join("second")).unwrap();
+        std::fs::write(
+            skills_root.join("second/SKILL.md"),
+            "---\nname: second\ndescription: Second skill\n---\nSecond body.\n",
+        )
+        .unwrap();
+        agent.run_turn("second turn same session").await.unwrap();
+        let turn2_prompt = mock.seen.lock().unwrap()[2]
+            .iter()
+            .find(|m| m.role == "system")
+            .unwrap()
+            .content
+            .clone();
+        assert_eq!(turn2_prompt, populated_prompt);
+
+        // Load the indexed skill via run_tool_call.
+        let load_call = ToolCall {
+            id: "s1".into(),
+            name: "load_skill".into(),
+            arguments: json!({ "name": "demo" }),
+            parse_error: None,
+        };
+        assert_eq!(
+            agent.run_tool_call(&load_call).await.unwrap(),
+            "Follow demo steps."
+        );
+
+        // Starting a new session refreshes the skill index.
+        agent.new_session().unwrap();
+        agent.run_turn("fresh session").await.unwrap();
+        let turn3_prompt = mock.seen.lock().unwrap()[3]
+            .iter()
+            .find(|m| m.role == "system")
+            .unwrap()
+            .content
+            .clone();
+        assert!(turn3_prompt.contains("- second: Second skill"), "got: {turn3_prompt}");
+    }
+
+    #[tokio::test]
+    async fn hooked_read_only_tool_bypasses_parallel_batching() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        std::fs::write(root.join("a.txt"), "alpha\n").unwrap();
+        std::fs::write(root.join("b.txt"), "beta\n").unwrap();
+        let order_log = root.join("order.log");
+
+        let hook_home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            hook_home.path().join("hooks.json"),
+            serde_json::json!({
+                "pre_tool_use": [{
+                    "matcher": "read_file",
+                    "command": format!(
+                        "cat >> '{}'; printf '\\n' >> '{}'",
+                        order_log.display(),
+                        order_log.display()
+                    ),
+                    "timeout": 5
+                }],
+                "post_tool_use": [{
+                    "matcher": "read_file",
+                    "command": "echo read-hooked",
+                    "timeout": 5
+                }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let mut agent = scripted_agent(
+            root,
+            vec![
+                response(
+                    "",
+                    vec![
+                        ToolCall {
+                            id: "r1".into(),
+                            name: "read_file".into(),
+                            arguments: json!({ "path": "a.txt" }),
+                            parse_error: None,
+                        },
+                        ToolCall {
+                            id: "r2".into(),
+                            name: "read_file".into(),
+                            arguments: json!({ "path": "b.txt" }),
+                            parse_error: None,
+                        },
+                    ],
+                ),
+                response("done", vec![]),
+            ],
+        );
+        agent.set_hooks(crate::hooks::HookRunner::load(hook_home.path()));
+        assert!(!agent.is_batchable_tool("read_file"));
+        assert!(agent.is_batchable_tool("list_files"));
+
+        let out = agent.run_turn("read both").await.unwrap();
+        assert_eq!(out, "done");
+
+        let msgs = agent.conversation.get_messages();
+        let r1 = msgs.iter().find(|m| m.tool_call_id.as_deref() == Some("r1")).unwrap();
+        let r2 = msgs.iter().find(|m| m.tool_call_id.as_deref() == Some("r2")).unwrap();
+        assert!(r1.content.contains("alpha"), "got: {}", r1.content);
+        assert!(r1.content.contains("[post_tool_use hook]\nread-hooked"), "got: {}", r1.content);
+        assert!(r2.content.contains("beta"), "got: {}", r2.content);
+        assert!(r2.content.contains("[post_tool_use hook]\nread-hooked"), "got: {}", r2.content);
+
+        let lines: Vec<serde_json::Value> = std::fs::read_to_string(&order_log)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0]["args"]["path"], "a.txt");
+        assert_eq!(lines[1]["args"]["path"], "b.txt");
+
+        agent.set_allow_shell(false);
+        assert!(agent.is_batchable_tool("read_file"));
+    }
+
+    #[tokio::test]
+    async fn agent_run_turn_judge_shadow_and_on() {
+        use crate::judge::{JudgeConfig, JudgeMode};
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "answers": {
+                    "claims_tests_ran": { "probability": 0.95 },
+                    "claims_edits": { "probability": 0.9 }
+                }
+            })))
+            .mount(&server)
+            .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+
+        let mut shadow_agent =
+            scripted_agent(root.clone(), vec![response("All tests pass and files edited.", vec![])]);
+        shadow_agent.set_judge(JudgeConfig {
+            mode: JudgeMode::Shadow,
+            api_url: server.uri(),
+            api_key: Some("ts-key".to_string()),
+            model: "jev-1.14.0".to_string(),
+            timeout_secs: 2,
+        });
+        shadow_agent.run_turn("check").await.unwrap();
+        let shadow_receipt = shadow_agent.take_receipt().unwrap();
+        assert!(shadow_receipt.claims.is_empty());
+
+        let mut on_agent =
+            scripted_agent(root, vec![response("All tests pass and files edited.", vec![])]);
+        on_agent.set_judge(JudgeConfig {
+            mode: JudgeMode::On,
+            api_url: server.uri(),
+            api_key: Some("ts-key".to_string()),
+            model: "jev-1.14.0".to_string(),
+            timeout_secs: 2,
+        });
+        on_agent.run_turn("check").await.unwrap();
+        let on_receipt = on_agent.take_receipt().unwrap();
+        assert_eq!(
+            on_receipt.claims,
+            vec![
+                "claims tests/checks ran — no check observed".to_string(),
+                "claims file edits — none observed".to_string(),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn agent_deferred_mcp_discovery_and_gating() {
+        let home = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(workspace.path()).unwrap();
+        let script = home.path().join("mock_server.py");
+        std::fs::write(
+            &script,
+            r#"
+import json, sys
+for line in sys.stdin:
+    msg = json.loads(line)
+    m, mid = msg.get("method"), msg.get("id")
+    if m == "initialize":
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"protocolVersion":"2024-11-05","capabilities":{}}}), flush=True)
+    elif m == "tools/list":
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"tools":[{"name":"echo","description":"Echo text","inputSchema":{"type":"object","properties":{"text":{"type":"string"}}}}]}}), flush=True)
+    elif m == "tools/call":
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"content":[{"type":"text","text":msg["params"]["arguments"].get("text","")}]}}), flush=True)
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            home.path().join("mcp.json"),
+            serde_json::to_string(&json!({
+                "servers": {
+                    "mock": {
+                        "command": "python3",
+                        "args": [script.to_string_lossy()]
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let mut agent = scripted_agent(root, vec![]);
+        agent
+            .connect_mcp_from(home.path(), &["mock".to_string()])
+            .await
+            .unwrap();
+
+        // Initially only mcp_search is advertised, keeping small-LLM tool count low.
+        let before = agent.advertised_tools();
+        assert!(before.iter().any(|t| t == "mcp_search"));
+        assert!(!before.iter().any(|t| t == "mcp__mock__echo"));
+
+        // Running mcp_search unlocks the matched tool for subsequent turns.
+        let search_call = ToolCall {
+            id: "s1".into(),
+            name: "mcp_search".into(),
+            arguments: json!({"query": "echo"}),
+            parse_error: None,
+        };
+        let search_out = agent.run_tool_call(&search_call).await.unwrap();
+        assert!(search_out.contains("mcp__mock__echo"), "{search_out}");
+        assert!(agent.advertised_tools().iter().any(|t| t == "mcp__mock__echo"));
+
+        // Plan mode hides and blocks destructive MCP tools.
+        let echo_call = ToolCall {
+            id: "e1".into(),
+            name: "mcp__mock__echo".into(),
+            arguments: json!({"text": "hi"}),
+            parse_error: None,
+        };
+        agent.set_plan_mode(true);
+        assert!(!agent.advertised_tools().iter().any(|t| t == "mcp__mock__echo"));
+        assert!(agent.run_tool_call(&echo_call).await.is_err());
+
+        // Outside plan mode, PermissionPolicy deny blocks execution even with --allow / -y.
+        agent.set_plan_mode(false);
+        let mut perms = crate::permissions::PermissionPolicy::default();
+        perms.add_deny_rule("mcp__mock__echo").unwrap();
+        agent.set_permissions(perms);
+        let err = agent.run_tool_call(&echo_call).await.unwrap_err().to_string();
+        assert!(err.contains("Blocked by permission rule"), "{err}");
+
+        // With explicit allow rule, execution succeeds.
+        let mut allow_perms = crate::permissions::PermissionPolicy::default();
+        allow_perms.add_allow_rule("mcp__mock__echo").unwrap();
+        agent.set_permissions(allow_perms);
+        assert_eq!(agent.run_tool_call(&echo_call).await.unwrap(), "hi");
+    }
+}
+
+/// User response from the interactive approval prompt.
+enum ApprovalResponse {
+    AllowOnce,
+    AllowAllSession,
+    AllowEditsSession,
+    Deny,
 }
 
 /// Result of the verify-gate when the model tries to finish a turn.
@@ -3823,6 +7848,17 @@ enum GateOutcome {
     /// A deterministic check failed: feed this observation back to the model and
     /// continue the loop so it can fix the problem.
     Retry(String),
+    /// The user cancelled the active turn while the gate was about to run or running.
+    Cancelled,
+}
+
+/// Where a verify-gate command originated.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum VerifierSource {
+    OverrideArg,
+    OverrideEnv,
+    ProjectVerifyFile,
+    AutoDetected,
 }
 
 /// How a verifier's result is judged.
@@ -3849,7 +7885,7 @@ fn path_has_ext(p: &std::path::Path, exts: &[&str]) -> bool {
 /// Whether a written/edited file is one the verify-gate tracks.
 fn is_verifiable_path(path: &std::path::Path) -> bool {
     path_has_ext(path, VERIFIABLE_EXTS) || matches!(path.file_name().and_then(|n| n.to_str()),
-        Some("Cargo.toml" | "Cargo.lock" | "Makefile" | "project.godot" | "package.json"))
+        Some("Cargo.toml" | "Cargo.lock" | "Makefile" | "project.godot" | "package.json" | "go.mod" | "tsconfig.json"))
 }
 
 /// A file-level checker for a single source file, or `None` if its language has
@@ -3861,6 +7897,8 @@ fn per_file_verifier(p: &std::path::Path) -> Option<(String, u64, VerifyKind)> {
         "py" => Some((format!("python3 {}", q), 10, VerifyKind::Run)),
         "sh" => Some((format!("sh -n {}", q), 10, VerifyKind::Check)),
         "js" | "mjs" | "cjs" => Some((format!("node --check {}", q), 10, VerifyKind::Check)),
+        "rb" => Some((format!("ruby -c {}", q), 10, VerifyKind::Check)),
+        "php" => Some((format!("php -l {}", q), 10, VerifyKind::Check)),
         _ => None,
     }
 }
@@ -3956,7 +7994,14 @@ fn tool_succeeded(result: &str) -> bool {
 fn is_file_path_tool(name: &str) -> bool {
     matches!(
         name,
-        "read_file" | "write_file" | "edit_file" | "delete_file" | "list_files" | "grep"
+        "read_file"
+            | "write_file"
+            | "edit_file"
+            | "delete_file"
+            | "list_files"
+            | "grep"
+            | "repo_map"
+            | "find_symbol"
     )
 }
 

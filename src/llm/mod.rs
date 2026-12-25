@@ -1,9 +1,49 @@
 pub mod providers;
 
-pub use providers::{create_provider, LLMProvider};
+pub use providers::LLMProvider;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::sync::Arc;
+use tokio::sync::watch;
+
+/// Cooperative cancellation token shared across a single agent turn.
+#[derive(Clone, Debug)]
+pub struct CancelToken {
+    tx: Arc<watch::Sender<bool>>,
+}
+
+impl CancelToken {
+    pub fn new() -> Self {
+        let (tx, _rx) = watch::channel(false);
+        Self { tx: Arc::new(tx) }
+    }
+
+    pub fn cancel(&self) {
+        self.tx.send_replace(true);
+    }
+
+    pub fn reset(&self) {
+        self.tx.send_replace(false);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        *self.tx.borrow()
+    }
+
+    pub async fn cancelled(&self) {
+        let mut rx = self.tx.subscribe();
+        while !*rx.borrow_and_update() {
+            if rx.changed().await.is_err() {
+                break;
+            }
+        }
+    }
+}
+
+pub fn cancelled_error() -> anyhow::Error {
+    anyhow::anyhow!("Cancelled by user (Ctrl-C)")
+}
 
 /// Receives streamed assistant text as it arrives from a provider.
 pub trait TokenSink: Send {
@@ -23,11 +63,13 @@ impl TokenSink for StdoutSink {
 }
 
 /// A [`TokenSink`] that just collects everything into a string. Handy in tests.
+#[cfg(test)]
 #[derive(Default)]
 pub struct BufferSink {
     pub text: String,
 }
 
+#[cfg(test)]
 impl TokenSink for BufferSink {
     fn on_text(&mut self, delta: &str) {
         self.text.push_str(delta);
@@ -44,6 +86,9 @@ pub struct ToolCall {
     pub name: String,
     /// Arguments as a JSON object
     pub arguments: Value,
+    /// Argument JSON parse/validation error from the provider, if any
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parse_error: Option<String>,
 }
 
 /// A tool definition advertised to the model
@@ -114,6 +159,7 @@ pub enum ToolChoice {
     /// from hedging instead of inspecting the codebase.
     Required,
     /// Model must not call any tool.
+    #[allow(dead_code)]
     None,
 }
 
@@ -135,6 +181,8 @@ pub struct LLMRequest {
     pub tools: Vec<ToolSpec>,
     /// Whether the model may, must, or must not call a tool this turn.
     pub tool_choice: ToolChoice,
+    /// Use OpenAI-style strict JSON schemas for tool definitions.
+    pub strict_tools: bool,
 }
 
 impl Default for LLMRequest {
@@ -147,6 +195,7 @@ impl Default for LLMRequest {
             stream: false,
             tools: Vec::new(),
             tool_choice: ToolChoice::Auto,
+            strict_tools: false,
         }
     }
 }
@@ -155,7 +204,11 @@ impl Default for LLMRequest {
 #[derive(Debug, Clone)]
 pub struct LLMResponse {
     pub content: String,
+    #[allow(dead_code)]
+    pub reasoning: Option<String>,
+    #[allow(dead_code)]
     pub model: String,
+    #[allow(dead_code)]
     pub finish_reason: Option<String>,
     pub usage: Option<Usage>,
     /// Tool calls the model wants to make (empty = final answer)
@@ -168,6 +221,8 @@ pub struct Usage {
     pub prompt_tokens: usize,
     pub completion_tokens: usize,
     pub total_tokens: usize,
+    pub cached_tokens: usize,
+    pub reasoning_tokens: usize,
 }
 
 /// Conversation history for context
@@ -240,21 +295,24 @@ impl Conversation {
         self.messages = messages;
     }
 
+    /// Append a user message, merging into the trailing `user` message if one
+    /// is already present (e.g. after a failed turn before any assistant reply)
+    /// so providers never receive consecutive `user` messages.
+    pub fn add_user_message(&mut self, content: &str) {
+        if let Some(last) = self.messages.last_mut().filter(|m| m.role == "user") {
+            if !last.content.is_empty() {
+                last.content.push_str("\n\n");
+            }
+            last.content.push_str(content);
+        } else {
+            self.add_message("user", content);
+        }
+    }
+
     /// Rough token estimate for the whole conversation (~4 chars per token),
     /// used to decide when to compact.
     pub fn estimated_tokens(&self) -> usize {
-        let chars: usize = self
-            .messages
-            .iter()
-            .map(|m| {
-                m.content.len()
-                    + m.tool_calls
-                        .iter()
-                        .map(|t| t.name.len() + t.arguments.to_string().len())
-                        .sum::<usize>()
-            })
-            .sum();
-        chars / 4
+        estimate_tokens(&self.messages)
     }
 
     pub fn clear(&mut self) {
@@ -267,6 +325,21 @@ impl Conversation {
             .collect();
         self.messages = system_messages;
     }
+}
+
+/// Rough token estimate for a slice of messages (~4 chars per token).
+pub fn estimate_tokens(messages: &[Message]) -> usize {
+    let chars: usize = messages
+        .iter()
+        .map(|m| {
+            m.content.len()
+                + m.tool_calls
+                    .iter()
+                    .map(|t| t.name.len() + t.arguments.to_string().len())
+                    .sum::<usize>()
+        })
+        .sum();
+    chars / 4
 }
 
 /// Builder for creating LLM requests
@@ -320,6 +393,11 @@ impl RequestBuilder {
 
     pub fn with_tool_choice(mut self, tool_choice: ToolChoice) -> Self {
         self.request.tool_choice = tool_choice;
+        self
+    }
+
+    pub fn with_strict_tools(mut self, strict_tools: bool) -> Self {
+        self.request.strict_tools = strict_tools;
         self
     }
 

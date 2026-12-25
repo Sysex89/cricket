@@ -6,6 +6,8 @@ use std::process::Stdio;
 use std::time::Duration;
 use tokio::process::Command;
 
+use crate::sandbox::{OsSandboxConfig, SharedSandbox};
+
 use super::truncate_output;
 use super::Tool;
 
@@ -49,8 +51,16 @@ const ALLOWED_GIT_SUBCOMMANDS: &[&str] = &[
 ];
 
 /// Tool for executing git commands
-#[derive(Debug, Clone)]
-pub struct GitTool;
+#[derive(Debug, Clone, Default)]
+pub struct GitTool {
+    sandbox: SharedSandbox,
+}
+
+impl GitTool {
+    pub fn with_sandbox(sandbox: SharedSandbox) -> Self {
+        Self { sandbox }
+    }
+}
 
 #[async_trait]
 impl Tool for GitTool {
@@ -99,7 +109,8 @@ impl Tool for GitTool {
             .and_then(|v| v.as_str())
             .map(|s| s.to_string());
 
-        execute_git_command(command, timeout, cwd.as_deref()).await
+        let active_sandbox = self.sandbox.read().ok().and_then(|g| g.clone());
+        execute_git_command_with_sandbox(command, timeout, cwd.as_deref(), active_sandbox.as_ref()).await
     }
 }
 
@@ -195,14 +206,30 @@ fn harden_read_only_args(args: &[String]) -> Result<Vec<String>> {
 }
 
 /// Execute a git command safely using Command::new without shell.
+#[allow(dead_code)]
 pub async fn execute_git_command(command: &str, timeout: u64, cwd: Option<&str>) -> Result<String> {
+    execute_git_command_with_sandbox(command, timeout, cwd, None).await
+}
+
+async fn execute_git_command_with_sandbox(
+    command: &str,
+    timeout: u64,
+    cwd: Option<&str>,
+    sandbox: Option<&OsSandboxConfig>,
+) -> Result<String> {
     let args = parse_git_words(command)?;
-    execute_git_args(&args, command, timeout, cwd).await
+    execute_git_args_with_sandbox(&args, command, timeout, cwd, sandbox).await
 }
 
 /// Execute already separated git arguments, keeping helper values as single
 /// argv entries even when they contain spaces, quotes, or option-like text.
-async fn execute_git_args(args: &[String], display_command: &str, timeout: u64, cwd: Option<&str>) -> Result<String> {
+async fn execute_git_args_with_sandbox(
+    args: &[String],
+    display_command: &str,
+    timeout: u64,
+    cwd: Option<&str>,
+    sandbox: Option<&OsSandboxConfig>,
+) -> Result<String> {
     if args.is_empty() || !ALLOWED_GIT_SUBCOMMANDS.contains(&args[0].as_str()) {
         anyhow::bail!(
             "Git subcommand not allowed by allowlist: {}",
@@ -214,16 +241,26 @@ async fn execute_git_args(args: &[String], display_command: &str, timeout: u64, 
 
     let timeout = timeout.clamp(1, MAX_TIMEOUT_SECS);
 
-    let mut cmd = Command::new("git");
-    cmd.args(&args)
-        .stdout(Stdio::piped())
+    let mut cmd = if let Some(cfg) = sandbox {
+        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        crate::sandbox::sandboxed_command(
+            cfg,
+            std::path::Path::new(cwd.unwrap_or(".")),
+            "git",
+            &arg_refs,
+        )?
+    } else {
+        let mut cmd = Command::new("git");
+        cmd.args(&args);
+        if let Some(dir) = cwd {
+            cmd.current_dir(dir);
+        }
+        crate::security::configure_child(&mut cmd);
+        cmd
+    };
+    cmd.stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-
-    if let Some(dir) = cwd {
-        cmd.current_dir(dir);
-    }
-    crate::security::configure_child(&mut cmd);
 
     let child = cmd
         .spawn()
@@ -266,8 +303,16 @@ async fn execute_git_args(args: &[String], display_command: &str, timeout: u64, 
 /// Specialized git commands as separate tools for easier usage
 
 /// Tool for git status
-#[derive(Debug, Clone)]
-pub struct GitStatusTool;
+#[derive(Debug, Clone, Default)]
+pub struct GitStatusTool {
+    sandbox: SharedSandbox,
+}
+
+impl GitStatusTool {
+    pub fn with_sandbox(sandbox: SharedSandbox) -> Self {
+        Self { sandbox }
+    }
+}
 
 #[async_trait]
 impl Tool for GitStatusTool {
@@ -299,13 +344,22 @@ impl Tool for GitStatusTool {
             .and_then(|v| v.as_str())
             .map(|s| s.to_string());
 
-        execute_git_command("status", 30, cwd.as_deref()).await
+        let active_sandbox = self.sandbox.read().ok().and_then(|g| g.clone());
+        execute_git_command_with_sandbox("status", 30, cwd.as_deref(), active_sandbox.as_ref()).await
     }
 }
 
 /// Tool for git diff
-#[derive(Debug, Clone)]
-pub struct GitDiffTool;
+#[derive(Debug, Clone, Default)]
+pub struct GitDiffTool {
+    sandbox: SharedSandbox,
+}
+
+impl GitDiffTool {
+    pub fn with_sandbox(sandbox: SharedSandbox) -> Self {
+        Self { sandbox }
+    }
+}
 
 #[async_trait]
 impl Tool for GitDiffTool {
@@ -350,13 +404,22 @@ impl Tool for GitDiffTool {
 
         let mut command = vec!["diff".to_string()];
         if !range.is_empty() { command.push(range); }
-        execute_git_args(&command, "diff", 30, cwd.as_deref()).await
+        let active_sandbox = self.sandbox.read().ok().and_then(|g| g.clone());
+        execute_git_args_with_sandbox(&command, "diff", 30, cwd.as_deref(), active_sandbox.as_ref()).await
     }
 }
 
 /// Tool for git log
-#[derive(Debug, Clone)]
-pub struct GitLogTool;
+#[derive(Debug, Clone, Default)]
+pub struct GitLogTool {
+    sandbox: SharedSandbox,
+}
+
+impl GitLogTool {
+    pub fn with_sandbox(sandbox: SharedSandbox) -> Self {
+        Self { sandbox }
+    }
+}
 
 #[async_trait]
 impl Tool for GitLogTool {
@@ -403,13 +466,22 @@ impl Tool for GitLogTool {
 
         let mut command = vec!["log".to_string(), "-n".to_string(), max_count];
         if oneline { command.push("--oneline".to_string()); }
-        execute_git_args(&command, "log", 30, cwd.as_deref()).await
+        let active_sandbox = self.sandbox.read().ok().and_then(|g| g.clone());
+        execute_git_args_with_sandbox(&command, "log", 30, cwd.as_deref(), active_sandbox.as_ref()).await
     }
 }
 
 /// Tool for git commit
-#[derive(Debug, Clone)]
-pub struct GitCommitTool;
+#[derive(Debug, Clone, Default)]
+pub struct GitCommitTool {
+    sandbox: SharedSandbox,
+}
+
+impl GitCommitTool {
+    pub fn with_sandbox(sandbox: SharedSandbox) -> Self {
+        Self { sandbox }
+    }
+}
 
 #[async_trait]
 impl Tool for GitCommitTool {
@@ -471,13 +543,22 @@ impl Tool for GitCommitTool {
         }
         command.push("-m".to_string());
         command.push(message.to_string());
-        execute_git_args(&command, "commit", 30, cwd.as_deref()).await
+        let active_sandbox = self.sandbox.read().ok().and_then(|g| g.clone());
+        execute_git_args_with_sandbox(&command, "commit", 30, cwd.as_deref(), active_sandbox.as_ref()).await
     }
 }
 
 /// Tool for git add
-#[derive(Debug, Clone)]
-pub struct GitAddTool;
+#[derive(Debug, Clone, Default)]
+pub struct GitAddTool {
+    sandbox: SharedSandbox,
+}
+
+impl GitAddTool {
+    pub fn with_sandbox(sandbox: SharedSandbox) -> Self {
+        Self { sandbox }
+    }
+}
 
 #[async_trait]
 impl Tool for GitAddTool {
@@ -505,7 +586,7 @@ impl Tool for GitAddTool {
                 "all": {"type": "boolean", "description": "Stage all changes"},
                 "cwd": {"type": "string", "description": "Working directory"}
             },
-            "required": ["files"]
+            "required": []
         })
     }
 
@@ -528,12 +609,17 @@ impl Tool for GitAddTool {
                 .ok_or_else(|| anyhow::anyhow!("Missing required parameter: files"))?
                 .as_str()
                 .ok_or_else(|| anyhow::anyhow!("Parameter 'files' must be a string"))?;
-            let mut command = vec!["add".to_string()];
-            command.extend(parse_git_words(files)?);
+            let paths = parse_git_words(files)?;
+            if paths.is_empty() {
+                anyhow::bail!("Parameter 'files' must name at least one file (or set all=true)");
+            }
+            let mut command = vec!["add".to_string(), "--".to_string()];
+            command.extend(paths);
             command
         };
 
-        execute_git_args(&command, "add", 30, cwd.as_deref()).await
+        let active_sandbox = self.sandbox.read().ok().and_then(|g| g.clone());
+        execute_git_args_with_sandbox(&command, "add", 30, cwd.as_deref(), active_sandbox.as_ref()).await
     }
 }
 
@@ -572,7 +658,7 @@ mod tests {
 
         let mut args = HashMap::new();
         args.insert("cwd".to_string(), Value::String(dir.to_string_lossy().into_owned()));
-        let out = GitStatusTool.execute(args).await.unwrap();
+        let out = GitStatusTool::default().execute(args).await.unwrap();
         assert!(out.contains("new.rs"));
 
         std::fs::remove_dir_all(&dir).ok();
@@ -684,7 +770,7 @@ mod tests {
             let mut args = HashMap::new();
             args.insert("range".to_string(), Value::String(bad_range.to_string()));
             args.insert("cwd".to_string(), Value::String(dir.to_string_lossy().into_owned()));
-            let err = GitDiffTool.execute(args).await.unwrap_err();
+            let err = GitDiffTool::default().execute(args).await.unwrap_err();
             assert!(
                 err.to_string().contains("Invalid git_diff range"),
                 "expected invalid range error for {bad_range}, got: {err}"
@@ -719,14 +805,14 @@ mod tests {
         let mut empty_args = HashMap::new();
         empty_args.insert("range".to_string(), Value::String(String::new()));
         empty_args.insert("cwd".to_string(), Value::String(dir.to_string_lossy().into_owned()));
-        let unstaged = GitDiffTool.execute(empty_args).await.unwrap();
+        let unstaged = GitDiffTool::default().execute(empty_args).await.unwrap();
         assert!(unstaged.contains("+line3"));
 
         // Single commit range (HEAD~1)
         let mut head_prev_args = HashMap::new();
         head_prev_args.insert("range".to_string(), Value::String("HEAD~1".to_string()));
         head_prev_args.insert("cwd".to_string(), Value::String(dir.to_string_lossy().into_owned()));
-        let from_prev = GitDiffTool.execute(head_prev_args).await.unwrap();
+        let from_prev = GitDiffTool::default().execute(head_prev_args).await.unwrap();
         assert!(from_prev.contains("-line1"));
         assert!(from_prev.contains("+line3"));
 
@@ -734,7 +820,7 @@ mod tests {
         let mut range_args = HashMap::new();
         range_args.insert("range".to_string(), Value::String("HEAD~1..HEAD".to_string()));
         range_args.insert("cwd".to_string(), Value::String(dir.to_string_lossy().into_owned()));
-        let between = GitDiffTool.execute(range_args).await.unwrap();
+        let between = GitDiffTool::default().execute(range_args).await.unwrap();
         assert!(between.contains("-line1"));
         assert!(between.contains("+line2"));
 
@@ -752,13 +838,13 @@ mod tests {
         let mut add_args = HashMap::new();
         add_args.insert("files".to_string(), Value::String("\"a file's $name.txt\"".to_string()));
         add_args.insert("cwd".to_string(), Value::String(dir.to_string_lossy().into_owned()));
-        GitAddTool.execute(add_args).await.unwrap();
+        GitAddTool::default().execute(add_args).await.unwrap();
 
         let message = "- preserve spaces, 'single' and \"double\" quotes $ literally";
         let mut commit_args = HashMap::new();
         commit_args.insert("message".to_string(), Value::String(message.to_string()));
         commit_args.insert("cwd".to_string(), Value::String(dir.to_string_lossy().into_owned()));
-        GitCommitTool.execute(commit_args).await.unwrap();
+        GitCommitTool::default().execute(commit_args).await.unwrap();
 
         let output = Command::new("git").args(["log", "-1", "--format=%s"]).current_dir(&dir).output().unwrap();
         assert!(output.status.success());
@@ -770,7 +856,47 @@ mod tests {
         assert!(show.contains(filename));
         let mut diff_args = HashMap::new();
         diff_args.insert("cwd".to_string(), Value::String(dir.to_string_lossy().into_owned()));
-        GitDiffTool.execute(diff_args).await.unwrap();
+        GitDiffTool::default().execute(diff_args).await.unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn git_add_schema_all_empty_files_and_leading_dash() {
+        assert_eq!(GitAddTool::default().input_schema()["required"], json!([]));
+
+        let dir = temp_repo();
+        let cwd = dir.to_string_lossy().into_owned();
+
+        // all=true works without files
+        std::fs::write(dir.join("a.txt"), "alpha").unwrap();
+        let mut all_args = HashMap::new();
+        all_args.insert("all".to_string(), Value::Bool(true));
+        all_args.insert("cwd".to_string(), Value::String(cwd.clone()));
+        GitAddTool::default().execute(all_args).await.unwrap();
+        let status = execute_git_command("status --short", 30, dir.to_str()).await.unwrap();
+        assert!(status.contains("A  a.txt"), "expected a.txt staged, got: {status}");
+
+        // empty and whitespace-only files fail cleanly
+        for empty in ["", "   "] {
+            let mut args = HashMap::new();
+            args.insert("files".to_string(), Value::String(empty.to_string()));
+            args.insert("cwd".to_string(), Value::String(cwd.clone()));
+            let err = GitAddTool::default().execute(args).await.unwrap_err();
+            assert!(
+                err.to_string().contains("at least one file"),
+                "expected empty files error for {empty:?}, got: {err}"
+            );
+        }
+
+        // filenames starting with '-' are treated as pathspecs, not flags
+        std::fs::write(dir.join("-weird.txt"), "dash").unwrap();
+        let mut dash_args = HashMap::new();
+        dash_args.insert("files".to_string(), Value::String("-weird.txt".to_string()));
+        dash_args.insert("cwd".to_string(), Value::String(cwd));
+        GitAddTool::default().execute(dash_args).await.unwrap();
+        let status = execute_git_command("status --short", 30, dir.to_str()).await.unwrap();
+        assert!(status.contains("A  -weird.txt"), "expected -weird.txt staged, got: {status}");
+
         std::fs::remove_dir_all(&dir).ok();
     }
 

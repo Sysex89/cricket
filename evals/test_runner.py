@@ -1,4 +1,5 @@
 import json
+import math
 import os
 from pathlib import Path
 import subprocess
@@ -6,6 +7,8 @@ import sys
 import tempfile
 import time
 import unittest
+
+from evals import runner
 
 
 RUNNER = Path(__file__).with_name("runner.py")
@@ -16,13 +19,15 @@ def write_executable(path, contents):
     path.chmod(0o755)
 
 
-def invoke(repo, agent, results, transcripts, *, extra_env=None):
+def invoke(repo, agent, results, transcripts, *, extra_env=None, extra_args=None):
     env = os.environ.copy()
     env.update(extra_env or {})
+    cmd = [sys.executable, str(RUNNER), "--repo-root", str(repo), "--agent", str(agent),
+           "--results-dir", str(results), "--transcripts-dir", str(transcripts)]
+    if extra_args:
+        cmd.extend(extra_args)
     return subprocess.run(
-        [sys.executable, str(RUNNER), "--repo-root", str(repo), "--agent", str(agent),
-         "--results-dir", str(results), "--transcripts-dir", str(transcripts)],
-        text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False, env=env,
+        cmd, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False, env=env,
     )
 
 
@@ -173,6 +178,38 @@ print(json.dumps({'passed': 'forty-two' in output and receipt.get('status') == '
             actual = json.loads(grade("actual_test").stdout)
             self.assertTrue(actual["passed"], actual)
 
+    def test_git_clean_commit_escapes_special_characters_and_checks_dirty_tree(self):
+        with tempfile.TemporaryDirectory(prefix="cricket-git-clean-commit-") as temp:
+            repo = Path(temp)
+            grader = Path(__file__).parent / "graders/git_clean_commit.sh"
+            subprocess.run(["git", "init", "--quiet", "-b", "main"], cwd=repo, check=True, stdout=subprocess.PIPE)
+            subprocess.run(["git", "config", "user.name", "Test User"], cwd=repo, check=True)
+            subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo, check=True)
+            (repo / "tracked.txt").write_text("hello\n")
+            subprocess.run(["git", "add", "tracked.txt"], cwd=repo, check=True)
+            subject = 'fix: handle "quotes", \\backslashes\\, \ttabs, and $HOME'
+            subprocess.run(["git", "commit", "-m", subject], cwd=repo, check=True, stdout=subprocess.PIPE)
+
+            def grade(expected):
+                proc = subprocess.run(
+                    [str(grader), expected], cwd=repo, text=True,
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False,
+                )
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                return json.loads(proc.stdout)
+
+            matched = grade(subject)
+            self.assertEqual(matched, {"passed": True, "details": "committed and clean"})
+
+            mismatched = grade("different subject")
+            self.assertFalse(mismatched["passed"])
+            self.assertEqual(mismatched["details"], f"head={subject} dirty=no")
+
+            (repo / "tracked.txt").write_text("modified\n")
+            dirty = grade(subject)
+            self.assertFalse(dirty["passed"])
+            self.assertEqual(dirty["details"], f"head={subject} dirty=yes")
+
     def test_task_setup_removes_existing_expected_changes(self):
         with tempfile.TemporaryDirectory(prefix="cricket-eval-setup-") as temp:
             repo = Path(temp)
@@ -264,6 +301,185 @@ subprocess.Popen([sys.executable, '-c', "import time; time.sleep(1.7); open({str
             self.assertEqual(result["agent_exit"], 124)
             time.sleep(1.0)
             self.assertFalse(marker.exists(), "timed-out child process survived its agent process group")
+
+    def test_jobs_parallel_execution_preserves_order_and_isolation(self):
+        with tempfile.TemporaryDirectory(prefix="cricket-eval-jobs-") as temp:
+            base = Path(temp)
+            repo = base / "repo"
+            (repo / "evals/tasks").mkdir(parents=True)
+            barrier = base / "barrier"
+            barrier.mkdir()
+            agent = repo / "parallel-agent"
+            write_executable(agent, f"""#!/usr/bin/env python3
+import json, pathlib, sys, time
+prompt = sys.argv[-1]
+other = 'task-beta' if prompt == 'task-alpha' else 'task-alpha'
+barrier = pathlib.Path({str(barrier)!r})
+(barrier / prompt).write_text('ready')
+deadline = time.monotonic() + 5.0
+while not (barrier / other).exists():
+    if time.monotonic() > deadline:
+        print('did not observe concurrent peer', prompt)
+        raise SystemExit(2)
+    time.sleep(0.02)
+if prompt == 'task-alpha':
+    time.sleep(0.15)
+assert not pathlib.Path('marker-' + other).exists()
+pathlib.Path('marker-' + prompt).write_text(prompt)
+calls = 1 if prompt == 'task-alpha' else 2
+print('parallel output ' + prompt)
+print(json.dumps({{'status': 'verified', 'changes': [], 'checks': [], 'tool_calls': calls,
+                  'prompt_tokens': 10 * calls, 'completion_tokens': 4 * calls, 'duration_ms': 50 * calls}}))
+""")
+            write_executable(repo / "check.py", """#!/usr/bin/env python3
+import json, pathlib, sys
+task = sys.argv[1]
+other = 'task-beta' if task == 'task-alpha' else 'task-alpha'
+ok = pathlib.Path('marker-' + task).exists() and not pathlib.Path('marker-' + other).exists()
+print(json.dumps({'passed': ok, 'details': task}))
+""")
+            for task_id in ("alpha", "beta"):
+                prompt = f"task-{task_id}"
+                task = {"id": task_id, "prompt": prompt, "timeout_seconds": 10,
+                        "graders": [{"type": "shell", "cmd": f"python3 check.py {prompt}"}]}
+                (repo / f"evals/tasks/{task_id}.json").write_text(json.dumps(task))
+            results, transcripts = base / "results", base / "transcripts"
+            proc = invoke(repo, agent, results, transcripts, extra_args=["--jobs", "2"])
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            result_files = list(results.glob("*.json"))
+            self.assertEqual(len(result_files), 1)
+            payload = json.loads(result_files[0].read_text())
+            self.assertEqual([item["task"] for item in payload], ["alpha", "beta"])
+            self.assertTrue(all(item["passed"] for item in payload), payload)
+            self.assertTrue(all("trial" not in item for item in payload), payload)
+            self.assertEqual([item["receipt"]["tool_calls"] for item in payload], [1, 2])
+            transcript_names = sorted(Path(item["transcript"]).name for item in payload)
+            self.assertEqual(transcript_names, ["alpha_alpha.log", "beta_beta.log"])
+            self.assertIn("parallel output task-alpha", Path(payload[0]["transcript"]).read_text())
+            self.assertIn("parallel output task-beta", Path(payload[1]["transcript"]).read_text())
+            self.assertIn("Eval summary (k=1):", proc.stderr)
+            self.assertIn("Pass rate: 100.0% (2/2)", proc.stderr)
+            self.assertIn("tool calls: 3", proc.stderr)
+
+    def test_trials_flaky_agent_pass_at_k_and_summary(self):
+        with tempfile.TemporaryDirectory(prefix="cricket-eval-trials-") as temp:
+            base = Path(temp)
+            repo = base / "repo"
+            (repo / "evals/tasks").mkdir(parents=True)
+            counter = base / "attempts.txt"
+            counter.write_text("0")
+            agent = repo / "flaky-agent"
+            write_executable(agent, f"""#!/usr/bin/env python3
+import fcntl, json, pathlib
+counter = pathlib.Path({str(counter)!r})
+with counter.open('r+') as fh:
+    fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+    attempt = int(fh.read().strip() or '0') + 1
+    fh.seek(0)
+    fh.truncate()
+    fh.write(str(attempt))
+print(f'attempt {{attempt}}')
+print(json.dumps({{'status': 'no_changes', 'changes': [], 'checks': [], 'tool_calls': 2,
+                  'prompt_tokens': 10, 'completion_tokens': 5, 'duration_ms': 100}}))
+if attempt == 1:
+    raise SystemExit(1)
+pathlib.Path('marker-pass').write_text(str(attempt))
+""")
+            task = {"id": "flaky", "prompt": "try", "timeout_seconds": 10,
+                    "graders": [{"type": "shell",
+                                 "cmd": "python3 -c \"import json, pathlib; print(json.dumps({'passed': pathlib.Path('marker-pass').exists()}))\""}]}
+            (repo / "evals/tasks/flaky.json").write_text(json.dumps(task))
+            results, transcripts = base / "results", base / "transcripts"
+            proc = invoke(repo, agent, results, transcripts, extra_args=["--trials", "3"])
+            self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+            result_files = list(results.glob("*.json"))
+            self.assertEqual(len(result_files), 1)
+            payload = json.loads(result_files[0].read_text())
+            self.assertEqual([item["trial"] for item in payload], [1, 2, 3])
+            self.assertEqual([item["passed"] for item in payload], [False, True, True])
+            self.assertEqual([Path(item["transcript"]).name for item in payload],
+                             ["flaky_flaky_t1.log", "flaky_flaky_t2.log", "flaky_flaky_t3.log"])
+            self.assertIn("Eval summary (k=3):", proc.stderr)
+            self.assertIn("flaky", proc.stderr)
+            self.assertIn("2/3", proc.stderr)
+            self.assertIn("0.67", proc.stderr)
+            self.assertIn("1.00", proc.stderr)
+            self.assertIn("Pass rate: 66.7% (2/3)", proc.stderr)
+            self.assertIn("tool calls: 6", proc.stderr)
+            self.assertIn("tokens: 30 in / 15 out", proc.stderr)
+            self.assertIn("duration: 300 ms", proc.stderr)
+
+    def test_compute_summary_and_format_summary_table(self):
+        results_k3 = [
+            {"task": "flaky", "passed": False,
+             "receipt": {"tool_calls": 2, "prompt_tokens": 10, "completion_tokens": 5, "duration_ms": 100}},
+            {"task": "flaky", "passed": True,
+             "receipt": {"tool_calls": 3, "prompt_tokens": 20, "completion_tokens": 8, "duration_ms": 150}},
+            {"task": "flaky", "passed": True, "receipt": None},
+            {"task": "broken", "passed": False, "receipt": {"tool_calls": None, "prompt_tokens": 4}},
+            {"task": "broken", "passed": False, "receipt": None},
+            {"task": "broken", "passed": False, "receipt": None},
+        ]
+        summary_k3 = runner.compute_summary(results_k3, trials=3)
+        self.assertEqual(summary_k3["tasks"]["flaky"]["passed_count"], 2)
+        self.assertEqual(summary_k3["tasks"]["flaky"]["total_trials"], 3)
+        self.assertAlmostEqual(summary_k3["tasks"]["flaky"]["pass_at_1"], 2 / 3)
+        self.assertAlmostEqual(summary_k3["tasks"]["flaky"]["pass_at_k"], 1.0)
+        self.assertEqual(summary_k3["tasks"]["broken"]["pass_at_1"], 0.0)
+        self.assertEqual(summary_k3["tasks"]["broken"]["pass_at_k"], 0.0)
+        self.assertAlmostEqual(summary_k3["pass_rate"], 2 / 6)
+        self.assertAlmostEqual(summary_k3["mean_pass_at_1"], 1 / 3)
+        self.assertAlmostEqual(summary_k3["mean_pass_at_k"], 0.5)
+        self.assertEqual(summary_k3["total_tool_calls"], 5)
+        self.assertEqual(summary_k3["total_prompt_tokens"], 34)
+        self.assertEqual(summary_k3["total_completion_tokens"], 13)
+        self.assertEqual(summary_k3["total_duration_ms"], 250)
+        table = runner.format_summary_table(summary_k3)
+        self.assertIn("pass@3", table)
+        self.assertIn("flaky", table)
+        self.assertIn("broken", table)
+
+        # Unbiased pass@k when n > k: 1 pass out of 4 runs with k=2 -> 1 - C(3,2)/C(4,2) = 0.5.
+        results_n_gt_k = [{"task": "t", "passed": i == 0} for i in range(4)]
+        summary_n_gt_k = runner.compute_summary(results_n_gt_k, trials=2)
+        self.assertAlmostEqual(summary_n_gt_k["tasks"]["t"]["pass_at_1"], 0.25)
+        self.assertAlmostEqual(summary_n_gt_k["tasks"]["t"]["pass_at_k"],
+                               1.0 - math.comb(3, 2) / math.comb(4, 2))
+
+        # When n < k, pass@k falls back to whether any trial passed.
+        results_n_lt_k = [
+            {"task": "some", "passed": False}, {"task": "some", "passed": True},
+            {"task": "none", "passed": False}, {"task": "none", "passed": False},
+        ]
+        summary_n_lt_k = runner.compute_summary(results_n_lt_k, trials=3)
+        self.assertEqual(summary_n_lt_k["tasks"]["some"]["pass_at_k"], 1.0)
+        self.assertEqual(summary_n_lt_k["tasks"]["none"]["pass_at_k"], 0.0)
+
+        # When trials == 1, pass@k equals 1.0 if passed else 0.0.
+        summary_k1 = runner.compute_summary([{"task": "a", "passed": True}, {"task": "b", "passed": False}], trials=1)
+        self.assertEqual(summary_k1["tasks"]["a"]["pass_at_k"], 1.0)
+        self.assertEqual(summary_k1["tasks"]["b"]["pass_at_k"], 0.0)
+        self.assertNotIn("pass@1  pass@1", runner.format_summary_table(summary_k1))
+
+        # Empty results should not divide by zero.
+        empty = runner.compute_summary([], trials=1)
+        self.assertEqual(empty["pass_rate"], 0.0)
+        self.assertEqual(empty["mean_pass_at_1"], 0.0)
+        self.assertEqual(empty["mean_pass_at_k"], 0.0)
+
+    def test_invalid_jobs_and_trials_rejected(self):
+        with tempfile.TemporaryDirectory(prefix="cricket-eval-invalid-") as temp:
+            base = Path(temp)
+            repo = base / "repo"
+            (repo / "evals/tasks").mkdir(parents=True)
+            agent = base / "agent"
+            write_executable(agent, "#!/usr/bin/env python3\n")
+            for flag in ("--jobs", "--trials"):
+                for value in ("0", "-1"):
+                    proc = invoke(repo, agent, base / "results", base / "transcripts",
+                                  extra_args=[flag, value])
+                    self.assertEqual(proc.returncode, 2, (flag, value, proc.stdout, proc.stderr))
+                    self.assertIn(flag, proc.stderr)
 
 
 if __name__ == "__main__":

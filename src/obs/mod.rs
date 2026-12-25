@@ -1,6 +1,7 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -10,8 +11,91 @@ struct ObsConfig {
     path: PathBuf,
 }
 
+#[derive(Default, Clone, Debug)]
+struct TraceContext {
+    session_id: Option<String>,
+    turn_id: Option<String>,
+    request_id: Option<String>,
+}
+
 static OBS_CONFIG: OnceLock<ObsConfig> = OnceLock::new();
 static OBS_FILE: OnceLock<Option<Mutex<File>>> = OnceLock::new();
+static TRACE_CTX: OnceLock<Mutex<TraceContext>> = OnceLock::new();
+
+fn trace_ctx() -> &'static Mutex<TraceContext> {
+    TRACE_CTX.get_or_init(|| Mutex::new(TraceContext::default()))
+}
+
+fn current_trace() -> TraceContext {
+    trace_ctx().lock().map(|g| g.clone()).unwrap_or_default()
+}
+
+fn gen_trace_id() -> String {
+    static COUNTER: AtomicU64 = AtomicU64::new(1);
+    let mut bytes = [0u8; 8];
+    let val = if getrandom::getrandom(&mut bytes).is_ok() {
+        u64::from_le_bytes(bytes)
+    } else {
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    };
+    format!("{:016x}", val)
+}
+
+pub fn set_session_id(id: &str) {
+    if let Ok(mut ctx) = trace_ctx().lock() {
+        ctx.session_id = if id.is_empty() {
+            None
+        } else {
+            Some(id.to_string())
+        };
+    }
+}
+
+pub fn start_turn() -> String {
+    let id = gen_trace_id();
+    if let Ok(mut ctx) = trace_ctx().lock() {
+        ctx.turn_id = Some(id.clone());
+        ctx.request_id = None;
+    }
+    id
+}
+
+pub fn end_turn() {
+    if let Ok(mut ctx) = trace_ctx().lock() {
+        ctx.turn_id = None;
+        ctx.request_id = None;
+    }
+}
+
+pub fn start_request() -> String {
+    let id = gen_trace_id();
+    if let Ok(mut ctx) = trace_ctx().lock() {
+        ctx.request_id = Some(id.clone());
+    }
+    id
+}
+
+pub fn end_request() {
+    if let Ok(mut ctx) = trace_ctx().lock() {
+        ctx.request_id = None;
+    }
+}
+
+/// RAII guard that clears the active request trace ID when dropped.
+pub struct RequestSpanGuard;
+
+impl RequestSpanGuard {
+    pub fn start() -> Self {
+        let _ = start_request();
+        RequestSpanGuard
+    }
+}
+
+impl Drop for RequestSpanGuard {
+    fn drop(&mut self) {
+        end_request();
+    }
+}
 
 fn get_config() -> &'static ObsConfig {
     OBS_CONFIG.get_or_init(|| {
@@ -102,6 +186,12 @@ struct Span {
     kind: &'static str,
     duration_ms: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
+    session_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    turn_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    request_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     model: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     tool: Option<String>,
@@ -112,9 +202,43 @@ struct Span {
     #[serde(skip_serializing_if = "Option::is_none")]
     total_tokens: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    cached_tokens: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning_tokens: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    attempt: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     success: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     extra: Option<serde_json::Value>,
+}
+
+fn build_span(kind: &'static str, duration_ms: u64, trace: &TraceContext) -> Span {
+    Span {
+        ts: now_ts(),
+        kind,
+        duration_ms,
+        session_id: trace.session_id.clone(),
+        turn_id: trace.turn_id.clone(),
+        request_id: trace.request_id.clone(),
+        model: None,
+        tool: None,
+        prompt_tokens: None,
+        completion_tokens: None,
+        total_tokens: None,
+        cached_tokens: None,
+        reasoning_tokens: None,
+        attempt: None,
+        success: None,
+        extra: None,
+    }
+}
+
+impl Span {
+    fn new(kind: &'static str, duration_ms: u64) -> Self {
+        let trace = current_trace();
+        build_span(kind, duration_ms, &trace)
+    }
 }
 
 pub fn enabled() -> bool {
@@ -134,22 +258,53 @@ impl Timer {
     }
 }
 
-pub fn log_model_call(model: &str, prompt_tokens: Option<usize>, completion_tokens: Option<usize>, total_tokens: Option<usize>, duration_ms: u64, success: bool) {
+pub fn log_model_call(
+    model: &str,
+    prompt_tokens: Option<usize>,
+    completion_tokens: Option<usize>,
+    total_tokens: Option<usize>,
+    cached_tokens: Option<usize>,
+    reasoning_tokens: Option<usize>,
+    duration_ms: u64,
+    success: bool,
+) {
     if !enabled() {
         return;
     }
-    let span = Span {
-        ts: now_ts(),
-        kind: "model_call",
-        duration_ms,
-        model: Some(model.to_string()),
-        tool: None,
-        prompt_tokens,
-        completion_tokens,
-        total_tokens,
-        success: Some(success),
-        extra: None,
-    };
+    let mut span = Span::new("model_call", duration_ms);
+    span.model = Some(model.to_string());
+    span.prompt_tokens = prompt_tokens;
+    span.completion_tokens = completion_tokens;
+    span.total_tokens = total_tokens;
+    span.cached_tokens = cached_tokens.filter(|&n| n > 0);
+    span.reasoning_tokens = reasoning_tokens.filter(|&n| n > 0);
+    span.success = Some(success);
+    if let Ok(line) = serde_json::to_string(&span) {
+        write_line(&line);
+    }
+}
+
+pub fn log_retry(
+    provider: &str,
+    model: &str,
+    attempt: usize,
+    max_attempts: usize,
+    delay_ms: u64,
+    reason: &str,
+) {
+    if !enabled() {
+        return;
+    }
+    let mut span = Span::new("retry", 0);
+    span.model = Some(model.to_string());
+    span.attempt = Some(attempt);
+    span.success = Some(false);
+    span.extra = Some(serde_json::json!({
+        "provider": provider,
+        "max_attempts": max_attempts,
+        "delay_ms": delay_ms,
+        "reason": reason,
+    }));
     if let Ok(line) = serde_json::to_string(&span) {
         write_line(&line);
     }
@@ -159,18 +314,10 @@ pub fn log_tool_call(tool: &str, duration_ms: u64, success: bool, extra: Option<
     if !enabled() {
         return;
     }
-    let span = Span {
-        ts: now_ts(),
-        kind: "tool_call",
-        duration_ms,
-        model: None,
-        tool: Some(tool.to_string()),
-        prompt_tokens: None,
-        completion_tokens: None,
-        total_tokens: None,
-        success: Some(success),
-        extra,
-    };
+    let mut span = Span::new("tool_call", duration_ms);
+    span.tool = Some(tool.to_string());
+    span.success = Some(success);
+    span.extra = extra;
     if let Ok(line) = serde_json::to_string(&span) {
         write_line(&line);
     }
@@ -180,18 +327,9 @@ pub fn log_compaction(messages_summarized: usize, duration_ms: u64, success: boo
     if !enabled() {
         return;
     }
-    let span = Span {
-        ts: now_ts(),
-        kind: "compaction",
-        duration_ms,
-        model: None,
-        tool: None,
-        prompt_tokens: None,
-        completion_tokens: None,
-        total_tokens: None,
-        success: Some(success),
-        extra: Some(serde_json::json!({"messages_summarized": messages_summarized})),
-    };
+    let mut span = Span::new("compaction", duration_ms);
+    span.success = Some(success);
+    span.extra = Some(serde_json::json!({"messages_summarized": messages_summarized}));
     if let Ok(line) = serde_json::to_string(&span) {
         write_line(&line);
     }
@@ -201,39 +339,43 @@ pub fn log_verification(command: &str, duration_ms: u64, success: bool, passed: 
     if !enabled() {
         return;
     }
-    let span = Span {
-        ts: now_ts(),
-        kind: "verification",
-        duration_ms,
-        model: None,
-        tool: None,
-        prompt_tokens: None,
-        completion_tokens: None,
-        total_tokens: None,
-        success: Some(success),
-        extra: Some(serde_json::json!({"command": command, "passed": passed})),
-    };
+    let mut span = Span::new("verification", duration_ms);
+    span.success = Some(success);
+    span.extra = Some(serde_json::json!({"command": command, "passed": passed}));
     if let Ok(line) = serde_json::to_string(&span) {
         write_line(&line);
     }
 }
 
-pub fn log_tokens(prompt_tokens: usize, completion_tokens: usize, total_tokens: usize) {
+pub fn log_judge(model: &str, duration_ms: u64, success: bool, extra: serde_json::Value) {
     if !enabled() {
         return;
     }
-    let span = Span {
-        ts: now_ts(),
-        kind: "tokens",
-        duration_ms: 0,
-        model: None,
-        tool: None,
-        prompt_tokens: Some(prompt_tokens),
-        completion_tokens: Some(completion_tokens),
-        total_tokens: Some(total_tokens),
-        success: None,
-        extra: None,
-    };
+    let mut span = Span::new("judge", duration_ms);
+    span.model = Some(model.to_string());
+    span.success = Some(success);
+    span.extra = Some(extra);
+    if let Ok(line) = serde_json::to_string(&span) {
+        write_line(&line);
+    }
+}
+
+pub fn log_tokens(
+    prompt_tokens: usize,
+    completion_tokens: usize,
+    total_tokens: usize,
+    cached_tokens: Option<usize>,
+    reasoning_tokens: Option<usize>,
+) {
+    if !enabled() {
+        return;
+    }
+    let mut span = Span::new("tokens", 0);
+    span.prompt_tokens = Some(prompt_tokens);
+    span.completion_tokens = Some(completion_tokens);
+    span.total_tokens = Some(total_tokens);
+    span.cached_tokens = cached_tokens.filter(|&n| n > 0);
+    span.reasoning_tokens = reasoning_tokens.filter(|&n| n > 0);
     if let Ok(line) = serde_json::to_string(&span) {
         write_line(&line);
     }
@@ -244,39 +386,26 @@ pub fn log_receipt(receipt: &serde_json::Value) {
     if !enabled() {
         return;
     }
-    let span = Span {
-        ts: now_ts(),
-        kind: "receipt",
-        duration_ms: receipt["duration_ms"].as_u64().unwrap_or(0),
-        model: receipt["model"].as_str().map(str::to_string),
-        tool: None,
-        prompt_tokens: receipt["prompt_tokens"].as_u64().map(|n| n as usize),
-        completion_tokens: receipt["completion_tokens"].as_u64().map(|n| n as usize),
-        total_tokens: None,
-        success: Some(receipt["status"] != "failed"),
-        extra: Some(receipt.clone()),
-    };
+    let mut span = Span::new("receipt", receipt["duration_ms"].as_u64().unwrap_or(0));
+    span.model = receipt["model"].as_str().map(str::to_string);
+    span.prompt_tokens = receipt["prompt_tokens"].as_u64().map(|n| n as usize);
+    span.completion_tokens = receipt["completion_tokens"].as_u64().map(|n| n as usize);
+    span.cached_tokens = receipt["cached_tokens"].as_u64().map(|n| n as usize).filter(|&n| n > 0);
+    span.reasoning_tokens = receipt["reasoning_tokens"].as_u64().map(|n| n as usize).filter(|&n| n > 0);
+    span.success = Some(receipt["status"] != "failed");
+    span.extra = Some(receipt.clone());
     if let Ok(line) = serde_json::to_string(&span) {
         write_line(&line);
     }
 }
 
+#[allow(dead_code)]
 pub fn log_latency(operation: &str, duration_ms: u64) {
     if !enabled() {
         return;
     }
-    let span = Span {
-        ts: now_ts(),
-        kind: "latency",
-        duration_ms,
-        model: None,
-        tool: None,
-        prompt_tokens: None,
-        completion_tokens: None,
-        total_tokens: None,
-        success: None,
-        extra: Some(serde_json::json!({"operation": operation})),
-    };
+    let mut span = Span::new("latency", duration_ms);
+    span.extra = Some(serde_json::json!({"operation": operation}));
     if let Ok(line) = serde_json::to_string(&span) {
         write_line(&line);
     }
@@ -308,7 +437,7 @@ mod tests {
     fn timer_works() {
         let t = Timer::start();
         std::thread::sleep(Duration::from_millis(1));
-        assert!(t.elapsed_ms() >= 0);
+        assert!(t.elapsed_ms() < 60_000);
     }
 
     #[test]
@@ -326,5 +455,45 @@ mod tests {
         assert!(file.is_some());
         assert!(path.is_file());
         fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn span_omits_trace_and_attempt_fields_when_unset() {
+        let span = build_span("model_call", 42, &TraceContext::default());
+        let json = serde_json::to_value(&span).unwrap();
+        assert_eq!(json["kind"], "model_call");
+        assert_eq!(json["duration_ms"], 42);
+        assert!(json.get("session_id").is_none());
+        assert!(json.get("turn_id").is_none());
+        assert!(json.get("request_id").is_none());
+        assert!(json.get("attempt").is_none());
+    }
+
+    #[test]
+    fn span_includes_trace_and_attempt_fields_when_set() {
+        let trace = TraceContext {
+            session_id: Some("sess-123".to_string()),
+            turn_id: Some("0123456789abcdef".to_string()),
+            request_id: Some("fedcba9876543210".to_string()),
+        };
+        let mut span = build_span("retry", 0, &trace);
+        span.model = Some("mistral-small-latest".to_string());
+        span.attempt = Some(2);
+        span.success = Some(false);
+        let json = serde_json::to_value(&span).unwrap();
+        assert_eq!(json["kind"], "retry");
+        assert_eq!(json["session_id"], "sess-123");
+        assert_eq!(json["turn_id"], "0123456789abcdef");
+        assert_eq!(json["request_id"], "fedcba9876543210");
+        assert_eq!(json["attempt"], 2);
+        assert_eq!(json["model"], "mistral-small-latest");
+        assert_eq!(json["success"], false);
+    }
+
+    #[test]
+    fn gen_trace_id_returns_16_hex_chars() {
+        let id = gen_trace_id();
+        assert_eq!(id.len(), 16);
+        assert!(id.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
     }
 }

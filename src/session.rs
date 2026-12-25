@@ -512,6 +512,7 @@ mod tests {
                 id: "call00001".to_string(),
                 name: "read_file".to_string(),
                 arguments: json!({ "path": "Cargo.toml" }),
+                parse_error: None,
             }],
         ));
         session.messages.push(Message::tool_result(

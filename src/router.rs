@@ -53,6 +53,7 @@ impl ModelRouter {
         &self.main_model
     }
 
+    #[allow(dead_code)]
     pub fn light_model(&self) -> &str {
         &self.light_model
     }

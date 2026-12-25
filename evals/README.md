@@ -23,6 +23,13 @@ make eval
 with `python3 -m unittest evals.test_runner`; it does not invoke an LLM.
 For a fake or alternate agent executable, set `CRICKET_EVAL_AGENT=/path/to/agent`
 or pass `--agent /path/to/agent` to `run.sh`.
+Pass `--jobs N` to run up to `N` isolated task/trial workspaces concurrently
+(preserving sorted task/trial order in the JSON output), and `--trials K` to run
+each task `K` times with `_t{trial}.log` transcripts and a `"trial"` field per
+result. Both flags must be `>= 1`. After writing results, the runner prints a
+compact aggregate summary table (per-task pass counts, `pass@1`/`pass@k`, overall
+pass rate, and summed receipt tool calls, tokens, and duration) to `stderr`,
+leaving `stdout` unchanged.
 
 ## How it works
 1. For each task, the runner copies the checkout into a temporary directory, skips symlinks, and omits root build/session output, eval result/transcript folders, and common credential files. It initializes a fresh local Git repository with a baseline commit, then runs optional `setup`, Cricket with `-y --no-save --confine --receipt json` plus any per-task `agent_args`, graders, and optional `cleanup` there. The runner builds the current checkout by default; `--agent` or `CRICKET_EVAL_AGENT` selects an explicit executable, while `--no-build` opts into an existing binary.

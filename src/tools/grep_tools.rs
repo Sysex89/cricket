@@ -26,7 +26,7 @@ impl Tool for GrepTool {
     }
 
     fn parameters(&self) -> &str {
-        r#"{"pattern": "string (required) - Regex pattern to search for", "path": "string (required) - Path to search (file or directory)", "max_matches": "number (optional, default: 50) - Maximum number of matches to return", "recursive": "boolean (optional, default: true) - Search recursively in directories", "case_sensitive": "boolean (optional, default: false) - Case-sensitive search", "include": "string (optional) - File pattern to include (e.g., '*.rs')", "exclude": "string (optional) - File pattern to exclude"}"#
+        r#"{"pattern": "string (required) - Regex pattern to search for", "path": "string (required) - Path to search (file or directory)", "max_matches": "number (optional, default: 50) - Maximum number of matches to return", "recursive": "boolean (optional, default: true) - Search recursively in directories", "case_sensitive": "boolean (optional, default: false) - Case-sensitive search", "include": "string (optional) - Glob ('*'/'?', relative path if containing '/') or relative-path substring to include (e.g., '*.rs')", "exclude": "string (optional) - Glob ('*'/'?', relative path if containing '/') or relative-path substring to exclude (e.g., '*.log')"}"#
     }
 
     fn input_schema(&self) -> Value {
@@ -38,8 +38,8 @@ impl Tool for GrepTool {
                 "max_matches": {"type": "integer", "description": "Maximum matches to return"},
                 "recursive": {"type": "boolean", "description": "Recurse into directories"},
                 "case_sensitive": {"type": "boolean", "description": "Case-sensitive search"},
-                "include": {"type": "string", "description": "Only search paths containing this substring (e.g. '.rs')"},
-                "exclude": {"type": "string", "description": "Skip names containing this substring"}
+                "include": {"type": "string", "description": "Only search files matching this glob (supports '*' and '?'; matches relative path if it contains '/') or relative-path substring (e.g. '*.rs', 'src/*.rs', '.rs')"},
+                "exclude": {"type": "string", "description": "Skip files or directories matching this glob (supports '*' and '?'; matches relative path if it contains '/') or relative-path substring (e.g. '*.log', 'b*')"}
             },
             "required": ["pattern", "path"]
         })
@@ -138,6 +138,7 @@ pub async fn grep_search(
         // Search in directory
         let mut files_to_search = Vec::new();
         collect_files(
+            search_path,
             search_path,
             &mut files_to_search,
             recursive,
@@ -297,8 +298,55 @@ fn find_matches_in_content(
     find_matches_with_matcher(&matcher, content, file_path)
 }
 
+/// Match `text` against a simple glob supporting `*` (any sequence of
+/// characters) and `?` (any single character). Uses an iterative two-pointer
+/// algorithm to avoid catastrophic backtracking.
+fn glob_match(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star_pi: Option<usize> = None;
+    let mut star_ti: usize = 0;
+
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_pi = Some(pi);
+            star_ti = ti;
+            pi += 1;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_ti += 1;
+            ti = star_ti;
+        } else {
+            return false;
+        }
+    }
+
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+
+    pi == p.len()
+}
+
+fn matches_filter(pattern: &str, name: &str, rel_path: &str) -> bool {
+    if pattern.contains('*') || pattern.contains('?') {
+        if pattern.contains('/') {
+            glob_match(pattern, rel_path)
+        } else {
+            glob_match(pattern, name)
+        }
+    } else {
+        rel_path.contains(pattern)
+    }
+}
+
 /// Collect files to search recursively
 fn collect_files(
+    root: &Path,
     dir: &Path,
     files: &mut Vec<PathBuf>,
     recursive: bool,
@@ -308,41 +356,67 @@ fn collect_files(
     let entries = fs::read_dir(dir)?;
 
     for entry in entries {
-        let entry = entry?;
+        let entry = match entry {
+            Ok(e) => e,
+            Err(e) => {
+                log::warn!("Failed to read directory entry in {}: {}", dir.display(), e);
+                continue;
+            }
+        };
         let path = entry.path();
         // Never follow recursive symlinks: they can escape the root or cycle.
-        if entry.file_type()?.is_symlink() || crate::security::is_secret_path(&path) {
+        let file_type = match entry.file_type() {
+            Ok(ft) => ft,
+            Err(e) => {
+                log::warn!("Failed to inspect {}: {}", path.display(), e);
+                continue;
+            }
+        };
+        if file_type.is_symlink() || crate::security::is_secret_path(&path) {
             continue;
         }
 
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy())
+            .unwrap_or_default();
         // Skip hidden files/directories and well-known build/dependency dirs.
-        if let Some(name_os) = path.file_name() {
-            if let Some(name) = name_os.to_str() {
-                if name.starts_with('.') || (path.is_dir() && super::is_ignored_dir(name)) {
-                    continue;
-                }
-            }
+        if !name.is_empty()
+            && (name.starts_with('.') || (file_type.is_dir() && super::is_ignored_dir(&name)))
+        {
+            continue;
         }
+
+        let rel_path = path
+            .strip_prefix(root)
+            .unwrap_or(&path)
+            .to_string_lossy()
+            .replace('\\', "/");
 
         // Check exclude pattern
         if let Some(exclude) = exclude_pattern {
-            if let Some(name_os) = path.file_name() {
-                if let Some(name) = name_os.to_str() {
-                    if name.contains(exclude) {
-                        continue;
-                    }
-                }
+            if matches_filter(exclude, &name, &rel_path) {
+                continue;
             }
         }
 
-        if path.is_dir() {
+        if file_type.is_dir() {
             if recursive {
-                collect_files(&path, files, recursive, include_pattern, exclude_pattern)?;
+                if let Err(e) = collect_files(
+                    root,
+                    &path,
+                    files,
+                    recursive,
+                    include_pattern,
+                    exclude_pattern,
+                ) {
+                    log::warn!("Failed to read directory {}: {}", path.display(), e);
+                }
             }
-        } else if path.is_file() {
+        } else if file_type.is_file() {
             // Check include pattern
             let include = include_pattern
-                .map(|p| path.to_string_lossy().contains(p))
+                .map(|p| matches_filter(p, &name, &rel_path))
                 .unwrap_or(true);
             if include {
                 files.push(path);
@@ -612,6 +686,130 @@ mod tests {
             "expected output truncation marker, got len={}",
             out.len()
         );
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn glob_match_basic_and_non_backtracking() {
+        assert!(glob_match("*.rs", "main.rs"));
+        assert!(glob_match("*.rs", ".rs"));
+        assert!(!glob_match("*.rs", "notes.rs.bak"));
+        assert!(glob_match("sub/*.rs", "sub/lib.rs"));
+        assert!(!glob_match("sub/*.rs", "other/lib.rs"));
+        assert!(glob_match("a?c", "abc"));
+        assert!(!glob_match("a?c", "ac"));
+        assert!(!glob_match("a?c", "abbc"));
+        assert!(glob_match("***", ""));
+        assert!(!glob_match("a*a*a*a*a*b", &"a".repeat(30)));
+    }
+
+    #[tokio::test]
+    async fn include_glob_matches_extension_and_skips_suffix_variants() {
+        let dir = fixture();
+        fs::write(dir.join("notes.rs.bak"), "// TODO backup\n").unwrap();
+
+        let out = grep_search("TODO", dir.to_str().unwrap(), 50, true, false, Some("*.rs"), None)
+            .await
+            .unwrap();
+        assert!(out.contains("a.rs:2"), "got: {out}");
+        assert!(out.contains("c.rs:1"), "got: {out}");
+        assert!(!out.contains("b.txt"), "got: {out}");
+        assert!(!out.contains("notes.rs.bak"), "got: {out}");
+
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn include_glob_with_slash_matches_relative_path() {
+        let dir = fixture();
+        let out = grep_search(
+            "TODO",
+            dir.to_str().unwrap(),
+            50,
+            true,
+            false,
+            Some("sub/*.rs"),
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(out.contains("c.rs:1"), "got: {out}");
+        assert!(!out.contains("a.rs"), "got: {out}");
+        assert!(!out.contains("b.txt"), "got: {out}");
+
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn include_substring_ignores_search_root_directory_name() {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "cricket-grep-root.rs-{}-{}",
+            std::process::id(),
+            n
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("match.rs"), "// TODO rust\n").unwrap();
+        fs::write(dir.join("ignore.txt"), "// TODO text\n").unwrap();
+
+        let out = grep_search("TODO", dir.to_str().unwrap(), 50, true, false, Some(".rs"), None)
+            .await
+            .unwrap();
+        assert!(out.contains("match.rs:1"), "got: {out}");
+        assert!(!out.contains("ignore.txt"), "got: {out}");
+
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn exclude_glob_skips_matching_files_and_dirs() {
+        let dir = fixture();
+        fs::write(dir.join("app.log"), "TODO log\n").unwrap();
+        fs::create_dir_all(dir.join("build_cache")).unwrap();
+        fs::write(dir.join("build_cache/out.rs"), "// TODO cached\n").unwrap();
+
+        let no_logs = grep_search("TODO", dir.to_str().unwrap(), 50, true, false, None, Some("*.log"))
+            .await
+            .unwrap();
+        assert!(no_logs.contains("a.rs"), "got: {no_logs}");
+        assert!(!no_logs.contains("app.log"), "got: {no_logs}");
+
+        let no_b = grep_search("TODO", dir.to_str().unwrap(), 50, true, false, None, Some("b*"))
+            .await
+            .unwrap();
+        assert!(no_b.contains("a.rs"), "got: {no_b}");
+        assert!(!no_b.contains("b.txt"), "got: {no_b}");
+        assert!(!no_b.contains("build_cache"), "got: {no_b}");
+
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn skips_unreadable_subdirectory_and_keeps_sibling_results() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = fixture();
+        let locked = dir.join("locked");
+        fs::create_dir_all(&locked).unwrap();
+        fs::write(locked.join("hidden.rs"), "// TODO locked\n").unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+
+        // When running as root (or with CAP_DAC_OVERRIDE), 0o000 may remain readable.
+        if fs::read_dir(&locked).is_ok() {
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+            fs::remove_dir_all(&dir).ok();
+            return;
+        }
+
+        let res = grep_search("TODO", dir.to_str().unwrap(), 50, true, false, None, None).await;
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+        let out = res.unwrap();
+        assert!(out.contains("a.rs:2"), "got: {out}");
+        assert!(out.contains("c.rs:1"), "got: {out}");
+        assert!(!out.contains("hidden.rs"), "got: {out}");
+
         fs::remove_dir_all(&dir).ok();
     }
 }

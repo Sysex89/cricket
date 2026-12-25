@@ -113,10 +113,14 @@ fn preview_write(args: &HashMap<String, Value>, root: &Path, confine: bool) -> O
 }
 
 fn preview_edit(args: &HashMap<String, Value>, root: &Path, confine: bool) -> Option<String> {
+    use crate::tools::file_tools::{plan_edit, EditPlanError};
+
     let path = str_arg(args, "path")?;
-    let old = str_arg(args, "old_string")?;
+    let old = str_arg(args, "old_string");
     let new = str_arg(args, "new_string")?;
     let replace_all = args.get("replace_all").and_then(Value::as_bool).unwrap_or(false);
+    let start_anchor = str_arg(args, "start_anchor").filter(|s| !s.trim().is_empty());
+    let end_anchor = str_arg(args, "end_anchor").filter(|s| !s.trim().is_empty());
     let abs = match resolve_for_preview(root, path, confine) {
         Ok(p) => p,
         Err(notice) => return Some(notice),
@@ -128,29 +132,33 @@ fn preview_edit(args: &HashMap<String, Value>, root: &Path, confine: bool) -> Op
         Err(_) if abs.exists() => return Some(format!("{} is binary or unreadable: the call will fail.", label)),
         Err(_) => return Some(format!("{} not found: the call will fail.", label)),
     };
-    if old.is_empty() {
-        return Some("old_string is empty: the call will fail.".into());
-    }
-    if old == new {
-        return Some("old_string and new_string are identical: the call will fail.".into());
-    }
-    let count = current.matches(old).count();
-    if count == 0 {
-        return Some(format!("old_string not found in {}: the call will fail.", label));
-    }
-    if count > 1 && !replace_all {
-        return Some(format!(
-            "old_string matches {} places in {} and replace_all is not set: the call will fail.",
-            count, label
-        ));
-    }
-    let updated = if replace_all { current.replace(old, new) } else { current.replacen(old, new, 1) };
-    let header = if replace_all && count > 1 {
-        format!("edit {} ({} replacements)", label, count)
+    let outcome = match plan_edit(&current, old, new, replace_all, start_anchor, end_anchor) {
+        Ok(outcome) => outcome,
+        Err(err) => {
+            if let Some(edit_err) = err.downcast_ref::<EditPlanError>() {
+                let msg = match edit_err {
+                    EditPlanError::EmptyOldString => "old_string is empty: the call will fail.".into(),
+                    EditPlanError::Identical => "old_string and new_string are identical: the call will fail.".into(),
+                    EditPlanError::NotFound => format!("old_string not found in {}: the call will fail.", label),
+                    EditPlanError::Ambiguous { count } => format!(
+                        "old_string matches {} places in {} and replace_all is not set: the call will fail.",
+                        count, label
+                    ),
+                };
+                return Some(msg);
+            }
+            return Some(format!("{}: the call will fail.", err.to_string().trim_end_matches('.')));
+        }
+    };
+    let mut header = if replace_all && outcome.replacements > 1 {
+        format!("edit {} ({} replacements)", label, outcome.replacements)
     } else {
         format!("edit {}", label)
     };
-    Some(format!("{}\n{}", header, unified(&current, &updated, &label)))
+    if let Some(note) = outcome.note {
+        header.push_str(&format!(" [{}]", note));
+    }
+    Some(format!("{}\n{}", header, unified(&current, &outcome.updated, &label)))
 }
 
 fn preview_delete(args: &HashMap<String, Value>, root: &Path, confine: bool) -> Option<String> {
@@ -167,6 +175,9 @@ fn preview_delete(args: &HashMap<String, Value>, root: &Path, confine: bool) -> 
         }
         Err(_) if abs.is_dir() => format!("{} is a directory: the call will fail.", label),
         Err(_) if abs.exists() => format!("delete {} (binary or unreadable)", label),
+        Err(_) if std::fs::symlink_metadata(&abs).is_ok_and(|m| m.file_type().is_symlink()) => {
+            format!("delete {} (dangling symlink)", label)
+        }
         Err(_) => format!("{} not found: the call will fail.", label),
     })
 }
@@ -405,6 +416,13 @@ mod tests {
         assert_eq!(p, "delete d.txt (3 lines)");
         let gone = render("delete_file", &args(&[("path", json!("none.txt"))]), &root, false, false).unwrap();
         assert!(gone.contains("not found"), "{gone}");
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(root.join("missing-target.txt"), root.join("dangling-del")).unwrap();
+            let dangling = render("delete_file", &args(&[("path", json!("dangling-del"))]), &root, false, false).unwrap();
+            assert_eq!(dangling, "delete dangling-del (dangling symlink)");
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -754,6 +772,53 @@ mod tests {
         )
         .unwrap();
         assert_eq!(bin, "blob.bin is binary or unreadable: the call will fail.");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn edit_preview_supports_anchored_and_whitespace_tolerant_edits() {
+        use crate::tools::file_tools::line_hash;
+
+        let root = temp_root("edit-smart");
+        std::fs::write(root.join("lib.rs"), "fn main() {\n    let x = 1;\n    let y = 2;\n}\n").unwrap();
+
+        let a2 = format!("2:{}", line_hash("    let x = 1;"));
+        let anchored = render(
+            "edit_file",
+            &args(&[("path", json!("lib.rs")), ("start_anchor", json!(a2)), ("new_string", json!("    let x = 9;"))]),
+            &root,
+            false,
+            false,
+        )
+        .unwrap();
+        assert!(anchored.starts_with("edit lib.rs [anchored]\n"), "{anchored}");
+        assert!(anchored.contains("-    let x = 1;\n+    let x = 9;\n"), "{anchored}");
+
+        let stale = render(
+            "edit_file",
+            &args(&[("path", json!("lib.rs")), ("start_anchor", json!("2:zz")), ("new_string", json!("x"))]),
+            &root,
+            false,
+            false,
+        )
+        .unwrap();
+        assert!(stale.contains("Invalid start_anchor") && stale.contains("the call will fail"), "{stale}");
+
+        let ws = render(
+            "edit_file",
+            &args(&[
+                ("path", json!("lib.rs")),
+                ("old_string", json!("let x = 1;\nlet y = 2;")),
+                ("new_string", json!("let x = 42;\nlet y = 99;")),
+            ]),
+            &root,
+            false,
+            false,
+        )
+        .unwrap();
+        assert!(ws.starts_with("edit lib.rs [matched with whitespace normalization]\n"), "{ws}");
+        assert!(ws.contains("-    let x = 1;\n-    let y = 2;\n+    let x = 42;\n+    let y = 99;\n"), "{ws}");
 
         let _ = std::fs::remove_dir_all(&root);
     }
