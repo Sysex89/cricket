@@ -266,7 +266,7 @@ def run_task(task_file: Path, repo_root: Path, agent: str, transcript_dir: Path,
 
 
 def compute_summary(results: list[dict[str, Any]], trials: int) -> dict[str, Any]:
-    """Compute per-task pass@1/pass@k and aggregate metrics across eval results."""
+    """Compute per-task pass@1, pass@k, pass^k, and aggregate metrics across eval results."""
     if trials < 1:
         raise ValueError(f"trials must be >= 1 (got {trials})")
     grouped: dict[str, list[dict[str, Any]]] = {}
@@ -285,11 +285,13 @@ def compute_summary(results: list[dict[str, Any]], trials: int) -> dict[str, Any
             pass_at_k = 1.0 - math.comb(n - c, trials) / math.comb(n, trials)
         else:
             pass_at_k = 1.0 if c > 0 else 0.0
+        pass_pow_k = (pass_at_1 ** trials) if n else 0.0
         tasks_summary[task_id] = {
             "passed_count": c,
             "total_trials": n,
             "pass_at_1": pass_at_1,
             "pass_at_k": pass_at_k,
+            "pass_pow_k": pass_pow_k,
         }
 
     total_tool_calls = 0
@@ -315,6 +317,7 @@ def compute_summary(results: list[dict[str, Any]], trials: int) -> dict[str, Any
         "pass_rate": (passed_runs / total_runs) if total_runs else 0.0,
         "mean_pass_at_1": (sum(t["pass_at_1"] for t in tasks_summary.values()) / num_tasks) if num_tasks else 0.0,
         "mean_pass_at_k": (sum(t["pass_at_k"] for t in tasks_summary.values()) / num_tasks) if num_tasks else 0.0,
+        "mean_pass_pow_k": (sum(t["pass_pow_k"] for t in tasks_summary.values()) / num_tasks) if num_tasks else 0.0,
         "total_tool_calls": total_tool_calls,
         "total_prompt_tokens": total_prompt_tokens,
         "total_completion_tokens": total_completion_tokens,
@@ -337,12 +340,17 @@ def format_summary_table(summary: dict[str, Any]) -> str:
     )
     show_k = trials > 1
     k_header = f"pass@{trials}"
+    pow_header = f"pass^{trials}"
     k_width = max(7, len(k_header))
+    pow_width = max(7, len(pow_header))
 
     lines = [f"Eval summary (k={trials}):"]
     if show_k:
-        lines.append(f"{'Task':<{task_width}}  {'Passed':>{passed_width}}  {'pass@1':>7}  {k_header:>{k_width}}")
-        rule = f"{'-' * task_width}  {'-' * passed_width}  {'-' * 7}  {'-' * k_width}"
+        lines.append(
+            f"{'Task':<{task_width}}  {'Passed':>{passed_width}}  {'pass@1':>7}  "
+            f"{k_header:>{k_width}}  {pow_header:>{pow_width}}"
+        )
+        rule = f"{'-' * task_width}  {'-' * passed_width}  {'-' * 7}  {'-' * k_width}  {'-' * pow_width}"
     else:
         lines.append(f"{'Task':<{task_width}}  {'Passed':>{passed_width}}  {'pass@1':>7}")
         rule = f"{'-' * task_width}  {'-' * passed_width}  {'-' * 7}"
@@ -352,7 +360,8 @@ def format_summary_table(summary: dict[str, Any]) -> str:
         if show_k:
             lines.append(
                 f"{task_id:<{task_width}}  {ratio:>{passed_width}}  "
-                f"{stats['pass_at_1']:>7.2f}  {stats['pass_at_k']:>{k_width}.2f}"
+                f"{stats['pass_at_1']:>7.2f}  {stats['pass_at_k']:>{k_width}.2f}  "
+                f"{stats['pass_pow_k']:>{pow_width}.2f}"
             )
         else:
             lines.append(f"{task_id:<{task_width}}  {ratio:>{passed_width}}  {stats['pass_at_1']:>7.2f}")
@@ -360,7 +369,8 @@ def format_summary_table(summary: dict[str, Any]) -> str:
     if show_k:
         lines.append(
             f"{'Total':<{task_width}}  {total_ratio:>{passed_width}}  "
-            f"{summary['mean_pass_at_1']:>7.2f}  {summary['mean_pass_at_k']:>{k_width}.2f}"
+            f"{summary['mean_pass_at_1']:>7.2f}  {summary['mean_pass_at_k']:>{k_width}.2f}  "
+            f"{summary['mean_pass_pow_k']:>{pow_width}.2f}"
         )
     else:
         lines.append(f"{'Total':<{task_width}}  {total_ratio:>{passed_width}}  {summary['mean_pass_at_1']:>7.2f}")
@@ -476,9 +486,12 @@ def main() -> int:
         results = [item for item in ordered_results if item is not None]
 
     result_file.write_text(json.dumps(results, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    print(f"Results: {result_file}")
-    print(json.dumps(results, indent=2, ensure_ascii=False))
     summary = compute_summary(results, args.trials)
+    summary_file = results_dir / f"summary_{stamp}.json"
+    summary_file.write_text(json.dumps(summary, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    print(f"Results: {result_file}")
+    print(f"Summary: {summary_file}", file=sys.stderr)
+    print(json.dumps(results, indent=2, ensure_ascii=False))
     print(format_summary_table(summary), file=sys.stderr)
     return 0 if all(item.get("passed") for item in results) else 1
 

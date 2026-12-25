@@ -12,6 +12,7 @@ pub mod file_tools;
 pub mod git_tools;
 pub mod grep_tools;
 pub mod map_tools;
+pub mod offload;
 pub mod shell_tools;
 pub mod symbol_tools;
 

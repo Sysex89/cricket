@@ -24,7 +24,7 @@ use tokio::sync::Mutex as AsyncMutex;
 use tokio::task::JoinHandle;
 
 use crate::security::{configure_child, redact};
-use crate::tools::{truncate_output, Tool};
+use crate::tools::{offload::truncate_or_offload, Tool};
 
 const MAX_MCP_CONFIG_BYTES: u64 = 1024 * 1024;
 const MAX_MCP_OUTPUT_CHARS: usize = 12_000;
@@ -204,7 +204,7 @@ impl Tool for McpProxyTool {
         };
         let is_error = result.get("isError").and_then(Value::as_bool).unwrap_or(false);
         let text = extract_tool_text(&result);
-        let safe = truncate_output(&redact(&text, None), MAX_MCP_OUTPUT_CHARS);
+        let safe = truncate_or_offload(&self.full_name, &redact(&text, None), MAX_MCP_OUTPUT_CHARS);
         if is_error {
             Err(anyhow!("{}", safe))
         } else {
@@ -289,7 +289,7 @@ impl Tool for McpSearchTool {
             ));
         }
         out.push_str("Matched tools are now available to call on the next turn.");
-        Ok(truncate_output(&redact(&out, None), MAX_MCP_OUTPUT_CHARS))
+        Ok(truncate_or_offload("mcp_search", &redact(&out, None), MAX_MCP_OUTPUT_CHARS))
     }
 }
 

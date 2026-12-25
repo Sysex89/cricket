@@ -6,7 +6,7 @@ use std::fs;
 use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
 
-use super::{truncate_output, Tool};
+use super::{offload::truncate_or_offload, Tool};
 use crate::security::is_secret_path;
 
 /// Default number of lines returned when no explicit limit is given, so a huge
@@ -867,7 +867,7 @@ pub async fn read_file(path: &str, offset: usize, limit: Option<usize>) -> Resul
         ));
     }
 
-    Ok(truncate_output(&output, MAX_FILE_OUTPUT_CHARS))
+    Ok(truncate_or_offload("read_file", &output, MAX_FILE_OUTPUT_CHARS))
 }
 
 /// Write content to a file
@@ -1001,7 +1001,7 @@ pub async fn list_files(path: &str, recursive: bool, pattern: Option<&str>) -> R
         list_files_single(&path, &mut output, pattern)?;
     }
 
-    Ok(truncate_output(&output, MAX_FILE_OUTPUT_CHARS))
+    Ok(truncate_or_offload("list_files", &output, MAX_FILE_OUTPUT_CHARS))
 }
 
 fn list_files_single(dir: &PathBuf, output: &mut String, pattern: Option<&str>) -> Result<()> {

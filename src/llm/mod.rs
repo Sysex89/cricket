@@ -92,7 +92,7 @@ pub struct ToolCall {
 }
 
 /// A tool definition advertised to the model
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct ToolSpec {
     pub name: String,
     pub description: String,
@@ -183,6 +183,8 @@ pub struct LLMRequest {
     pub tool_choice: ToolChoice,
     /// Use OpenAI-style strict JSON schemas for tool definitions.
     pub strict_tools: bool,
+    /// Optional opt-in prompt cache routing key for OpenAI-compatible servers.
+    pub prompt_cache_key: Option<String>,
 }
 
 impl Default for LLMRequest {
@@ -196,6 +198,7 @@ impl Default for LLMRequest {
             tools: Vec::new(),
             tool_choice: ToolChoice::Auto,
             strict_tools: false,
+            prompt_cache_key: None,
         }
     }
 }
@@ -398,6 +401,11 @@ impl RequestBuilder {
 
     pub fn with_strict_tools(mut self, strict_tools: bool) -> Self {
         self.request.strict_tools = strict_tools;
+        self
+    }
+
+    pub fn with_prompt_cache_key(mut self, key: Option<String>) -> Self {
+        self.request.prompt_cache_key = key.filter(|k| !k.trim().is_empty());
         self
     }
 

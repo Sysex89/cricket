@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use super::{truncate_output, Tool};
+use super::{offload::truncate_or_offload, Tool};
 
 /// Hard cap on characters returned from a grep search, regardless of match count
 /// (guards against minified files or very long lines blowing up context).
@@ -237,7 +237,7 @@ pub async fn grep_search(
         }
     }
 
-    Ok(truncate_output(&output, MAX_GREP_OUTPUT_CHARS))
+    Ok(truncate_or_offload("grep", &output, MAX_GREP_OUTPUT_CHARS))
 }
 
 enum PatternMatcher<'a> {

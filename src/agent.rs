@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
 
+use crate::cache_audit::PrefixAuditor;
 use crate::config::Config;
 use crate::hooks::HookRunner;
 use crate::judge::{JudgeConfig, JudgeMode};
@@ -22,6 +23,7 @@ use crate::router::{ModelRouter, TaskKind};
 use crate::sandbox::{OsSandboxConfig, SharedSandbox};
 use crate::session::{self, Session, VerificationState, VerificationVersion, VerificationCheckpoint};
 use crate::skills::{LoadSkillTool, SharedSkills, SkillCatalog};
+use crate::tools::offload::{with_offloader, OutputOffloader};
 use crate::tools::parse_tool_call;
 use crate::tools::ToolRegistry;
 
@@ -300,6 +302,13 @@ pub struct Agent {
     /// Prompt-cache-stable skill index captured at session start (refreshed on
     /// `new_session()` / `resume()`).
     initial_skill_index: Option<String>,
+    /// Prompt-cache-stable personal docs hint captured at session start
+    /// (refreshed on `new_session()` / `resume()`).
+    initial_docs_hint: Option<String>,
+    /// Session-scoped KV-cache prefix stability auditor.
+    prefix_auditor: PrefixAuditor,
+    /// Session-scoped scratch-file offloader for truncated tool outputs.
+    offloader: Arc<OutputOffloader>,
     /// User-global lifecycle hook runner (never loaded from target repos).
     hooks: HookRunner,
     /// Optional TypeSafe Jev receipt claim checker configuration.
@@ -335,6 +344,13 @@ impl Agent {
         obs::set_session_id(&session.id);
         session.verification = Some(initial_verification(&config.codebase_path));
         let initial_root_listing = config.project_root_listing();
+        let initial_docs_hint = docs_hint();
+        let offloader = Arc::new(OutputOffloader::new(
+            config.codebase_path.clone(),
+            session.id.clone(),
+            true,
+            config.api_key.clone(),
+        ));
         let router = ModelRouter::new(
             config.provider,
             config.model.clone(),
@@ -388,6 +404,9 @@ impl Agent {
             loaded_instruction_dirs: HashSet::new(),
             skills,
             initial_skill_index,
+            initial_docs_hint,
+            prefix_auditor: PrefixAuditor::new(),
+            offloader,
             hooks,
             judge: JudgeConfig::default(),
             mcp: None,
@@ -450,6 +469,37 @@ impl Agent {
     /// Enter/leave read-only plan mode
     pub fn set_plan_mode(&mut self, enabled: bool) {
         self.plan_mode = enabled;
+        self.refresh_offloader();
+    }
+
+    fn refresh_offloader(&mut self) {
+        self.offloader = Arc::new(OutputOffloader::new(
+            self.config.codebase_path.clone(),
+            self.session.id.clone(),
+            !self.plan_mode,
+            self.config.api_key.clone(),
+        ));
+    }
+
+    /// Format a session-level KV-cache prefix stability report for `/cache`.
+    pub fn cache_report(&self) -> String {
+        self.prefix_auditor.format_report()
+    }
+
+    /// Mount an additional read-write host path inside the active OS sandbox
+    /// (used for linked git worktree metadata when `--worktree` and `--sandbox`
+    /// are combined).
+    pub fn add_sandbox_writable_path(&mut self, path: std::path::PathBuf) -> Result<()> {
+        let mut guard = self
+            .os_sandbox
+            .write()
+            .map_err(|_| anyhow::anyhow!("OS sandbox lock poisoned"))?;
+        if let Some(cfg) = guard.as_mut() {
+            if !cfg.writable_paths.contains(&path) {
+                cfg.writable_paths.push(path);
+            }
+        }
+        Ok(())
     }
 
     /// Force a tool call on the first model turn of each request.
@@ -737,7 +787,12 @@ impl Agent {
         self.session = session;
         obs::set_session_id(&self.session.id);
         self.initial_root_listing = self.config.project_root_listing();
+        self.initial_docs_hint = docs_hint();
         self.refresh_skills();
+        self.offloader.cleanup();
+        self.refresh_offloader();
+        self.prefix_auditor.reset_session();
+        self.prefix_auditor.record_mutation("resume");
         self.recovery_ready = false;
         self.read_file_hashes.clear();
         self.current_undo.clear();
@@ -763,7 +818,12 @@ impl Agent {
         self.session = session;
         obs::set_session_id(&self.session.id);
         self.initial_root_listing = self.config.project_root_listing();
+        self.initial_docs_hint = docs_hint();
         self.refresh_skills();
+        self.offloader.cleanup();
+        self.refresh_offloader();
+        self.prefix_auditor.reset_session();
+        self.prefix_auditor.record_mutation("new_session");
         Ok(())
     }
 
@@ -1047,6 +1107,7 @@ impl Agent {
         if unverified.is_empty() && self.last_turn_unverified {
             unverified.push(Unverified { path: std::path::PathBuf::from("."), reason });
         }
+        receipt.cache_busts = self.prefix_auditor.take_turn_busts();
         receipt.finish(unverified, failed, self.receipt_started.elapsed().as_millis() as u64);
         self.last_receipt = Some(receipt);
     }
@@ -1149,6 +1210,7 @@ impl Agent {
         if self.is_cancelled() {
             return Err(cancelled_error());
         }
+        self.prefix_auditor.reset_turn();
         // Optionally sharpen a terse first request before acting on it. Only on
         // the first turn ("in the beginning") and never destructively — it's one
         // text-only model call that rewrites the request.
@@ -1196,8 +1258,8 @@ impl Agent {
         // applies in plan mode too). Skipped under --confine: the docs live
         // outside the confined root and the grep tool would reject the path.
         if !self.confine {
-            if let Some(hint) = docs_hint() {
-                system_prompt.push_str(&hint);
+            if let Some(hint) = &self.initial_docs_hint {
+                system_prompt.push_str(hint);
             }
         }
         if let Some(index) = &self.initial_skill_index {
@@ -1248,6 +1310,8 @@ impl Agent {
             let stream_now = self.stream && !force_tool && pending_verify.is_empty()
                 && !self.session.verification.as_ref().unwrap().scan_incomplete;
 
+            let _ = self.prefix_auditor.check_request(&system_prompt, &tools);
+
             let request = RequestBuilder::new()
                 .with_model(self.router.model_for(TaskKind::Reasoning))
                 .with_max_tokens(self.config.max_tokens)
@@ -1255,6 +1319,7 @@ impl Agent {
                 .with_stream(false)
                 .with_tool_choice(tool_choice)
                 .with_strict_tools(self.config.strict_tools)
+                .with_prompt_cache_key(self.config.prompt_cache_key.clone())
                 .add_system_message(&system_prompt)
                 .with_messages(self.conversation.get_messages())
                 .with_tools(tools.clone())
@@ -2380,11 +2445,12 @@ impl Agent {
             }
         }
         self.tool_executed = true;
+        let offloader = Arc::clone(&self.offloader);
         let cancel = self.cancel_token.clone();
         let (result, cancelled) = tokio::select! {
             biased;
             _ = cancel.cancelled() => (Err(cancelled_error()), true),
-            res = self.tool_registry.execute(tool_name, args) => (res, false),
+            res = with_offloader(offloader, self.tool_registry.execute(tool_name, args)) => (res, false),
         };
         if mutating {
             if cancelled {
@@ -2539,6 +2605,7 @@ impl Agent {
             self.total_usage.total_tokens += u.total_tokens;
             self.total_usage.cached_tokens += u.cached_tokens;
             self.total_usage.reasoning_tokens += u.reasoning_tokens;
+            self.prefix_auditor.record_usage(u.prompt_tokens, u.cached_tokens);
             if u.cached_tokens > 0 || u.reasoning_tokens > 0 {
                 info!(
                     "tokens: {} in ({} cached) + {} out ({} reasoning) = {} (session total {})",
@@ -2619,9 +2686,12 @@ impl Agent {
                 raw_first.to_string()
             };
             let tool_name = msg.name.as_deref().unwrap_or("tool");
+            let scratch_note = extract_scratch_path(&msg.content)
+                .map(|p| format!(" — full output at {p}"))
+                .unwrap_or_else(|| " — re-run tool if needed".to_string());
             let replacement = format!(
-                "{} {} output ({} chars, {} lines) — {} — re-run tool if needed]",
-                MASK_PREFIX, tool_name, char_count, line_count, first_line
+                "{} {} output ({} chars, {} lines) — {}{}]",
+                MASK_PREFIX, tool_name, char_count, line_count, first_line, scratch_note
             );
             if replacement.len() >= msg.content.len() {
                 continue;
@@ -2641,6 +2711,7 @@ impl Agent {
             self.conversation.set_messages(rebuilt);
             self.last_prompt_tokens = None;
             self.tokens_added_since_usage = 0;
+            self.prefix_auditor.record_mutation("observations_masked");
             info!(
                 "Masked {} stale tool observation(s), saved ~{} chars",
                 masked_count, chars_saved
@@ -2755,6 +2826,11 @@ impl Agent {
         self.conversation.set_messages(rebuilt);
         self.last_prompt_tokens = None;
         self.tokens_added_since_usage = 0;
+        self.prefix_auditor.record_mutation(if enforce_min_tokens {
+            "history_compacted"
+        } else {
+            "manual_compact"
+        });
         info!(
             "Compacted conversation: summarized {} earlier messages with {}",
             older_len,
@@ -2956,7 +3032,7 @@ fn source_snapshot(root: &std::path::Path) -> Result<HashMap<std::path::PathBuf,
             if kind.is_dir() {
                 let name = entry.file_name();
                 let name = name.to_string_lossy();
-                if name == ".git" || crate::tools::is_ignored_dir(&name) { continue; }
+                if name == ".git" || name == ".cricket" || crate::tools::is_ignored_dir(&name) { continue; }
                 visit(&path, out)?;
             } else if kind.is_file() && is_verifiable_path(&path) {
                 let digest = Sha256::digest(std::fs::read(&path)?);
@@ -8071,4 +8147,25 @@ fn compact_args(args: &HashMap<String, Value>) -> String {
         .collect();
     parts.sort();
     parts.join(", ")
+}
+
+/// Extract a `.cricket/scratch/...` path embedded in an offloaded tool output.
+fn extract_scratch_path(content: &str) -> Option<&str> {
+    let idx = content.find(".cricket/scratch/")?;
+    let rest = &content[idx..];
+    let end = rest
+        .find(|c: char| c.is_whitespace() || matches!(c, '\'' | '"' | ')' | ']' | ','))
+        .unwrap_or(rest.len());
+    let path = &rest[..end];
+    if path.len() > ".cricket/scratch/".len() {
+        Some(path)
+    } else {
+        None
+    }
+}
+
+impl Drop for Agent {
+    fn drop(&mut self) {
+        self.offloader.cleanup();
+    }
 }

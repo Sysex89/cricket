@@ -9,7 +9,7 @@ use super::ast::{
     display_source_path, resolve_source_targets, ParsedFile, Symbol, SymbolKind,
     SUPPORTED_EXTENSIONS_HELP,
 };
-use super::{truncate_output, Tool};
+use super::{offload::truncate_or_offload, Tool};
 
 const DEFAULT_MAX_FILES: usize = 40;
 const DEFAULT_MAX_SYMBOLS_PER_FILE: usize = 25;
@@ -257,7 +257,7 @@ pub fn build_repo_map(
         }
     }
 
-    Ok(truncate_output(&output, MAX_MAP_OUTPUT_CHARS))
+    Ok(truncate_or_offload("repo_map", &output, MAX_MAP_OUTPUT_CHARS))
 }
 
 #[cfg(test)]

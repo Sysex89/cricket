@@ -101,6 +101,9 @@ pub struct Receipt {
     pub cached_tokens: usize,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub reasoning_tokens: usize,
+    /// KV-cache prefix bust reasons observed during this turn, if any.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cache_busts: Vec<String>,
     pub duration_ms: u64,
 }
 
@@ -125,6 +128,7 @@ impl Receipt {
             completion_tokens: 0,
             cached_tokens: 0,
             reasoning_tokens: 0,
+            cache_busts: Vec::new(),
             duration_ms: 0,
         }
     }
@@ -342,6 +346,16 @@ impl Receipt {
         );
         rows.push(row);
 
+        if !self.cache_busts.is_empty() {
+            let row = format!(
+                "  {}{} ({})",
+                pad("cache", LABEL_WIDTH),
+                plural(self.cache_busts.len(), "bust", "busts"),
+                self.cache_busts.join("; ")
+            );
+            rows.push(if color { row.dimmed().to_string() } else { row });
+        }
+
         let title = if failed { "── receipt (turn failed) " } else { "── receipt " };
         let header_fill = "─".repeat(RULE_WIDTH.saturating_sub(title.chars().count()));
         let footer = "─".repeat(RULE_WIDTH);
@@ -388,7 +402,17 @@ impl Receipt {
     }
 
     fn prompt_summary(&self) -> String {
-        if self.cached_tokens > 0 {
+        if self.cached_tokens > 0 && self.prompt_tokens > 0 {
+            let pct = ((self.cached_tokens as f64 / self.prompt_tokens as f64) * 100.0)
+                .min(100.0)
+                .round() as usize;
+            format!(
+                "{} in ({} cached, {}%)",
+                thousands(self.prompt_tokens),
+                thousands(self.cached_tokens),
+                pct
+            )
+        } else if self.cached_tokens > 0 {
             format!(
                 "{} in ({} cached)",
                 thousands(self.prompt_tokens),
@@ -806,9 +830,10 @@ mod tests {
         let compact = r.render_text(false);
         assert_eq!(
             compact,
-            "── receipt · no changes · 3 tool calls · 8,412 in (4,000 cached) / 391 out · 2.0s ──"
+            "── receipt · no changes · 3 tool calls · 8,412 in (4,000 cached, 48%) / 391 out · 2.0s ──"
         );
         let json = r.to_json();
+        assert!(json.get("cache_busts").is_none());
         assert_eq!(json["cached_tokens"], 4_000);
         assert_eq!(json["reasoning_tokens"], 150);
 
@@ -817,9 +842,14 @@ mod tests {
         let full = r.render_text(false);
         assert!(
             row(&full, "tokens", "in")
-                .contains("8,412 in (4,000 cached) / 391 out · 3 tool calls"),
+                .contains("8,412 in (4,000 cached, 48%) / 391 out · 3 tool calls"),
             "{full}"
         );
+
+        r.cache_busts = vec!["tools_changed (+mcp_foo)".to_string()];
+        let bust_full = r.render_text(false);
+        assert!(row(&bust_full, "cache", "bust").contains("1 bust (tools_changed (+mcp_foo))"), "{bust_full}");
+        assert_eq!(r.to_json()["cache_busts"][0], "tools_changed (+mcp_foo)");
 
         let mut zero = Receipt::new("mistral-small-latest");
         zero.add_usage_details(100, 20, 0, 0);

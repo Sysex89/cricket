@@ -1365,6 +1365,9 @@ fn build_openai_payload(request: &LLMRequest, stream: bool, force_token: &str) -
         // Ask compatible servers to include a final usage chunk.
         payload["stream_options"] = json!({ "include_usage": true });
     }
+    if let Some(key) = request.prompt_cache_key.as_deref() {
+        payload["prompt_cache_key"] = json!(key);
+    }
     payload
 }
 
@@ -3484,6 +3487,17 @@ mod tests {
         let u = parse_openai_usage(&plain).unwrap();
         assert_eq!(u.cached_tokens, 0);
         assert_eq!(u.reasoning_tokens, 0);
+    }
+
+    #[test]
+    fn build_openai_payload_sends_prompt_cache_key_only_when_set() {
+        let mut req = LLMRequest::default();
+        let default_payload = build_openai_payload(&req, false, "required");
+        assert!(default_payload.get("prompt_cache_key").is_none());
+
+        req.prompt_cache_key = Some("cricket-session-abc".to_string());
+        let keyed_payload = build_openai_payload(&req, false, "required");
+        assert_eq!(keyed_payload["prompt_cache_key"], "cricket-session-abc");
     }
 
     #[test]

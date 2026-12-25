@@ -8,6 +8,7 @@ use std::io::IsTerminal;
 use std::path::PathBuf;
 
 mod agent;
+mod cache_audit;
 mod config;
 mod hooks;
 mod judge;
@@ -23,6 +24,7 @@ mod security;
 mod session;
 mod skills;
 mod tools;
+mod worktree;
 
 use agent::Agent;
 use config::Config;
@@ -104,6 +106,14 @@ struct Args {
     /// Send OpenAI-style strict JSON schemas for tool definitions
     #[arg(long)]
     strict_tools: bool,
+
+    /// Optional opt-in prompt cache routing key sent to OpenAI-compatible endpoints
+    #[arg(long, value_name = "KEY")]
+    prompt_cache_key: Option<String>,
+
+    /// Run this session inside a new isolated git worktree (branch cricket/<name>)
+    #[arg(long, value_name = "NAME", num_args = 0..=1, default_missing_value = "auto")]
+    worktree: Option<String>,
 
     /// Resume a saved session by id
     #[arg(long, value_name = "SESSION_ID")]
@@ -260,11 +270,27 @@ async fn main() -> Result<()> {
     info!("Starting Cricket CLI Agent");
     debug!("Provider: {}, model: {}", args.provider, args.model);
 
-    // Build configuration. Resolve the API key first: an explicit
-    // --api-key/LLM_API_KEY wins, otherwise fall back to a `key.<provider>`
-    // (or generic `key`) file in the project root or `~/.cricket`.
-    let codebase_path = args.path.clone().unwrap_or_else(|| PathBuf::from("."));
-    let api_key = config::resolve_api_key(args.provider, args.api_key.clone(), &codebase_path);
+    // Build configuration. Resolve the API key first against the original
+    // codebase root (gitignored key.<provider> files are not in fresh worktrees).
+    let original_path = args.path.clone().unwrap_or_else(|| PathBuf::from("."));
+    let api_key = config::resolve_api_key(args.provider, args.api_key.clone(), &original_path);
+
+    let active_worktree = if let Some(ref wt_name) = args.worktree {
+        let wt = worktree::WorktreeSession::create(&original_path, Some(wt_name.as_str()))
+            .context("Failed to create isolated git worktree")?;
+        eprintln!(
+            "Using isolated worktree {} (branch {})",
+            wt.worktree_path.display(),
+            wt.branch
+        );
+        Some(wt)
+    } else {
+        None
+    };
+    let codebase_path = active_worktree
+        .as_ref()
+        .map(|wt| wt.worktree_path.clone())
+        .unwrap_or(original_path);
 
     let config = Config {
         codebase_path,
@@ -277,6 +303,7 @@ async fn main() -> Result<()> {
         temperature: args.temperature,
         timeout: args.timeout,
         strict_tools: args.strict_tools,
+        prompt_cache_key: args.prompt_cache_key.clone(),
         ..Default::default()
     };
 
@@ -307,6 +334,11 @@ async fn main() -> Result<()> {
         agent
             .enable_os_sandbox(args.sandbox_allow_network)
             .context("Failed to initialize OS sandbox")?;
+        if let Some(common_dir) = active_worktree.as_ref().and_then(|wt| wt.git_common_dir.clone()) {
+            agent
+                .add_sandbox_writable_path(common_dir)
+                .context("Failed to mount git metadata for sandboxed worktree")?;
+        }
     }
     agent.set_allow_shell(!args.no_shell);
     agent.set_judge(judge::JudgeConfig {
@@ -388,13 +420,22 @@ async fn main() -> Result<()> {
                 // Exit directly so anyhow doesn't print a second "Error:" line.
                 eprintln!("Error: {:#}", e);
                 emit_receipt(&mut agent, args.receipt);
+                drop(agent);
+                if let Some(wt) = &active_worktree {
+                    eprintln!("{}", wt.finish());
+                }
                 use std::io::Write;
                 let _ = std::io::stdout().flush();
                 std::process::exit(1);
             }
         }
         emit_receipt(&mut agent, args.receipt);
-        if agent.last_turn_unverified() {
+        let unverified = agent.last_turn_unverified();
+        drop(agent);
+        if let Some(wt) = &active_worktree {
+            eprintln!("{}", wt.finish());
+        }
+        if unverified {
             anyhow::bail!("Changes remain unverified");
         }
         return Ok(());
@@ -402,7 +443,12 @@ async fn main() -> Result<()> {
     let interactive = args.interactive || args.command.is_none();
     // Interactive mode
     if interactive {
-        run_interactive_mode(&mut agent, args.receipt).await?;
+        let res = run_interactive_mode(&mut agent, args.receipt).await;
+        drop(agent);
+        if let Some(wt) = &active_worktree {
+            eprintln!("{}", wt.finish());
+        }
+        res?;
     }
 
     Ok(())
@@ -497,6 +543,10 @@ async fn run_interactive_mode(agent: &mut Agent, receipt_format: ReceiptFormat) 
                             Ok(msg) => println!("{}", msg),
                             Err(e) => error!("Could not undo: {}", e),
                         }
+                        continue;
+                    }
+                    "cache" | "/cache" => {
+                        println!("{}", agent.cache_report());
                         continue;
                     }
                     "plan" => {
@@ -633,6 +683,7 @@ fn print_help() {
     println!("  new              - Start a fresh session");
     println!("  compact, /compact - Mask stale tool outputs and summarize older history");
     println!("  undo, /undo      - Revert file edits made in the last turn");
+    println!("  cache, /cache    - Show KV-cache prefix stability and hit rate");
     println!("  plan             - Enter read-only plan mode");
     println!("  plan off         - Leave plan mode (allow changes)");
     println!("  <command>        - Execute a command or natural language request");

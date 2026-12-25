@@ -360,6 +360,18 @@ pub fn log_judge(model: &str, duration_ms: u64, success: bool, extra: serde_json
     }
 }
 
+pub fn log_cache_check(stable: bool, extra: serde_json::Value) {
+    if !enabled() {
+        return;
+    }
+    let mut span = Span::new("cache_prefix_check", 0);
+    span.success = Some(stable);
+    span.extra = Some(extra);
+    if let Ok(line) = serde_json::to_string(&span) {
+        write_line(&line);
+    }
+}
+
 pub fn log_tokens(
     prompt_tokens: usize,
     completion_tokens: usize,

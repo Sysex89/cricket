@@ -91,7 +91,7 @@ assert os.environ.get('HOME', '').endswith('grader-home')
             proc = invoke(repo, agent, results, transcripts,
                           extra_env={"OPENAI_API_KEY": "fake-test-token"})
             self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-            payload = json.loads(next(results.glob("*.json")).read_text())
+            payload = json.loads(next(results.glob("results_*.json")).read_text())
             self.assertEqual(len(payload), 2)
             self.assertTrue(all(item["passed"] for item in payload), payload)
             self.assertEqual(len(list(transcripts.glob("*/*.log"))), 2)
@@ -128,7 +128,7 @@ print(json.dumps({'passed': 'forty-two' in output and receipt.get('status') == '
             (repo / "evals/tasks/receipt.json").write_text(json.dumps(task))
             proc = invoke(repo, agent, base / "results", base / "transcripts")
             self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-            result = json.loads(next((base / "results").glob("*.json")).read_text())[0]
+            result = json.loads(next((base / "results").glob("results_*.json")).read_text())[0]
             self.assertTrue(result["passed"], result)
             self.assertEqual(result["receipt"]["status"], "verified")
             self.assertEqual(result["receipt"]["tool_calls"], 2)
@@ -146,7 +146,7 @@ print(json.dumps({'passed': 'forty-two' in output and receipt.get('status') == '
             (repo / "evals/tasks/integrity.json").write_text(json.dumps(task))
             proc = invoke(repo, agent, base / "results", base / "transcripts")
             self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
-            result = json.loads(next((base / "results").glob("*.json")).read_text())[0]
+            result = json.loads(next((base / "results").glob("results_*.json")).read_text())[0]
             self.assertIn("protected grader", result["details"])
             self.assertFalse(result["graders"][0]["passed"])
 
@@ -248,7 +248,7 @@ fn test_parse_value_int() { assert_eq!(1, 1); }
             proc = invoke(repo, agent, results, transcripts,
                           extra_env={"OPENAI_API_KEY": "fake-test-token"})
             self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
-            payload = json.loads(next(results.glob("*.json")).read_text())
+            payload = json.loads(next(results.glob("results_*.json")).read_text())
             self.assertFalse(payload[0]["graders"][0]["passed"])
             self.assertIn("invalid grader result", payload[0]["graders"][0]["details"])
             self.assertFalse(payload[1]["graders"][0]["passed"])
@@ -274,7 +274,7 @@ raise SystemExit(9)
             results, transcripts = base / "results", base / "transcripts"
             proc = invoke(repo, failing_agent, results, transcripts)
             self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
-            result = json.loads(next(results.glob("*.json")).read_text())[0]
+            result = json.loads(next(results.glob("results_*.json")).read_text())[0]
             self.assertEqual(result["agent_exit"], 9)
             self.assertTrue(result["graders"][0]["passed"])
             self.assertFalse(result["passed"])
@@ -297,7 +297,7 @@ subprocess.Popen([sys.executable, '-c', "import time; time.sleep(1.7); open({str
             results, transcripts = base / "results", base / "transcripts"
             proc = invoke(repo, agent, results, transcripts)
             self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
-            result = json.loads(next(results.glob("*.json")).read_text())[0]
+            result = json.loads(next(results.glob("results_*.json")).read_text())[0]
             self.assertEqual(result["agent_exit"], 124)
             time.sleep(1.0)
             self.assertFalse(marker.exists(), "timed-out child process survived its agent process group")
@@ -346,7 +346,7 @@ print(json.dumps({'passed': ok, 'details': task}))
             results, transcripts = base / "results", base / "transcripts"
             proc = invoke(repo, agent, results, transcripts, extra_args=["--jobs", "2"])
             self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-            result_files = list(results.glob("*.json"))
+            result_files = list(results.glob("results_*.json"))
             self.assertEqual(len(result_files), 1)
             payload = json.loads(result_files[0].read_text())
             self.assertEqual([item["task"] for item in payload], ["alpha", "beta"])
@@ -392,7 +392,7 @@ pathlib.Path('marker-pass').write_text(str(attempt))
             results, transcripts = base / "results", base / "transcripts"
             proc = invoke(repo, agent, results, transcripts, extra_args=["--trials", "3"])
             self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
-            result_files = list(results.glob("*.json"))
+            result_files = list(results.glob("results_*.json"))
             self.assertEqual(len(result_files), 1)
             payload = json.loads(result_files[0].read_text())
             self.assertEqual([item["trial"] for item in payload], [1, 2, 3])
@@ -404,6 +404,12 @@ pathlib.Path('marker-pass').write_text(str(attempt))
             self.assertIn("2/3", proc.stderr)
             self.assertIn("0.67", proc.stderr)
             self.assertIn("1.00", proc.stderr)
+            self.assertIn("pass^3", proc.stderr)
+            self.assertIn("0.30", proc.stderr)
+            summary_files = list(results.glob("summary_*.json"))
+            self.assertEqual(len(summary_files), 1)
+            summary_payload = json.loads(summary_files[0].read_text())
+            self.assertAlmostEqual(summary_payload["mean_pass_pow_k"], (2 / 3) ** 3)
             self.assertIn("Pass rate: 66.7% (2/3)", proc.stderr)
             self.assertIn("tool calls: 6", proc.stderr)
             self.assertIn("tokens: 30 in / 15 out", proc.stderr)
@@ -425,17 +431,21 @@ pathlib.Path('marker-pass').write_text(str(attempt))
         self.assertEqual(summary_k3["tasks"]["flaky"]["total_trials"], 3)
         self.assertAlmostEqual(summary_k3["tasks"]["flaky"]["pass_at_1"], 2 / 3)
         self.assertAlmostEqual(summary_k3["tasks"]["flaky"]["pass_at_k"], 1.0)
+        self.assertAlmostEqual(summary_k3["tasks"]["flaky"]["pass_pow_k"], (2 / 3) ** 3)
         self.assertEqual(summary_k3["tasks"]["broken"]["pass_at_1"], 0.0)
         self.assertEqual(summary_k3["tasks"]["broken"]["pass_at_k"], 0.0)
+        self.assertEqual(summary_k3["tasks"]["broken"]["pass_pow_k"], 0.0)
         self.assertAlmostEqual(summary_k3["pass_rate"], 2 / 6)
         self.assertAlmostEqual(summary_k3["mean_pass_at_1"], 1 / 3)
         self.assertAlmostEqual(summary_k3["mean_pass_at_k"], 0.5)
+        self.assertAlmostEqual(summary_k3["mean_pass_pow_k"], ((2 / 3) ** 3) / 2)
         self.assertEqual(summary_k3["total_tool_calls"], 5)
         self.assertEqual(summary_k3["total_prompt_tokens"], 34)
         self.assertEqual(summary_k3["total_completion_tokens"], 13)
         self.assertEqual(summary_k3["total_duration_ms"], 250)
         table = runner.format_summary_table(summary_k3)
         self.assertIn("pass@3", table)
+        self.assertIn("pass^3", table)
         self.assertIn("flaky", table)
         self.assertIn("broken", table)
 
@@ -445,6 +455,7 @@ pathlib.Path('marker-pass').write_text(str(attempt))
         self.assertAlmostEqual(summary_n_gt_k["tasks"]["t"]["pass_at_1"], 0.25)
         self.assertAlmostEqual(summary_n_gt_k["tasks"]["t"]["pass_at_k"],
                                1.0 - math.comb(3, 2) / math.comb(4, 2))
+        self.assertAlmostEqual(summary_n_gt_k["tasks"]["t"]["pass_pow_k"], 0.25 ** 2)
 
         # When n < k, pass@k falls back to whether any trial passed.
         results_n_lt_k = [
@@ -466,6 +477,7 @@ pathlib.Path('marker-pass').write_text(str(attempt))
         self.assertEqual(empty["pass_rate"], 0.0)
         self.assertEqual(empty["mean_pass_at_1"], 0.0)
         self.assertEqual(empty["mean_pass_at_k"], 0.0)
+        self.assertEqual(empty["mean_pass_pow_k"], 0.0)
 
     def test_invalid_jobs_and_trials_rejected(self):
         with tempfile.TemporaryDirectory(prefix="cricket-eval-invalid-") as temp:

@@ -84,6 +84,9 @@ pub struct Config {
     /// Use OpenAI-style strict JSON schemas for tool definitions
     #[serde(default)]
     pub strict_tools: bool,
+    /// Optional opt-in prompt cache routing key for OpenAI-compatible servers
+    #[serde(default)]
+    pub prompt_cache_key: Option<String>,
     /// Additional headers for API requests
     pub extra_headers: Vec<(String, String)>,
 }
@@ -106,6 +109,7 @@ impl fmt::Debug for Config {
             .field("timeout", &self.timeout)
             .field("stream", &self.stream)
             .field("strict_tools", &self.strict_tools)
+            .field("prompt_cache_key", &self.prompt_cache_key)
             .field(
                 "extra_headers",
                 &self
@@ -154,6 +158,7 @@ impl Default for Config {
             timeout: 30,
             stream: false,
             strict_tools: false,
+            prompt_cache_key: None,
             extra_headers: Vec::new(),
         }
     }

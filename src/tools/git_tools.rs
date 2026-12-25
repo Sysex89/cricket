@@ -8,7 +8,7 @@ use tokio::process::Command;
 
 use crate::sandbox::{OsSandboxConfig, SharedSandbox};
 
-use super::truncate_output;
+use super::offload::truncate_or_offload;
 use super::Tool;
 
 /// Upper bound on characters of git output returned to the model.
@@ -292,7 +292,7 @@ async fn execute_git_args_with_sandbox(
         combined.push_str(&stderr_str);
     }
 
-    let combined = truncate_output(&combined, MAX_GIT_OUTPUT_CHARS);
+    let combined = truncate_or_offload("git", &combined, MAX_GIT_OUTPUT_CHARS);
 
     if exit_code != 0 {
         anyhow::bail!("Git command exited with code {}: {}", exit_code, combined);

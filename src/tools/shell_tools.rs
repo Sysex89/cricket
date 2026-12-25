@@ -9,7 +9,7 @@ use crate::sandbox::{OsSandboxConfig, SharedSandbox};
 use crate::security::{configure_child, redact};
 
 use serde_json::{json, Value};
-use super::{truncate_output, Tool};
+use super::{offload::truncate_or_offload, Tool};
 
 /// Upper bound on characters of shell output returned to the model. Shell
 /// commands can emit huge output (test runs, `cat` of a big file); without a
@@ -294,7 +294,7 @@ async fn run_command(
     }
 
     let combined = redact(&combined, None);
-    let combined = truncate_output(&combined, MAX_SHELL_OUTPUT_CHARS);
+    let combined = truncate_or_offload("bash", &combined, MAX_SHELL_OUTPUT_CHARS);
 
     if exit_code != 0 {
         Ok(ShellOutcome::Failed(format!("Command exited with code {}:\n{}", exit_code, combined)))
@@ -437,7 +437,7 @@ async fn run_smoke(
         combined.push_str(&stderr_str);
     }
     let combined = redact(&combined, None);
-    let combined = truncate_output(&combined, MAX_SHELL_OUTPUT_CHARS);
+    let combined = truncate_or_offload("smoke_run", &combined, MAX_SHELL_OUTPUT_CHARS);
     let exit_code = output.status.code().unwrap_or(-1);
 
     if exit_code == 0 {

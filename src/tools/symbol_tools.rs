@@ -10,7 +10,7 @@ use super::ast::{
     SUPPORTED_EXTENSIONS_HELP,
 };
 use super::file_tools::line_hash;
-use super::{truncate_output, Tool};
+use super::{offload::truncate_or_offload, Tool};
 
 const DEFAULT_MAX_RESULTS: usize = 20;
 const MAX_INLINE_BODIES: usize = 3;
@@ -322,7 +322,7 @@ fn find_definitions(query: &str, path: &str, max_results: usize) -> Result<Strin
         output.push_str("\n(Note: directory scan reached file limit; narrow 'path' for full coverage)");
     }
 
-    Ok(truncate_output(&output, MAX_SYMBOL_OUTPUT_CHARS))
+    Ok(truncate_or_offload("find_symbol", &output, MAX_SYMBOL_OUTPUT_CHARS))
 }
 
 fn find_references(query: &str, path: &str, max_results: usize) -> Result<String> {
@@ -433,7 +433,7 @@ fn find_references(query: &str, path: &str, max_results: usize) -> Result<String
         output.push_str("\n(Note: directory scan reached file limit; narrow 'path' for full coverage)");
     }
 
-    Ok(truncate_output(&output, MAX_SYMBOL_OUTPUT_CHARS))
+    Ok(truncate_or_offload("find_symbol", &output, MAX_SYMBOL_OUTPUT_CHARS))
 }
 
 #[cfg(test)]
