@@ -17,6 +17,7 @@ mod config;
 mod hooks;
 mod judge;
 mod llm;
+mod local;
 mod mcp;
 mod obs;
 mod permissions;
@@ -36,6 +37,7 @@ use commands::{
     AuthAction, LocalTarget, ModelAction, PlanAction, ReplInput, SetupAction, SlashCommand,
 };
 use config::{Config, UserConfig};
+pub(crate) use config::Provider;
 use receipt::ReceiptFormat;
 
 /// Cricket - A CLI coding agent for codebase operations
@@ -121,6 +123,10 @@ struct Args {
     /// Optional opt-in prompt cache routing key sent to OpenAI-compatible endpoints
     #[arg(long, value_name = "KEY")]
     prompt_cache_key: Option<String>,
+
+    /// Context window size for local providers (e.g. Ollama `num_ctx`; default: 16384 for Ollama)
+    #[arg(long, value_name = "TOKENS", env = "CRICKET_NUM_CTX")]
+    num_ctx: Option<usize>,
 
     /// Run this session inside a new isolated git worktree (branch cricket/<name>)
     #[arg(long, value_name = "NAME", num_args = 0..=1, default_missing_value = "auto")]
@@ -241,9 +247,9 @@ enum CliCommand {
     },
     /// Probe local Ollama and llama.cpp (llama-server) runtimes
     Local {
-        /// Runtime target to probe [default: status]
-        #[arg(value_enum, default_value = "status")]
-        target: LocalCliTarget,
+        /// Runtime target to probe (omit for interactive wizard, or pass status|ollama|llamacpp)
+        #[arg(value_enum)]
+        target: Option<LocalCliTarget>,
     },
 }
 
@@ -270,46 +276,17 @@ enum AuthCliAction {
 enum LocalCliTarget {
     Status,
     Ollama,
+    #[value(alias = "llama.cpp", alias = "llama-cpp", alias = "llama-server")]
     Llamacpp,
 }
 
-impl From<LocalCliTarget> for LocalTarget {
-    fn from(t: LocalCliTarget) -> Self {
+impl From<Option<LocalCliTarget>> for LocalTarget {
+    fn from(t: Option<LocalCliTarget>) -> Self {
         match t {
-            LocalCliTarget::Status => LocalTarget::Status,
-            LocalCliTarget::Ollama => LocalTarget::Ollama,
-            LocalCliTarget::Llamacpp => LocalTarget::Llamacpp,
-        }
-    }
-}
-
-#[derive(
-    Copy,
-    Clone,
-    PartialEq,
-    Eq,
-    PartialOrd,
-    Ord,
-    ValueEnum,
-    Debug,
-    serde::Serialize,
-    serde::Deserialize,
-)]
-pub(crate) enum Provider {
-    /// Mistral AI API
-    Mistral,
-    /// OpenAI-compatible API
-    Openai,
-    /// Local Ollama instance
-    Ollama,
-}
-
-impl std::fmt::Display for Provider {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Provider::Mistral => write!(f, "mistral"),
-            Provider::Openai => write!(f, "openai"),
-            Provider::Ollama => write!(f, "ollama"),
+            None => LocalTarget::Wizard,
+            Some(LocalCliTarget::Status) => LocalTarget::Status,
+            Some(LocalCliTarget::Ollama) => LocalTarget::Ollama,
+            Some(LocalCliTarget::Llamacpp) => LocalTarget::Llamacpp,
         }
     }
 }
@@ -370,11 +347,11 @@ fn resolve_effective_settings(args: &Args, user_cfg: &UserConfig) -> Result<Effe
         .clone()
         .or_else(|| user_cfg.api_url.clone())
         .or_else(|| {
-            // If `config.toml` selected `openrouter` or `llamacpp` and CLI did
-            // not override `--provider`, populate its canonical endpoint.
+            // If `config.toml` selected `openrouter` and CLI did not override
+            // `--provider`, populate its canonical OpenRouter endpoint.
             if args.provider.is_none() {
                 match config_catalog_provider {
-                    Some(cp @ (CatalogProvider::OpenRouter | CatalogProvider::Llamacpp)) => {
+                    Some(cp @ CatalogProvider::OpenRouter) => {
                         Some(cp.default_api_url().to_string())
                     }
                     _ => None,
@@ -398,10 +375,22 @@ fn resolve_effective_settings(args: &Args, user_cfg: &UserConfig) -> Result<Effe
         .clone()
         .or_else(|| user_cfg.light_model.clone());
 
-    let pinned_compact_threshold = args.compact_threshold.or(user_cfg.compact_threshold);
-    let default_compact_threshold = preset.map(|p| p.compact_threshold);
+    let num_ctx = args
+        .num_ctx
+        .or(user_cfg.num_ctx)
+        .or_else(|| preset.and_then(|p| p.num_ctx))
+        .or_else(|| {
+            (provider == Provider::Ollama).then_some(llm::providers::DEFAULT_OLLAMA_NUM_CTX)
+        });
 
-    let num_ctx = user_cfg.num_ctx.or_else(|| preset.and_then(|p| p.num_ctx));
+    let pinned_compact_threshold = args.compact_threshold.or(user_cfg.compact_threshold);
+    let default_compact_threshold = preset.map(|p| p.compact_threshold).or_else(|| {
+        (provider == Provider::Ollama).then(|| {
+            local::compact_threshold_for_n_ctx(
+                num_ctx.unwrap_or(llm::providers::DEFAULT_OLLAMA_NUM_CTX),
+            )
+        })
+    });
 
     let receipt = match args.receipt {
         Some(fmt) => fmt,
@@ -627,6 +616,20 @@ async fn main() -> Result<()> {
         return Ok(());
     }
 
+    // Best-effort local runtime metadata inspection (Ollama `/api/show` and
+    // `llama-server` `/props`) for auto-scaling unpinned `compact_threshold`
+    // and surfacing actionable tool/context/--jinja warnings.
+    if matches!(config.provider, Provider::Ollama | Provider::Llamacpp) {
+        let local_warnings = agent.sync_local_runtime_metadata().await;
+        let show_stderr = args.command.is_none() && std::io::stderr().is_terminal();
+        for w in local_warnings {
+            warn!("{w}");
+            if show_stderr {
+                eprintln!("Warning: {w}");
+            }
+        }
+    }
+
     // Resume a session if requested (explicit id wins over --continue).
     let resume_id = args.resume.clone().or_else(|| {
         if args.continue_last {
@@ -737,13 +740,14 @@ async fn handle_cli_subcommand(
             Ok(())
         }
         CliCommand::Local { target } => {
+            let local_target: LocalTarget = (*target).into();
             let ollama_base = if effective.provider == Provider::Ollama {
                 effective
                     .api_url
                     .as_deref()
-                    .unwrap_or("http://127.0.0.1:11434")
+                    .unwrap_or(local::DEFAULT_OLLAMA_BASE_URL)
             } else {
-                "http://127.0.0.1:11434"
+                local::DEFAULT_OLLAMA_BASE_URL
             };
             let llamacpp_base = if CatalogProvider::from_config(
                 effective.provider,
@@ -753,13 +757,59 @@ async fn handle_cli_subcommand(
                 effective
                     .api_url
                     .as_deref()
-                    .unwrap_or("http://127.0.0.1:8080")
+                    .unwrap_or(local::DEFAULT_LLAMACPP_BASE_URL)
             } else {
-                "http://127.0.0.1:8080"
+                local::DEFAULT_LLAMACPP_BASE_URL
             };
-            let report =
-                commands::handle_local_action((*target).into(), ollama_base, llamacpp_base).await;
-            println!("{report}");
+            let requested_num_ctx = effective
+                .num_ctx
+                .unwrap_or(llm::providers::DEFAULT_OLLAMA_NUM_CTX);
+            let outcome = commands::probe_local_target(
+                local_target,
+                ollama_base,
+                llamacpp_base,
+                requested_num_ctx,
+            )
+            .await;
+            println!("{}", outcome.report);
+
+            if local_target != LocalTarget::Status
+                && std::io::stdin().is_terminal()
+                && std::io::stdout().is_terminal()
+            {
+                let choices = local::build_local_choices(
+                    outcome.ollama.as_ref(),
+                    outcome.llamacpp.as_ref(),
+                    requested_num_ctx,
+                );
+                if let Some(selection) = local::prompt_local_selection(&choices)? {
+                    for w in &selection.warnings {
+                        println!("Warning: {w}");
+                    }
+                    if selection.persist_to_config {
+                        let path = local::persist_local_selection(&selection)?;
+                        println!(
+                            "Saved local default ({} / {}) to {} (0o600).",
+                            selection.target.catalog_provider.as_str(),
+                            selection.target.model,
+                            path.display()
+                        );
+                    }
+                    if let Some(ref url) = selection.target.api_url {
+                        println!(
+                            "Start Cricket with: cricket --provider {} --api-url {} --model {}",
+                            selection.target.provider,
+                            config::redact_url_for_debug(url),
+                            selection.target.model
+                        );
+                    } else {
+                        println!(
+                            "Start Cricket with: cricket --provider {} --model {}",
+                            selection.target.provider, selection.target.model
+                        );
+                    }
+                }
+            }
             Ok(())
         }
     }
@@ -1149,9 +1199,9 @@ async fn handle_slash_command(
                     .config()
                     .api_url
                     .as_deref()
-                    .unwrap_or("http://127.0.0.1:11434")
+                    .unwrap_or(local::DEFAULT_OLLAMA_BASE_URL)
             } else {
-                "http://127.0.0.1:11434"
+                local::DEFAULT_OLLAMA_BASE_URL
             };
             let llamacpp_base = if CatalogProvider::from_config(
                 agent.config().provider,
@@ -1162,12 +1212,54 @@ async fn handle_slash_command(
                     .config()
                     .api_url
                     .as_deref()
-                    .unwrap_or("http://127.0.0.1:8080")
+                    .unwrap_or(local::DEFAULT_LLAMACPP_BASE_URL)
             } else {
-                "http://127.0.0.1:8080"
+                local::DEFAULT_LLAMACPP_BASE_URL
             };
-            let report = commands::handle_local_action(target, ollama_base, llamacpp_base).await;
-            println!("{report}");
+            let requested_num_ctx = agent
+                .config()
+                .num_ctx
+                .unwrap_or(llm::providers::DEFAULT_OLLAMA_NUM_CTX);
+            let outcome =
+                commands::probe_local_target(target, ollama_base, llamacpp_base, requested_num_ctx)
+                    .await;
+            println!("{}", outcome.report);
+
+            if target != LocalTarget::Status && std::io::stdin().is_terminal() && stdout_is_tty {
+                let choices = local::build_local_choices(
+                    outcome.ollama.as_ref(),
+                    outcome.llamacpp.as_ref(),
+                    requested_num_ctx,
+                );
+                match local::prompt_local_selection(&choices) {
+                    Ok(Some(selection)) => {
+                        let persist = selection.persist_to_config;
+                        let selection_for_save = selection.clone();
+                        match agent
+                            .switch_model(selection.target, original_root, explicit_api_key)
+                            .await
+                        {
+                            Ok(msg) => {
+                                println!("{msg}");
+                                if persist {
+                                    match local::persist_local_selection(&selection_for_save) {
+                                        Ok(path) => println!(
+                                            "Saved local default to {} (0o600).",
+                                            path.display()
+                                        ),
+                                        Err(e) => {
+                                            error!("Could not save config.toml: {:#}", e)
+                                        }
+                                    }
+                                }
+                            }
+                            Err(e) => error!("Could not switch to local model: {:#}", e),
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(e) => error!("Local selection cancelled: {:#}", e),
+                }
+            }
         }
         SlashCommand::Setup(action) => match action {
             SetupAction::Show => {
@@ -1532,24 +1624,46 @@ mod tests {
         let local_default = Args::try_parse_from(["cricket", "local"]).unwrap();
         assert_eq!(
             local_default.subcommand,
+            Some(CliCommand::Local { target: None })
+        );
+        let local_status = Args::try_parse_from(["cricket", "local", "status"]).unwrap();
+        assert_eq!(
+            local_status.subcommand,
             Some(CliCommand::Local {
-                target: LocalCliTarget::Status
+                target: Some(LocalCliTarget::Status)
             })
         );
         let local_ollama = Args::try_parse_from(["cricket", "local", "ollama"]).unwrap();
         assert_eq!(
             local_ollama.subcommand,
             Some(CliCommand::Local {
-                target: LocalCliTarget::Ollama
+                target: Some(LocalCliTarget::Ollama)
             })
         );
         let local_llama = Args::try_parse_from(["cricket", "local", "llamacpp"]).unwrap();
         assert_eq!(
             local_llama.subcommand,
             Some(CliCommand::Local {
-                target: LocalCliTarget::Llamacpp
+                target: Some(LocalCliTarget::Llamacpp)
             })
         );
+        let local_llama_alias =
+            Args::try_parse_from(["cricket", "local", "llama-server"]).unwrap();
+        assert_eq!(
+            local_llama_alias.subcommand,
+            Some(CliCommand::Local {
+                target: Some(LocalCliTarget::Llamacpp)
+            })
+        );
+
+        // Dedicated Provider::Llamacpp CLI aliases and --num-ctx flag
+        for alias in ["llamacpp", "llama.cpp", "llama-cpp", "llama-server"] {
+            let parsed =
+                Args::try_parse_from(["cricket", "--provider", alias, "--num-ctx", "32768"])
+                    .unwrap();
+            assert_eq!(parsed.provider, Some(Provider::Llamacpp), "alias {alias}");
+            assert_eq!(parsed.num_ctx, Some(32_768));
+        }
     }
 
     #[test]
@@ -1604,5 +1718,62 @@ mod tests {
         assert_eq!(eff2.max_tokens, 2048);
         assert_eq!(eff2.pinned_compact_threshold, Some(9000));
         assert_eq!(eff2.receipt, ReceiptFormat::Json);
+    }
+
+    #[test]
+    fn num_ctx_precedence_and_llamacpp_provider_resolution() {
+        // 1. Ollama defaults to 16384 when neither CLI, env, config.toml, nor preset specifies it.
+        let args_custom_ollama = Args::try_parse_from([
+            "cricket",
+            "--provider",
+            "ollama",
+            "--model",
+            "custom-local:latest",
+        ])
+        .unwrap();
+        let eff_default =
+            resolve_effective_settings(&args_custom_ollama, &UserConfig::default()).unwrap();
+        assert_eq!(eff_default.provider, Provider::Ollama);
+        assert_eq!(eff_default.num_ctx, Some(16_384));
+        assert_eq!(eff_default.default_compact_threshold, Some(4_096));
+
+        // 2. Catalog preset num_ctx (32768 for devstral:24b) overrides generic 16384 default.
+        let args_preset = Args::try_parse_from([
+            "cricket",
+            "--provider",
+            "ollama",
+            "--model",
+            "devstral:24b",
+        ])
+        .unwrap();
+        let eff_preset = resolve_effective_settings(&args_preset, &UserConfig::default()).unwrap();
+        assert_eq!(eff_preset.num_ctx, Some(32_768));
+
+        // 3. config.toml num_ctx beats catalog preset.
+        let cfg_with_ctx = UserConfig {
+            provider: Some("ollama".to_string()),
+            model: Some("devstral:24b".to_string()),
+            num_ctx: Some(24_576),
+            ..Default::default()
+        };
+        let args_bare = Args::try_parse_from(["cricket"]).unwrap();
+        let eff_cfg = resolve_effective_settings(&args_bare, &cfg_with_ctx).unwrap();
+        assert_eq!(eff_cfg.num_ctx, Some(24_576));
+
+        // 4. CLI --num-ctx beats config.toml.
+        let args_cli = Args::try_parse_from(["cricket", "--num-ctx", "65536"]).unwrap();
+        let eff_cli = resolve_effective_settings(&args_cli, &cfg_with_ctx).unwrap();
+        assert_eq!(eff_cli.num_ctx, Some(65_536));
+
+        // 5. config.toml provider = "llama-server" resolves directly to Provider::Llamacpp.
+        let llama_cfg = UserConfig {
+            provider: Some("llama-server".to_string()),
+            model: Some("qwen3-8b".to_string()),
+            ..Default::default()
+        };
+        let eff_llama = resolve_effective_settings(&args_bare, &llama_cfg).unwrap();
+        assert_eq!(eff_llama.provider, Provider::Llamacpp);
+        assert_eq!(eff_llama.api_url, None);
+        assert_eq!(eff_llama.num_ctx, Some(16_384));
     }
 }

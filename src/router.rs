@@ -85,5 +85,13 @@ mod tests {
         let r = ModelRouter::new(Provider::Openai, "gpt-4o-mini".to_string(), None);
         // No small default for OpenAI, so light reuses the main model.
         assert_eq!(r.model_for(TaskKind::Light), "gpt-4o-mini");
+
+        let local = ModelRouter::new(
+            Provider::Llamacpp,
+            "qwen2.5-coder-7b-instruct".to_string(),
+            None,
+        );
+        assert_eq!(local.model_for(TaskKind::Reasoning), "qwen2.5-coder-7b-instruct");
+        assert_eq!(local.model_for(TaskKind::Light), "qwen2.5-coder-7b-instruct");
     }
 }

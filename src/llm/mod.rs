@@ -151,7 +151,7 @@ impl Message {
 }
 
 /// How the model should decide whether to call a tool.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ToolChoice {
     /// Model decides freely (the usual case).
     Auto,
@@ -161,6 +161,9 @@ pub enum ToolChoice {
     /// Model must not call any tool.
     #[allow(dead_code)]
     None,
+    /// Model must call a specific named tool.
+    #[allow(dead_code)]
+    Tool(String),
 }
 
 impl Default for ToolChoice {

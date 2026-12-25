@@ -483,6 +483,52 @@ impl Agent {
         self.compact_threshold
     }
 
+    /// Best-effort live inspection of local Ollama (`/api/show`) or `llama-server`
+    /// (`/props`) metadata to auto-scale `compact_threshold` (when not explicitly
+    /// pinned by the user) and return actionable capability/context warnings.
+    pub async fn sync_local_runtime_metadata(&mut self) -> Vec<String> {
+        let mut warnings = Vec::new();
+        match self.config.provider {
+            crate::Provider::Ollama => {
+                let requested_num_ctx = self
+                    .config
+                    .num_ctx
+                    .filter(|&n| n > 0)
+                    .unwrap_or(crate::llm::providers::DEFAULT_OLLAMA_NUM_CTX);
+                if self.config.num_ctx.is_none() {
+                    self.config.num_ctx = Some(requested_num_ctx);
+                }
+                let base_url = self.config.get_api_url();
+                let info = crate::local::inspect_ollama_model(&base_url, &self.config.model, 2)
+                    .await
+                    .ok();
+                let effective_ctx =
+                    crate::local::effective_ollama_ctx(requested_num_ctx, info.as_ref());
+                self.apply_default_compact_threshold(
+                    crate::local::compact_threshold_for_n_ctx(effective_ctx),
+                );
+                if let Some(ref info) = info {
+                    warnings.extend(crate::local::ollama_model_warnings(info, requested_num_ctx));
+                }
+            }
+            crate::Provider::Llamacpp => {
+                let base_url = self.config.get_api_url();
+                let probe = crate::local::probe_llamacpp(&base_url).await;
+                if let Some(n_ctx) = probe.n_ctx {
+                    if self.config.num_ctx.is_none() {
+                        self.config.num_ctx = Some(n_ctx);
+                    }
+                    self.apply_default_compact_threshold(
+                        crate::local::compact_threshold_for_n_ctx(n_ctx),
+                    );
+                }
+                warnings.extend(probe.warnings);
+            }
+            crate::Provider::Mistral | crate::Provider::Openai => {}
+        }
+        warnings
+    }
+
     /// Current main/light model router.
     pub fn router(&self) -> &ModelRouter {
         &self.router
@@ -574,7 +620,10 @@ impl Agent {
         next_cfg.model = target.model.clone();
         next_cfg.api_url = target.api_url.clone();
         next_cfg.light_model = target.light_model.clone();
-        next_cfg.num_ctx = target.num_ctx.or(next_cfg.num_ctx);
+        next_cfg.num_ctx = target.num_ctx.or(next_cfg.num_ctx).or_else(|| {
+            (target.provider == crate::Provider::Ollama)
+                .then_some(crate::llm::providers::DEFAULT_OLLAMA_NUM_CTX)
+        });
 
         if provider_changed {
             next_cfg.api_key = crate::config::resolve_api_key_for_endpoint(
@@ -599,6 +648,53 @@ impl Agent {
         if let Some(threshold) = target.compact_threshold {
             self.apply_default_compact_threshold(threshold);
         }
+
+        // Best-effort live inspection for local providers (auto-scales unpinned
+        // compact_threshold from real slot n_ctx / effective num_ctx and surfaces
+        // missing tool-calling or --jinja warnings).
+        let local_warnings = match self.config.provider {
+            crate::Provider::Llamacpp => {
+                let probe = crate::local::probe_llamacpp(&self.config.get_api_url()).await;
+                if let Some(n_ctx) = probe.n_ctx {
+                    self.config.num_ctx = Some(n_ctx);
+                    self.apply_default_compact_threshold(
+                        crate::local::compact_threshold_for_n_ctx(n_ctx),
+                    );
+                }
+                probe.warnings
+            }
+            crate::Provider::Ollama => {
+                let requested = self
+                    .config
+                    .num_ctx
+                    .filter(|&n| n > 0)
+                    .unwrap_or(crate::llm::providers::DEFAULT_OLLAMA_NUM_CTX);
+                if let Ok(info) = crate::local::inspect_ollama_model(
+                    &self.config.get_api_url(),
+                    &self.config.model,
+                    2,
+                )
+                .await
+                {
+                    let eff_ctx = crate::local::effective_ollama_ctx(requested, Some(&info));
+                    if target.compact_threshold.is_none() || eff_ctx < requested {
+                        self.apply_default_compact_threshold(
+                            crate::local::compact_threshold_for_n_ctx(eff_ctx),
+                        );
+                    }
+                    crate::local::ollama_model_warnings(&info, requested)
+                } else {
+                    if target.compact_threshold.is_none() {
+                        self.apply_default_compact_threshold(
+                            crate::local::compact_threshold_for_n_ctx(requested),
+                        );
+                    }
+                    Vec::new()
+                }
+            }
+            crate::Provider::Mistral | crate::Provider::Openai => Vec::new(),
+        };
+
         self.session.model = self.config.model.clone();
         self.refresh_offloader();
 
@@ -614,8 +710,15 @@ impl Agent {
         if let Some(nc) = self.config.num_ctx {
             summary.push_str(&format!(" | num_ctx: {nc}"));
         }
-        if self.config.provider != crate::Provider::Ollama && self.config.api_key.is_none() {
+        if !matches!(
+            self.config.provider,
+            crate::Provider::Ollama | crate::Provider::Llamacpp
+        ) && self.config.api_key.is_none()
+        {
             summary.push_str("\nWarning: no API key resolved for this provider (see /auth status).");
+        }
+        for warning in local_warnings {
+            summary.push_str(&format!("\nWarning: {warning}"));
         }
         Ok(summary)
     }
@@ -8328,6 +8431,112 @@ for line in sys.stdin:
         assert!(perms.contains("bash(cargo test:*)"));
         assert!(perms.contains("bash(rm -rf*)"));
         assert!(perms.contains("on (--confine)"));
+    }
+
+    #[tokio::test]
+    async fn sync_local_runtime_metadata_auto_scales_unpinned_threshold_and_respects_pin() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. llama-server with n_ctx = 32768 and jinja = false
+        let llama_server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/health"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "status": "ok"
+            })))
+            .mount(&llama_server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/props"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "default_generation_settings": { "n_ctx": 32768 },
+                "model_path": "/models/qwen2.5-coder-7b.gguf",
+                "jinja": false
+            })))
+            .mount(&llama_server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data": [{ "id": "qwen2.5-coder-7b.gguf" }]
+            })))
+            .mount(&llama_server)
+            .await;
+
+        let cfg = Config {
+            codebase_path: dir.path().to_path_buf(),
+            provider: crate::Provider::Llamacpp,
+            model: "qwen2.5-coder-7b.gguf".to_string(),
+            api_url: Some(llama_server.uri()),
+            ..Default::default()
+        };
+        let provider = Arc::new(MockProvider {
+            responses: Mutex::new(VecDeque::new()),
+            seen: Mutex::new(Vec::new()),
+        });
+        let mut agent = Agent::new(cfg.clone(), provider.clone()).unwrap();
+        let warnings = agent.sync_local_runtime_metadata().await;
+        assert_eq!(agent.config().num_ctx, Some(32_768));
+        assert_eq!(agent.compact_threshold(), 8_192);
+        assert!(
+            warnings.iter().any(|w| w.contains("--jinja --ctx-size 32768")),
+            "expected --jinja warning, got {warnings:?}"
+        );
+
+        // When user explicitly pinned compact_threshold, sync_local_runtime_metadata must preserve it.
+        let mut pinned_agent = Agent::new(cfg, provider.clone()).unwrap();
+        pinned_agent.set_compact_threshold(12_345);
+        let _ = pinned_agent.sync_local_runtime_metadata().await;
+        assert_eq!(pinned_agent.compact_threshold(), 12_345);
+
+        // 2. Ollama model lacking tools and capped at 8192 context
+        let ollama_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/show"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "capabilities": ["completion"],
+                "template": "{{ .Prompt }}",
+                "model_info": { "llama.context_length": 8192 }
+            })))
+            .mount(&ollama_server)
+            .await;
+
+        let ollama_cfg = Config {
+            codebase_path: dir.path().to_path_buf(),
+            provider: crate::Provider::Ollama,
+            model: "tiny:1b".to_string(),
+            api_url: Some(format!("{}/api/chat", ollama_server.uri())),
+            num_ctx: Some(16_384),
+            ..Default::default()
+        };
+        let mut ollama_agent = Agent::new(ollama_cfg, provider).unwrap();
+        let ollama_warnings = ollama_agent.sync_local_runtime_metadata().await;
+        assert_eq!(ollama_agent.compact_threshold(), 4_000);
+        assert!(ollama_warnings.iter().any(|w| w.contains("tool-calling")));
+        assert!(ollama_warnings.iter().any(|w| w.contains("--num-ctx 8192")));
+
+        // 3. Hot-swap via switch_model to Provider::Llamacpp auto-scales from live /props
+        let target = crate::catalog::ModelTarget {
+            provider: crate::Provider::Llamacpp,
+            catalog_provider: crate::catalog::CatalogProvider::Llamacpp,
+            model: "qwen2.5-coder-7b.gguf".to_string(),
+            api_url: Some(llama_server.uri()),
+            light_model: None,
+            compact_threshold: None,
+            num_ctx: None,
+            preset: None,
+        };
+        let summary = ollama_agent
+            .switch_model(target, dir.path(), None)
+            .await
+            .unwrap();
+        assert_eq!(ollama_agent.config().provider, crate::Provider::Llamacpp);
+        assert_eq!(ollama_agent.config().num_ctx, Some(32_768));
+        assert_eq!(ollama_agent.compact_threshold(), 8_192);
+        assert!(summary.contains("--jinja"), "expected --jinja warning in summary: {summary}");
     }
 }
 

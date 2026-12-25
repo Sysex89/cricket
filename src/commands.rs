@@ -6,8 +6,9 @@ use std::fmt::Write as _;
 use std::path::Path;
 
 use crate::auth::{self, AuthStore};
-use crate::catalog::{self, CatalogProvider};
+use crate::catalog::CatalogProvider;
 use crate::config::{self, UserConfig};
+use crate::local;
 use crate::Provider;
 
 /// Metadata for an interactive `/` command (also powers `/help`, typo
@@ -163,6 +164,9 @@ pub enum AuthAction {
 /// Sub-action for `/local` and `cricket local`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LocalTarget {
+    /// Bare `/local` or `cricket local`: concurrent probe + interactive wizard on TTY.
+    Wizard,
+    /// Explicit `status`: concurrent probe status report only (never prompts).
     Status,
     Ollama,
     Llamacpp,
@@ -401,7 +405,8 @@ fn parse_auth_args(raw_args: &str) -> ReplInput {
 
 fn parse_local_args(raw_args: &str) -> ReplInput {
     match raw_args.to_ascii_lowercase().as_str() {
-        "" | "status" => ReplInput::Command(SlashCommand::Local(LocalTarget::Status)),
+        "" => ReplInput::Command(SlashCommand::Local(LocalTarget::Wizard)),
+        "status" => ReplInput::Command(SlashCommand::Local(LocalTarget::Status)),
         "ollama" => ReplInput::Command(SlashCommand::Local(LocalTarget::Ollama)),
         "llamacpp" | "llama.cpp" | "llama-cpp" | "llama-server" => {
             ReplInput::Command(SlashCommand::Local(LocalTarget::Llamacpp))
@@ -690,113 +695,50 @@ where
     out
 }
 
+/// Result of probing local Ollama and/or `llama-server` runtimes for
+/// `cricket local` or `/local`.
+pub struct LocalProbeOutcome {
+    pub report: String,
+    pub ollama: Option<local::OllamaProbe>,
+    pub llamacpp: Option<local::LlamacppProbe>,
+}
+
 /// Probe local Ollama and/or `llama-server` instances (for `cricket local` and `/local`).
-pub async fn handle_local_action(
+pub async fn probe_local_target(
     target: LocalTarget,
     ollama_base: &str,
     llamacpp_base: &str,
-) -> String {
+    requested_num_ctx: usize,
+) -> LocalProbeOutcome {
     match target {
-        LocalTarget::Ollama => format_ollama_probe(&catalog::probe_ollama(ollama_base).await),
+        LocalTarget::Ollama => {
+            let ollama = local::probe_ollama(ollama_base).await;
+            let report = local::format_ollama_probe(&ollama, requested_num_ctx);
+            LocalProbeOutcome {
+                report,
+                ollama: Some(ollama),
+                llamacpp: None,
+            }
+        }
         LocalTarget::Llamacpp => {
-            format_llamacpp_probe(&catalog::probe_llamacpp(llamacpp_base).await)
+            let llamacpp = local::probe_llamacpp(llamacpp_base).await;
+            let report = local::format_llamacpp_probe(&llamacpp);
+            LocalProbeOutcome {
+                report,
+                ollama: None,
+                llamacpp: Some(llamacpp),
+            }
         }
-        LocalTarget::Status => {
-            let (ollama, llama) = tokio::join!(
-                catalog::probe_ollama(ollama_base),
-                catalog::probe_llamacpp(llamacpp_base)
-            );
-            format!(
-                "{}\n\n{}",
-                format_ollama_probe(&ollama),
-                format_llamacpp_probe(&llama)
-            )
+        LocalTarget::Wizard | LocalTarget::Status => {
+            let discovery = local::probe_all_local(ollama_base, llamacpp_base).await;
+            let report = local::format_local_status(&discovery, requested_num_ctx);
+            LocalProbeOutcome {
+                report,
+                ollama: Some(discovery.ollama),
+                llamacpp: Some(discovery.llamacpp),
+            }
         }
     }
-}
-
-fn format_ollama_probe(probe: &catalog::OllamaProbe) -> String {
-    let mut out = String::new();
-    if probe.reachable {
-        let _ = writeln!(out, "Ollama: reachable ({})", probe.endpoint);
-        if probe.models.is_empty() {
-            out.push_str("  Installed models: none (pull one with `ollama pull qwen2.5-coder:7b`)\n");
-        } else {
-            let _ = writeln!(out, "  Installed models ({}):", probe.models.len());
-            for m in probe.models.iter().take(15) {
-                if let Some(bytes) = m.size_bytes {
-                    let _ = writeln!(
-                        out,
-                        "    - {} ({:.1} GB)",
-                        m.id,
-                        bytes as f64 / 1_000_000_000.0
-                    );
-                } else {
-                    let _ = writeln!(out, "    - {}", m.id);
-                }
-            }
-            if let Some(first) = probe.models.first() {
-                let _ = write!(
-                    out,
-                    "  Use now: /model ollama:{}  or  cricket --provider ollama --model {}",
-                    first.id, first.id
-                );
-            }
-        }
-    } else {
-        let _ = writeln!(out, "Ollama: not reachable ({})", probe.endpoint);
-        if let Some(ref err) = probe.error {
-            log::debug!("Ollama probe error: {err}");
-        }
-        out.push_str("  Start with `ollama serve` and pull a coding model (e.g. `ollama pull qwen2.5-coder:7b`).");
-    }
-    out.trim_end().to_string()
-}
-
-fn format_llamacpp_probe(probe: &catalog::LlamacppProbe) -> String {
-    let mut out = String::new();
-    if probe.reachable {
-        let health = probe.health.as_deref().unwrap_or("ok");
-        let _ = writeln!(
-            out,
-            "llama.cpp (llama-server): reachable ({}, health: {})",
-            probe.endpoint, health
-        );
-        if let Some(n_ctx) = probe.n_ctx {
-            let _ = writeln!(
-                out,
-                "  Context window (n_ctx): {} tokens (recommended compact threshold: {})",
-                n_ctx,
-                catalog::auto_compact_threshold(n_ctx)
-            );
-        }
-        if probe.models.is_empty() {
-            out.push_str("  Active models: none reported via /v1/models\n");
-        } else {
-            let _ = writeln!(out, "  Active models ({}):", probe.models.len());
-            for m in probe.models.iter().take(10) {
-                let _ = writeln!(out, "    - {}", m.id);
-            }
-            if let Some(first) = probe.models.first() {
-                let _ = write!(
-                    out,
-                    "  Use now: /model llamacpp:{}  or  cricket --provider openai --api-url {}/v1/chat/completions --model {}",
-                    first.id, probe.endpoint, first.id
-                );
-            }
-        }
-    } else {
-        let _ = writeln!(
-            out,
-            "llama.cpp (llama-server): not reachable ({})",
-            probe.endpoint
-        );
-        if let Some(ref err) = probe.error {
-            log::debug!("llama.cpp probe error: {err}");
-        }
-        out.push_str("  Start with `llama-server -m <model.gguf> --jinja --ctx-size 16384 --port 8080`.");
-    }
-    out.trim_end().to_string()
 }
 
 /// Render `/setup` summary showing active settings, `config.toml` path, and
@@ -832,7 +774,7 @@ pub fn format_setup_summary(
     let _ = writeln!(
         out,
         "  API key:           {}",
-        if cfg.provider == Provider::Ollama {
+        if matches!(cfg.provider, Provider::Ollama | Provider::Llamacpp) {
             "not required (local)".to_string()
         } else if cfg.api_key.is_some() {
             format!("configured ({key_source})")
@@ -967,6 +909,10 @@ mod tests {
         );
         assert_eq!(
             parse_repl_input("/local"),
+            ReplInput::Command(SlashCommand::Local(LocalTarget::Wizard))
+        );
+        assert_eq!(
+            parse_repl_input("/local status"),
             ReplInput::Command(SlashCommand::Local(LocalTarget::Status))
         );
         assert_eq!(

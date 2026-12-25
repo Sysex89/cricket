@@ -14,9 +14,9 @@ use crate::Provider;
 
 /// Provider family in the curated model catalog.
 ///
-/// OpenRouter and `llama.cpp` currently route through the OpenAI-compatible
-/// transport (`Provider::Openai`) with their canonical base URLs until Phase 2/3
-/// adds dedicated auth and `Provider::Llamacpp` integration.
+/// OpenRouter routes through the OpenAI-compatible transport (`Provider::Openai`)
+/// with its canonical base URL; `llama.cpp` routes through dedicated
+/// `Provider::Llamacpp`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum CatalogProvider {
     Mistral,
@@ -63,10 +63,9 @@ impl CatalogProvider {
     pub fn to_runtime_provider(self) -> Provider {
         match self {
             CatalogProvider::Mistral => Provider::Mistral,
-            CatalogProvider::OpenRouter | CatalogProvider::Openai | CatalogProvider::Llamacpp => {
-                Provider::Openai
-            }
+            CatalogProvider::OpenRouter | CatalogProvider::Openai => Provider::Openai,
             CatalogProvider::Ollama => Provider::Ollama,
+            CatalogProvider::Llamacpp => Provider::Llamacpp,
         }
     }
 
@@ -85,6 +84,7 @@ impl CatalogProvider {
         match provider {
             Provider::Mistral => CatalogProvider::Mistral,
             Provider::Ollama => CatalogProvider::Ollama,
+            Provider::Llamacpp => CatalogProvider::Llamacpp,
             Provider::Openai => {
                 if let Some(url) = api_url {
                     let lower = url.to_ascii_lowercase();
@@ -534,10 +534,11 @@ pub fn resolve_model_target(
 
 fn default_override_url(cp: CatalogProvider) -> Option<String> {
     match cp {
-        CatalogProvider::OpenRouter | CatalogProvider::Llamacpp => {
-            Some(cp.default_api_url().to_string())
-        }
-        CatalogProvider::Mistral | CatalogProvider::Openai | CatalogProvider::Ollama => None,
+        CatalogProvider::OpenRouter => Some(cp.default_api_url().to_string()),
+        CatalogProvider::Mistral
+        | CatalogProvider::Openai
+        | CatalogProvider::Ollama
+        | CatalogProvider::Llamacpp => None,
     }
 }
 
@@ -564,10 +565,11 @@ pub fn models_endpoint_for(provider: Provider, api_url: Option<&str>) -> String 
             }
             format!("{trimmed}/api/tags")
         }
-        Provider::Mistral | Provider::Openai => {
+        Provider::Mistral | Provider::Openai | Provider::Llamacpp => {
             let default_url = match provider {
                 Provider::Mistral => "https://api.mistral.ai/v1/chat/completions",
                 Provider::Openai => "https://api.openai.com/v1/chat/completions",
+                Provider::Llamacpp => "http://127.0.0.1:8080/v1/chat/completions",
                 Provider::Ollama => unreachable!(),
             };
             let base = api_url.unwrap_or(default_url).trim_end_matches('/');
@@ -673,7 +675,7 @@ fn parse_discovered_models(provider: Provider, json: &Value) -> Vec<DiscoveredMo
                 }
             }
         }
-        Provider::Mistral | Provider::Openai => {
+        Provider::Mistral | Provider::Openai | Provider::Llamacpp => {
             let entries = json
                 .get("data")
                 .and_then(|v| v.as_array())
@@ -708,122 +710,6 @@ fn parse_discovered_models(provider: Provider, json: &Value) -> Vec<DiscoveredMo
     }
     models.sort_by(|a, b| a.id.cmp(&b.id));
     models
-}
-
-/// Probe result for a local Ollama server.
-#[derive(Debug, Clone)]
-pub struct OllamaProbe {
-    pub endpoint: String,
-    pub reachable: bool,
-    pub models: Vec<DiscoveredModel>,
-    pub error: Option<String>,
-}
-
-/// Probe result for a local `llama.cpp` (`llama-server`) instance.
-#[derive(Debug, Clone)]
-pub struct LlamacppProbe {
-    pub endpoint: String,
-    pub reachable: bool,
-    pub health: Option<String>,
-    pub n_ctx: Option<usize>,
-    pub models: Vec<DiscoveredModel>,
-    pub error: Option<String>,
-}
-
-/// Probe a local Ollama instance (`GET <base>/api/tags`).
-pub async fn probe_ollama(base_url: &str) -> OllamaProbe {
-    let endpoint = models_endpoint_for(Provider::Ollama, Some(base_url));
-    match discover_models_at(Provider::Ollama, &endpoint, &[], None, 2).await {
-        Ok(models) => OllamaProbe {
-            endpoint,
-            reachable: true,
-            models,
-            error: None,
-        },
-        Err(e) => OllamaProbe {
-            endpoint,
-            reachable: false,
-            models: Vec::new(),
-            error: Some(e.to_string()),
-        },
-    }
-}
-
-/// Probe a local `llama-server` instance (`/health`, `/props`, `/v1/models`).
-pub async fn probe_llamacpp(base_url: &str) -> LlamacppProbe {
-    let base = base_url
-        .trim_end_matches('/')
-        .strip_suffix("/v1/chat/completions")
-        .or_else(|| base_url.trim_end_matches('/').strip_suffix("/v1/models"))
-        .or_else(|| base_url.trim_end_matches('/').strip_suffix("/v1"))
-        .unwrap_or_else(|| base_url.trim_end_matches('/'));
-    let health_url = format!("{base}/health");
-    let props_url = format!("{base}/props");
-    let models_url = format!("{base}/v1/models");
-
-    let client = match Client::builder().timeout(Duration::from_secs(2)).build() {
-        Ok(c) => c,
-        Err(e) => {
-            return LlamacppProbe {
-                endpoint: base.to_string(),
-                reachable: false,
-                health: None,
-                n_ctx: None,
-                models: Vec::new(),
-                error: Some(e.to_string()),
-            };
-        }
-    };
-
-    let health_resp = client.get(&health_url).send().await;
-    let health = match health_resp {
-        Ok(r) => {
-            let status = r.status();
-            let text = r.text().await.unwrap_or_default();
-            if let Ok(val) = serde_json::from_str::<Value>(&text) {
-                val.get("status")
-                    .and_then(|v| v.as_str())
-                    .map(str::to_string)
-                    .or_else(|| Some(status.to_string()))
-            } else {
-                Some(status.to_string())
-            }
-        }
-        Err(e) => {
-            return LlamacppProbe {
-                endpoint: base.to_string(),
-                reachable: false,
-                health: None,
-                n_ctx: None,
-                models: Vec::new(),
-                error: Some(e.to_string()),
-            };
-        }
-    };
-
-    let n_ctx = match client.get(&props_url).send().await {
-        Ok(r) if r.status().is_success() => r.json::<Value>().await.ok().and_then(|v| {
-            v.get("default_generation_settings")
-                .and_then(|s| s.get("n_ctx"))
-                .and_then(|n| n.as_u64())
-                .or_else(|| v.get("n_ctx").and_then(|n| n.as_u64()))
-                .map(|n| n as usize)
-        }),
-        _ => None,
-    };
-
-    let models = discover_models_at(Provider::Openai, &models_url, &[], None, 2)
-        .await
-        .unwrap_or_default();
-
-    LlamacppProbe {
-        endpoint: base.to_string(),
-        reachable: true,
-        health,
-        n_ctx,
-        models,
-        error: None,
-    }
 }
 
 /// Format all curated presets grouped by provider (for `/model list`).
@@ -1013,6 +899,14 @@ mod tests {
             ),
             "http://127.0.0.1:11434/api/tags"
         );
+        assert_eq!(
+            models_endpoint_for(Provider::Llamacpp, None),
+            "http://127.0.0.1:8080/v1/models"
+        );
+        assert_eq!(
+            models_endpoint_for(Provider::Llamacpp, Some("http://127.0.0.1:9090/v1")),
+            "http://127.0.0.1:9090/v1/models"
+        );
     }
 
     #[tokio::test]
@@ -1054,44 +948,17 @@ mod tests {
             .mount(&server)
             .await;
 
-        let ollama_probe = probe_ollama(&server.uri()).await;
-        assert!(ollama_probe.reachable);
-        assert_eq!(ollama_probe.models.len(), 1);
-        assert_eq!(ollama_probe.models[0].id, "qwen2.5-coder:7b");
-        assert_eq!(ollama_probe.models[0].size_bytes, Some(4_700_000_000));
-    }
-
-    #[tokio::test]
-    async fn probe_llamacpp_reads_health_props_and_models() {
-        let server = MockServer::start().await;
-
-        Mock::given(method("GET"))
-            .and(path("/health"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "status": "ok"
-            })))
-            .mount(&server)
-            .await;
-        Mock::given(method("GET"))
-            .and(path("/props"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "default_generation_settings": { "n_ctx": 16384 }
-            })))
-            .mount(&server)
-            .await;
-        Mock::given(method("GET"))
-            .and(path("/v1/models"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "data": [{"id": "qwen3-8b.gguf"}]
-            })))
-            .mount(&server)
-            .await;
-
-        let probe = probe_llamacpp(&server.uri()).await;
-        assert!(probe.reachable);
-        assert_eq!(probe.health.as_deref(), Some("ok"));
-        assert_eq!(probe.n_ctx, Some(16_384));
-        assert_eq!(probe.models.len(), 1);
-        assert_eq!(probe.models[0].id, "qwen3-8b.gguf");
+        let ollama_models = discover_models_at(
+            Provider::Ollama,
+            &format!("{}/api/tags", server.uri()),
+            &[],
+            None,
+            5,
+        )
+        .await
+        .unwrap();
+        assert_eq!(ollama_models.len(), 1);
+        assert_eq!(ollama_models[0].id, "qwen2.5-coder:7b");
+        assert_eq!(ollama_models[0].size_bytes, Some(4_700_000_000));
     }
 }

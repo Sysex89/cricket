@@ -6,7 +6,43 @@ use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use crate::Provider;
+use crate::catalog::CatalogProvider;
+
+/// Supported LLM provider transports.
+#[derive(
+    Copy,
+    Clone,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    clap::ValueEnum,
+    Debug,
+    Serialize,
+    Deserialize,
+)]
+pub enum Provider {
+    /// Mistral AI API
+    Mistral,
+    /// OpenAI-compatible API
+    Openai,
+    /// Local Ollama instance
+    Ollama,
+    /// Local llama.cpp (`llama-server`) instance
+    #[value(alias = "llama.cpp", alias = "llama-cpp", alias = "llama-server")]
+    Llamacpp,
+}
+
+impl fmt::Display for Provider {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Provider::Mistral => write!(f, "mistral"),
+            Provider::Openai => write!(f, "openai"),
+            Provider::Ollama => write!(f, "ollama"),
+            Provider::Llamacpp => write!(f, "llamacpp"),
+        }
+    }
+}
 
 /// Persistent user configuration loaded from `$CRICKET_HOME/config.toml`
 /// (default `~/.cricket/config.toml`).
@@ -190,7 +226,7 @@ impl fmt::Display for ApiKeySource {
 /// `"openai"`, `"ollama"`, `"llamacpp"`) from a runtime [`Provider`] and
 /// optional endpoint URL.
 pub(crate) fn credential_provider_name(provider: Provider, api_url: Option<&str>) -> &'static str {
-    crate::catalog::CatalogProvider::from_config(provider, api_url).as_str()
+    CatalogProvider::from_config(provider, api_url).as_str()
 }
 
 /// Endpoint-aware API key resolver along with its non-secret source description
@@ -319,8 +355,12 @@ where
     }
 
     // 4. Legacy `key.<provider>` / `key` files in project root, then `$CRICKET_HOME`.
+    // Local servers (`ollama`, `llamacpp`) never fall back to a generic `key` file
+    // so cloud API keys are never accidentally sent to localhost.
     let legacy_names: Vec<String> = if is_jev {
         vec!["key.jev".to_string(), "key.typesafe".to_string()]
+    } else if matches!(normalized.as_str(), "ollama" | "llamacpp") {
+        vec![format!("key.{normalized}")]
     } else if normalized == "openrouter" {
         vec![
             "key.openrouter".to_string(),
@@ -554,6 +594,11 @@ impl Config {
             return Err(anyhow::anyhow!("timeout must be greater than 0"));
         }
 
+        // Validate optional num_ctx override
+        if let Some(0) = self.num_ctx {
+            return Err(anyhow::anyhow!("num_ctx must be greater than 0"));
+        }
+
         Ok(())
     }
 
@@ -575,6 +620,7 @@ impl Config {
                     .clone()
                     .unwrap_or_else(|| "http://localhost:11434/api/chat".to_string())
             }
+            Provider::Llamacpp => normalize_llamacpp_chat_url(self.api_url.as_deref()),
         }
     }
 
@@ -585,15 +631,20 @@ impl Config {
         // Add content type
         headers.push(("Content-Type".to_string(), "application/json".to_string()));
 
-        // Add authorization if an API key is provided. All supported providers
-        // speak the OpenAI standard and authenticate with a Bearer token; Ollama
-        // runs locally and usually needs none.
+        // Add authorization if an API key is provided. Cloud OpenAI-compatible
+        // providers (and optionally protected llama-server instances) use a
+        // Bearer token; Ollama runs locally without Authorization headers.
         if let Some(ref api_key) = self.api_key {
+            let trimmed = api_key.trim();
             let auth_header = match self.provider {
-                Provider::Mistral | Provider::Openai => {
-                    // Trim defensively: a stray newline here would produce an
-                    // invalid `Bearer <key>\n` header and a spurious 401.
-                    format!("Bearer {}", api_key.trim())
+                Provider::Mistral | Provider::Openai | Provider::Llamacpp => {
+                    if trimmed.is_empty() {
+                        String::new()
+                    } else {
+                        // Trim defensively: a stray newline here would produce an
+                        // invalid `Bearer <key>\n` header and a spurious 401.
+                        format!("Bearer {trimmed}")
+                    }
                 }
                 Provider::Ollama => {
                     // Ollama doesn't typically need an API key.
@@ -821,6 +872,27 @@ clarify — call list_files on the root and read the README to answer."#
 
         results
     }
+}
+
+/// Normalize a `llama-server` base/endpoint URL into the OpenAI-compatible
+/// `/v1/chat/completions` URL. Defaults to `http://127.0.0.1:8080/v1/chat/completions`.
+pub(crate) fn normalize_llamacpp_chat_url(raw: Option<&str>) -> String {
+    let Some(url) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return "http://127.0.0.1:8080/v1/chat/completions".to_string();
+    };
+    let trimmed = url.trim_end_matches('/');
+    if trimmed.ends_with("/chat/completions") {
+        return trimmed.to_string();
+    }
+    if trimmed.ends_with("/v1") {
+        return format!("{trimmed}/chat/completions");
+    }
+    if let Some((_, rest)) = trimmed.split_once("://") {
+        if !rest.contains('/') {
+            return format!("{trimmed}/v1/chat/completions");
+        }
+    }
+    trimmed.to_string()
 }
 
 /// Conventional project instruction filenames in priority order.
@@ -1556,5 +1628,61 @@ mod tests {
         }
         std::fs::remove_dir_all(&project).ok();
         std::fs::remove_dir_all(&home).ok();
+    }
+
+    #[test]
+    fn llamacpp_url_normalization_no_generic_key_fallback_and_num_ctx_validation() {
+        let dir = temp_dir("llamacpp-config");
+        std::fs::write(dir.join("key"), "cloud-generic-key-should-not-leak").unwrap();
+
+        let default_cfg = Config {
+            codebase_path: dir.clone(),
+            provider: Provider::Llamacpp,
+            api_url: None,
+            api_key: None,
+            ..Default::default()
+        };
+        assert_eq!(
+            default_cfg.get_api_url(),
+            "http://127.0.0.1:8080/v1/chat/completions"
+        );
+        assert!(
+            default_cfg
+                .get_headers()
+                .iter()
+                .all(|(k, _)| !k.eq_ignore_ascii_case("authorization")),
+            "llamacpp without api_key must not send Authorization header"
+        );
+
+        assert_eq!(
+            normalize_llamacpp_chat_url(Some("http://127.0.0.1:8080")),
+            "http://127.0.0.1:8080/v1/chat/completions"
+        );
+        assert_eq!(
+            normalize_llamacpp_chat_url(Some("http://127.0.0.1:8080/v1/")),
+            "http://127.0.0.1:8080/v1/chat/completions"
+        );
+        assert_eq!(
+            normalize_llamacpp_chat_url(Some("http://127.0.0.1:8080/v1/chat/completions")),
+            "http://127.0.0.1:8080/v1/chat/completions"
+        );
+
+        // Generic `key` file must NOT be resolved for local llamacpp/ollama providers.
+        let (llama_key, _) =
+            resolve_provider_api_key_with_source_env("llamacpp", None, &dir, &dir, |_| None);
+        assert!(llama_key.is_none());
+        let (ollama_key, _) =
+            resolve_provider_api_key_with_source_env("ollama", None, &dir, &dir, |_| None);
+        assert!(ollama_key.is_none());
+
+        // Zero num_ctx is rejected by Config::validate().
+        let bad_ctx = Config {
+            codebase_path: dir.clone(),
+            num_ctx: Some(0),
+            ..Default::default()
+        };
+        assert!(bad_ctx.validate().is_err());
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

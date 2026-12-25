@@ -18,6 +18,68 @@ use super::{
     ToolChoice, ToolSpec, Usage,
 };
 
+/// Default context window sent to local Ollama instances (`options.num_ctx`)
+/// and recommended in `llama-server` launch diagnostics when unspecified.
+pub const DEFAULT_OLLAMA_NUM_CTX: usize = 16_384;
+
+/// Detect whether a `llama-server` HTTP error response indicates that the
+/// server was launched without `--jinja` (required for native tool calling).
+pub(crate) fn is_missing_jinja_error(status: reqwest::StatusCode, body: &str) -> bool {
+    if !(status == reqwest::StatusCode::BAD_REQUEST
+        || status == reqwest::StatusCode::INTERNAL_SERVER_ERROR
+        || status == reqwest::StatusCode::NOT_IMPLEMENTED)
+    {
+        return false;
+    }
+    let lower = body.to_ascii_lowercase();
+    lower.contains("--jinja")
+        || (lower.contains("jinja")
+            && (lower.contains("tool")
+                || lower.contains("require")
+                || lower.contains("enable")
+                || lower.contains("flag")
+                || lower.contains("template")
+                || lower.contains("not supported")
+                || lower.contains("unsupported")))
+}
+
+/// Format an actionable diagnostic with the recommended `llama-server` launch
+/// command when `--jinja` is missing.
+pub(crate) fn format_missing_jinja_diagnostic(
+    model: &str,
+    n_ctx: Option<usize>,
+    status: Option<reqwest::StatusCode>,
+    detail: Option<&str>,
+) -> String {
+    let ctx = n_ctx.filter(|&n| n > 0).unwrap_or(DEFAULT_OLLAMA_NUM_CTX);
+    let model_trimmed = model.trim();
+    let model_arg = if model_trimmed.to_ascii_lowercase().ends_with(".gguf") {
+        model_trimmed
+    } else {
+        "<model.gguf>"
+    };
+    let mut msg = match (status, detail.map(str::trim).filter(|s| !s.is_empty())) {
+        (Some(st), Some(d)) => format!(
+            "llama-server requires the --jinja flag for tool calling (HTTP {st}: {}).",
+            truncate_string(d, 200)
+        ),
+        (Some(st), None) => format!(
+            "llama-server requires the --jinja flag for tool calling (HTTP {st})."
+        ),
+        (None, Some(d)) => format!(
+            "llama-server does not appear to have --jinja tool calling enabled ({}).",
+            truncate_string(d, 200)
+        ),
+        (None, None) => {
+            "llama-server does not appear to have --jinja tool calling enabled.".to_string()
+        }
+    };
+    msg.push_str(&format!(
+        "\nRestart llama-server with:\n  llama-server --jinja --ctx-size {ctx} -m {model_arg}"
+    ));
+    msg
+}
+
 /// Trait for LLM providers
 #[async_trait]
 pub trait LLMProvider: Send + Sync {
@@ -119,6 +181,63 @@ fn safe_transport_error(
         kind,
         message: format!("{}: {}", context, redact(&message, explicit_key)),
     }.into()
+}
+
+async fn non_streaming_body_with_context(
+    response: reqwest::Response,
+    endpoint: &str,
+    config: &Config,
+    provider: &str,
+    model: &str,
+) -> Result<String> {
+    let explicit_key = config.api_key.as_deref();
+    let status = response.status();
+    let retry_header = |name: &str| {
+        response
+            .headers()
+            .get(name)
+            .and_then(|value| value.to_str().ok())
+            .map(|value| redact(value, explicit_key))
+    };
+    let retry_after = retry_header("retry-after");
+    let retry_after_ms = retry_header("retry-after-ms");
+    let body = match response.text().await {
+        Ok(body) => body,
+        Err(error) => {
+            let error = safe_transport_error(
+                error,
+                endpoint,
+                explicit_key,
+                &format!("Failed to read response from {} API", provider),
+            );
+            if status.is_success() {
+                return Err(error);
+            }
+            // A failed error-body read must not turn a permanent HTTP status
+            // into a retryable transport failure.
+            error.to_string()
+        }
+    };
+    if !status.is_success() {
+        let safe_body = redact(&body, explicit_key);
+        error!("{} API error: {} - {}", provider, status, safe_body);
+        if config.provider == Provider::Llamacpp && is_missing_jinja_error(status, &safe_body) {
+            return Err(anyhow::anyhow!(format_missing_jinja_diagnostic(
+                model,
+                config.num_ctx,
+                Some(status),
+                Some(&safe_body),
+            )));
+        }
+        return Err(ProviderFailure::Http {
+            status,
+            retry_after,
+            retry_after_ms,
+            message: truncate_string(&safe_body, 200),
+        }
+        .into());
+    }
+    Ok(body)
 }
 
 async fn non_streaming_body(
@@ -499,6 +618,7 @@ async fn send_stream_response(
     let url = url.to_string();
     let payload = payload.clone();
     let provider_owned = provider.to_string();
+    let model_owned = model.to_string();
 
     let deadline = retry_deadline(config.timeout);
 
@@ -509,6 +629,7 @@ async fn send_stream_response(
             let url = url.clone();
             let payload = payload.clone();
             let provider = provider_owned.clone();
+            let model_name = model_owned.clone();
             async move {
                 let mut req_builder = client.post(&url);
                 for (key, value) in config.get_headers() {
@@ -529,14 +650,15 @@ async fn send_stream_response(
                     })?;
 
                 if !response.status().is_success() {
-                    let _ = non_streaming_body(
+                    let _ = non_streaming_body_with_context(
                         response,
                         &url,
-                        config.api_key.as_deref(),
+                        &config,
                         &provider,
+                        &model_name,
                     )
                     .await?;
-                    unreachable!("non_streaming_body always returns Err for non-success status");
+                    unreachable!("non_streaming_body_with_context always returns Err for non-success status");
                 }
                 Ok(response)
             }
@@ -660,7 +782,9 @@ impl LLMProvider for MistralProvider {
 
     async fn is_available(&self) -> bool {
         // Check if we have API key and can reach the endpoint
-        if self.config.api_key.is_none() && self.config.provider != Provider::Ollama {
+        if self.config.api_key.is_none()
+            && !matches!(self.config.provider, Provider::Ollama | Provider::Llamacpp)
+        {
             return false;
         }
 
@@ -790,24 +914,7 @@ pub struct OllamaProvider {
 impl LLMProvider for OllamaProvider {
     async fn chat(&self, request: LLMRequest) -> Result<LLMResponse> {
         let url = self.config.get_api_url();
-
-        // Ollama's /api/chat accepts the OpenAI-style message + tools shape,
-        // except tool_calls[].function.arguments must be a JSON object.
-        let messages = messages_to_ollama_json(&request.messages);
-
-        let mut payload = json!({
-            "model": request.model,
-            "messages": messages,
-            "options": {
-                "temperature": request.temperature,
-                "num_predict": request.max_tokens
-            },
-            "stream": false
-        });
-
-        if !request.tools.is_empty() {
-            payload["tools"] = tools_to_openai_json(&request.tools, false);
-        }
+        let payload = build_ollama_payload(&request, &self.config, false);
 
         debug!("Sending request to Ollama API: {}", redact_url_for_debug(&url));
 
@@ -878,18 +985,7 @@ impl LLMProvider for OllamaProvider {
         sink: &mut (dyn TokenSink + Send),
     ) -> Result<LLMResponse> {
         let url = self.config.get_api_url();
-        let mut payload = json!({
-            "model": request.model,
-            "messages": messages_to_ollama_json(&request.messages),
-            "options": {
-                "temperature": request.temperature,
-                "num_predict": request.max_tokens
-            },
-            "stream": true
-        });
-        if !request.tools.is_empty() {
-            payload["tools"] = tools_to_openai_json(&request.tools, false);
-        }
+        let payload = build_ollama_payload(&request, &self.config, true);
 
         let model_name = request.model.clone();
         let _request_guard = obs::RequestSpanGuard::start();
@@ -914,6 +1010,129 @@ impl LLMProvider for OllamaProvider {
 
     async fn is_available(&self) -> bool {
         // Ollama typically runs locally without API key
+        true
+    }
+}
+
+/// Local `llama.cpp` (`llama-server`) provider using OpenAI-compatible
+/// `/v1/chat/completions` with `"cache_prompt": true` for local LCP KV-cache
+/// reuse and missing `--jinja` diagnostics.
+#[derive(Debug, Clone)]
+pub struct LlamacppProvider {
+    client: Client,
+    config: Config,
+}
+
+#[async_trait]
+impl LLMProvider for LlamacppProvider {
+    async fn chat(&self, request: LLMRequest) -> Result<LLMResponse> {
+        let url = self.config.get_api_url();
+        let payload = build_llamacpp_payload(&request, false);
+
+        debug!(
+            "Sending request to llama.cpp API: {}",
+            redact_url_for_debug(&url)
+        );
+
+        let client = self.client.clone();
+        let config = self.config.clone();
+        let url_clone = url.clone();
+        let payload_clone = payload.clone();
+        let req = request.clone();
+        let model_name = request.model.clone();
+        let _request_guard = obs::RequestSpanGuard::start();
+        let timer = obs::Timer::start();
+
+        let deadline = retry_deadline(self.config.timeout);
+
+        let res = with_retry(
+            move || {
+                let client = client.clone();
+                let config = config.clone();
+                let url = url_clone.clone();
+                let payload = payload_clone.clone();
+                let req = req.clone();
+                async move {
+                    let mut req_builder = client.post(&url);
+                    for (key, value) in config.get_headers() {
+                        req_builder = req_builder.header(key, value);
+                    }
+
+                    let response = req_builder
+                        .json(&payload)
+                        .timeout(Duration::from_secs(config.timeout * 2))
+                        .send()
+                        .await
+                        .map_err(|error| {
+                            safe_transport_error(
+                                error,
+                                &url,
+                                config.api_key.as_deref(),
+                                "Failed to send request to llama.cpp API",
+                            )
+                        })?;
+
+                    let body = non_streaming_body_with_context(
+                        response,
+                        &url,
+                        &config,
+                        "llama.cpp",
+                        &req.model,
+                    )
+                    .await?;
+
+                    let json: Value = serde_json::from_str(&body)
+                        .context("Failed to parse llama.cpp API response")?;
+
+                    parse_openai_response(&json, &req)
+                }
+            },
+            3,
+            deadline,
+            None,
+            Some(RetryMeta {
+                provider: "llama.cpp",
+                model: &model_name,
+                api_key: self.config.api_key.as_deref(),
+            }),
+        )
+        .await;
+
+        log_model_result(&model_name, &timer, &res);
+        res
+    }
+
+    async fn chat_stream(
+        &self,
+        request: LLMRequest,
+        sink: &mut (dyn TokenSink + Send),
+    ) -> Result<LLMResponse> {
+        let url = self.config.get_api_url();
+        let payload = build_llamacpp_payload(&request, true);
+        let model_name = request.model.clone();
+        let _request_guard = obs::RequestSpanGuard::start();
+        let timer = obs::Timer::start();
+        let res = stream_openai_compatible(
+            &self.client,
+            &self.config,
+            &url,
+            &payload,
+            Duration::from_secs(self.config.timeout.saturating_mul(40)),
+            sink,
+            "llama.cpp",
+            &model_name,
+        )
+        .await;
+        log_model_result(&model_name, &timer, &res);
+        res
+    }
+
+    fn name(&self) -> &str {
+        "llamacpp"
+    }
+
+    async fn is_available(&self) -> bool {
+        // llama-server runs locally without requiring an API key
         true
     }
 }
@@ -944,6 +1163,13 @@ pub async fn create_provider(config: &Config) -> Result<Arc<dyn LLMProvider>> {
         }
         Provider::Ollama => {
             let p = OllamaProvider {
+                client: client.clone(),
+                config: config.clone(),
+            };
+            Arc::new(p) as Arc<dyn LLMProvider>
+        }
+        Provider::Llamacpp => {
+            let p = LlamacppProvider {
                 client: client.clone(),
                 config: config.clone(),
             };
@@ -1355,10 +1581,14 @@ fn build_openai_payload(request: &LLMRequest, stream: bool, force_token: &str) -
     });
     if !request.tools.is_empty() {
         payload["tools"] = tools_to_openai_json(&request.tools, request.strict_tools);
-        payload["tool_choice"] = match request.tool_choice {
+        payload["tool_choice"] = match &request.tool_choice {
             ToolChoice::Auto => json!("auto"),
             ToolChoice::Required => json!(force_token),
             ToolChoice::None => json!("none"),
+            ToolChoice::Tool(name) => json!({
+                "type": "function",
+                "function": { "name": name }
+            }),
         };
     }
     if stream {
@@ -1368,6 +1598,62 @@ fn build_openai_payload(request: &LLMRequest, stream: bool, force_token: &str) -
     if let Some(key) = request.prompt_cache_key.as_deref() {
         payload["prompt_cache_key"] = json!(key);
     }
+    payload
+}
+
+/// Build the `llama.cpp` (`llama-server`) chat payload: standard
+/// OpenAI-compatible `/v1/chat/completions` body plus `"cache_prompt": true`
+/// so local LCP KV-cache reuse stays active on both streaming and
+/// non-streaming calls.
+fn build_llamacpp_payload(request: &LLMRequest, stream: bool) -> Value {
+    let mut payload = build_openai_payload(request, stream, "required");
+    payload["cache_prompt"] = json!(true);
+    payload
+}
+
+/// Build Ollama's `/api/chat` payload with explicit `options.num_ctx` (default
+/// `16384`, preventing Ollama's 2k-4k default from silently truncating the
+/// system prompt and pinned task) and clean `ToolChoice` handling without
+/// sending unsupported OpenAI-only `tool_choice` fields.
+fn build_ollama_payload(request: &LLMRequest, config: &Config, stream: bool) -> Value {
+    let num_ctx = config
+        .num_ctx
+        .filter(|&n| n > 0)
+        .unwrap_or(DEFAULT_OLLAMA_NUM_CTX);
+
+    let mut payload = json!({
+        "model": request.model,
+        "messages": messages_to_ollama_json(&request.messages),
+        "options": {
+            "temperature": request.temperature,
+            "num_predict": request.max_tokens,
+            "num_ctx": num_ctx
+        },
+        "stream": stream
+    });
+
+    if !request.tools.is_empty() {
+        match &request.tool_choice {
+            ToolChoice::None => {
+                // Omit `tools` completely so Ollama cannot invoke any tool.
+            }
+            ToolChoice::Auto | ToolChoice::Required => {
+                payload["tools"] = tools_to_openai_json(&request.tools, false);
+            }
+            ToolChoice::Tool(target_name) => {
+                let matching: Vec<ToolSpec> = request
+                    .tools
+                    .iter()
+                    .filter(|t| t.name == *target_name)
+                    .cloned()
+                    .collect();
+                if !matching.is_empty() {
+                    payload["tools"] = tools_to_openai_json(&matching, false);
+                }
+            }
+        }
+    }
+
     payload
 }
 
@@ -1786,7 +2072,8 @@ async fn stream_ollama(
     Ok(decoder.finish(sink))
 }
 
-/// Parse the OpenAI-style `usage` object.
+/// Parse the OpenAI-style `usage` object (also picking up llama-server's
+/// `timings.cache_n` when standard cached token fields are absent).
 fn parse_openai_usage(json: &Value) -> Option<Usage> {
     json.get("usage").and_then(|u| {
         let cached_tokens = u
@@ -1794,6 +2081,11 @@ fn parse_openai_usage(json: &Value) -> Option<Usage> {
             .and_then(|d| d.get("cached_tokens"))
             .and_then(|v| v.as_u64())
             .or_else(|| u.get("prompt_cache_hit_tokens").and_then(|v| v.as_u64()))
+            .or_else(|| {
+                json.get("timings")
+                    .and_then(|t| t.get("cache_n"))
+                    .and_then(|v| v.as_u64())
+            })
             .unwrap_or(0) as usize;
         let reasoning_tokens = u
             .get("completion_tokens_details")
@@ -2658,7 +2950,12 @@ mod tests {
         #[tokio::test]
         async fn non_streaming_transient_statuses_recover_for_every_provider() {
             use std::sync::atomic::{AtomicUsize, Ordering};
-            for provider in [Provider::Mistral, Provider::Openai, Provider::Ollama] {
+            for provider in [
+                Provider::Mistral,
+                Provider::Openai,
+                Provider::Ollama,
+                Provider::Llamacpp,
+            ] {
                 for status in [429, 503] {
                     let server = MockServer::start().await;
                     let count = Arc::new(AtomicUsize::new(0));
@@ -2681,7 +2978,12 @@ mod tests {
 
         #[tokio::test]
         async fn non_streaming_permanent_statuses_never_retry_even_with_retry_words() {
-            for provider in [Provider::Mistral, Provider::Openai, Provider::Ollama] {
+            for provider in [
+                Provider::Mistral,
+                Provider::Openai,
+                Provider::Ollama,
+                Provider::Llamacpp,
+            ] {
                 for status in [400, 401] {
                     let server = MockServer::start().await;
                     Mock::given(method("POST"))
@@ -2699,7 +3001,12 @@ mod tests {
 
         #[tokio::test]
         async fn non_streaming_exhaustion_preserves_status_headers_and_redaction() {
-            for provider in [Provider::Mistral, Provider::Openai, Provider::Ollama] {
+            for provider in [
+                Provider::Mistral,
+                Provider::Openai,
+                Provider::Ollama,
+                Provider::Llamacpp,
+            ] {
                 let server = MockServer::start().await;
                 Mock::given(method("POST"))
                     .respond_with(ResponseTemplate::new(503)
@@ -2722,7 +3029,12 @@ mod tests {
 
         #[tokio::test]
         async fn malformed_success_response_is_not_retried() {
-            for provider in [Provider::Mistral, Provider::Openai, Provider::Ollama] {
+            for provider in [
+                Provider::Mistral,
+                Provider::Openai,
+                Provider::Ollama,
+                Provider::Llamacpp,
+            ] {
                 let server = MockServer::start().await;
                 Mock::given(method("POST"))
                     .respond_with(ResponseTemplate::new(200).set_body_string("timeout connection busy"))
@@ -3116,7 +3428,12 @@ mod tests {
         async fn streaming_503_recovers_for_every_provider() {
             use std::sync::atomic::{AtomicUsize, Ordering};
 
-            for provider in [Provider::Mistral, Provider::Openai, Provider::Ollama] {
+            for provider in [
+                Provider::Mistral,
+                Provider::Openai,
+                Provider::Ollama,
+                Provider::Llamacpp,
+            ] {
                 let server = MockServer::start().await;
                 let count = Arc::new(AtomicUsize::new(0));
                 let requests = count.clone();
@@ -3158,7 +3475,12 @@ mod tests {
 
         #[tokio::test]
         async fn streaming_non_retryable_400_returns_typed_http_error_with_redaction_and_headers() {
-            for provider in [Provider::Mistral, Provider::Openai, Provider::Ollama] {
+            for provider in [
+                Provider::Mistral,
+                Provider::Openai,
+                Provider::Ollama,
+                Provider::Llamacpp,
+            ] {
                 let server = MockServer::start().await;
                 Mock::given(method("POST"))
                     .respond_with(
@@ -3777,5 +4099,324 @@ mod tests {
         };
         assert_eq!(*status, reqwest::StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(retry_after.as_deref(), Some("15"));
+    }
+
+    #[test]
+    fn ollama_payload_honors_num_ctx_and_all_tool_choice_variants() {
+        let tools = vec![
+            ToolSpec {
+                name: "read_file".to_string(),
+                description: "read".to_string(),
+                parameters: json!({"type": "object", "properties": {}}),
+            },
+            ToolSpec {
+                name: "grep".to_string(),
+                description: "grep".to_string(),
+                parameters: json!({"type": "object", "properties": {}}),
+            },
+        ];
+
+        let mut config = Config::default();
+        config.provider = Provider::Ollama;
+        config.num_ctx = None;
+
+        // Default num_ctx = 16384; ToolChoice::Auto sends all tools and no tool_choice key.
+        let req_auto = LLMRequest {
+            model: "qwen2.5-coder:7b".to_string(),
+            tools: tools.clone(),
+            tool_choice: ToolChoice::Auto,
+            ..Default::default()
+        };
+        let p_auto = build_ollama_payload(&req_auto, &config, false);
+        assert_eq!(p_auto["options"]["num_ctx"], json!(DEFAULT_OLLAMA_NUM_CTX));
+        assert_eq!(p_auto["tools"].as_array().unwrap().len(), 2);
+        assert!(p_auto.get("tool_choice").is_none());
+
+        // Custom num_ctx = 32768; ToolChoice::None omits tools completely.
+        config.num_ctx = Some(32_768);
+        let req_none = LLMRequest {
+            tools: tools.clone(),
+            tool_choice: ToolChoice::None,
+            ..Default::default()
+        };
+        let p_none = build_ollama_payload(&req_none, &config, true);
+        assert_eq!(p_none["options"]["num_ctx"], json!(32_768));
+        assert_eq!(p_none["stream"], json!(true));
+        assert!(p_none.get("tools").is_none());
+        assert!(p_none.get("tool_choice").is_none());
+
+        // ToolChoice::Required includes tools without sending invalid tool_choice key.
+        let req_req = LLMRequest {
+            tools: tools.clone(),
+            tool_choice: ToolChoice::Required,
+            ..Default::default()
+        };
+        let p_req = build_ollama_payload(&req_req, &config, false);
+        assert_eq!(p_req["tools"].as_array().unwrap().len(), 2);
+        assert!(p_req.get("tool_choice").is_none());
+
+        // ToolChoice::Tool(name) filters tools to only the named tool.
+        let req_named = LLMRequest {
+            tools: tools.clone(),
+            tool_choice: ToolChoice::Tool("grep".to_string()),
+            ..Default::default()
+        };
+        let p_named = build_ollama_payload(&req_named, &config, false);
+        let named_tools = p_named["tools"].as_array().unwrap();
+        assert_eq!(named_tools.len(), 1);
+        assert_eq!(named_tools[0]["function"]["name"], "grep");
+        assert!(p_named.get("tool_choice").is_none());
+
+        // ToolChoice::Tool(missing) omits tools cleanly.
+        let req_missing = LLMRequest {
+            tools: tools.clone(),
+            tool_choice: ToolChoice::Tool("nonexistent".to_string()),
+            ..Default::default()
+        };
+        let p_missing = build_ollama_payload(&req_missing, &config, false);
+        assert!(p_missing.get("tools").is_none());
+
+        // OpenAI/llama.cpp payload honors ToolChoice::Tool(name) with structured tool_choice.
+        let openai_named = build_openai_payload(&req_named, false, "required");
+        assert_eq!(
+            openai_named["tool_choice"],
+            json!({ "type": "function", "function": { "name": "grep" } })
+        );
+    }
+
+    #[tokio::test]
+    async fn ollama_chat_and_stream_send_default_and_custom_num_ctx() {
+        use crate::llm::BufferSink;
+        use wiremock::matchers::{body_partial_json, method};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        // Default num_ctx (16384) on non-streaming and streaming calls
+        let server_default = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(body_partial_json(json!({
+                "stream": false,
+                "options": { "num_ctx": 16384 }
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "model": "qwen2.5-coder:7b",
+                "message": { "role": "assistant", "content": "default chat" },
+                "done": true
+            })))
+            .expect(1)
+            .mount(&server_default)
+            .await;
+
+        let mut cfg = Config {
+            provider: Provider::Ollama,
+            api_url: Some(server_default.uri()),
+            num_ctx: None,
+            timeout: 10,
+            ..Default::default()
+        };
+        let provider = create_provider(&cfg).await.unwrap();
+        let resp = provider.chat(LLMRequest::default()).await.unwrap();
+        assert_eq!(resp.content, "default chat");
+
+        // Custom num_ctx (32768) on streaming call + ToolChoice::None omitting tools
+        let server_custom = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(body_partial_json(json!({
+                "stream": true,
+                "options": { "num_ctx": 32768 }
+            })))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_raw(
+                    b"{\"model\":\"qwen3:8b\",\"message\":{\"role\":\"assistant\",\"content\":\"stream ok\"},\"done\":true}\n"
+                        .to_vec(),
+                    "application/x-ndjson",
+                ),
+            )
+            .expect(1)
+            .mount(&server_custom)
+            .await;
+
+        cfg.api_url = Some(server_custom.uri());
+        cfg.num_ctx = Some(32_768);
+        let provider_custom = create_provider(&cfg).await.unwrap();
+        let mut sink = BufferSink::default();
+        let req = LLMRequest {
+            tools: vec![ToolSpec {
+                name: "read_file".into(),
+                description: "read".into(),
+                parameters: json!({"type": "object", "properties": {}}),
+            }],
+            tool_choice: ToolChoice::None,
+            ..Default::default()
+        };
+        let resp = provider_custom.chat_stream(req, &mut sink).await.unwrap();
+        assert_eq!(resp.content, "stream ok");
+        assert_eq!(sink.text, "stream ok");
+
+        let received = server_custom.received_requests().await.unwrap();
+        let body: Value = serde_json::from_slice(&received[0].body).unwrap();
+        assert!(body.get("tools").is_none(), "ToolChoice::None must omit tools");
+        assert!(body.get("tool_choice").is_none(), "Ollama must not receive tool_choice");
+    }
+
+    #[tokio::test]
+    async fn llamacpp_sends_cache_prompt_true_on_chat_and_stream_and_parses_timings_cache() {
+        use crate::llm::BufferSink;
+        use wiremock::matchers::{body_partial_json, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .and(body_partial_json(json!({
+                "stream": false,
+                "cache_prompt": true
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "model": "qwen2.5-coder-7b.gguf",
+                "choices": [{
+                    "message": { "role": "assistant", "content": "local chat" },
+                    "finish_reason": "stop"
+                }],
+                "usage": { "prompt_tokens": 120, "completion_tokens": 10, "total_tokens": 130 },
+                "timings": { "cache_n": 96 }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let cfg = Config {
+            provider: Provider::Llamacpp,
+            api_url: Some(server.uri()),
+            api_key: None,
+            num_ctx: Some(16_384),
+            timeout: 10,
+            ..Default::default()
+        };
+        let provider = create_provider(&cfg).await.unwrap();
+        assert_eq!(provider.name(), "llamacpp");
+        assert!(provider.is_available().await);
+
+        let resp = provider.chat(LLMRequest::default()).await.unwrap();
+        assert_eq!(resp.content, "local chat");
+        let usage = resp.usage.unwrap();
+        assert_eq!(usage.cached_tokens, 96);
+
+        // Verify no Authorization header was attached when api_key is None.
+        let received = server.received_requests().await.unwrap();
+        assert!(received[0].headers.get("authorization").is_none());
+
+        // Streaming call must also send `"cache_prompt": true` to `/v1/chat/completions`.
+        let stream_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .and(body_partial_json(json!({
+                "stream": true,
+                "cache_prompt": true
+            })))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_raw(
+                    b"data: {\"model\":\"qwen2.5-coder-7b.gguf\",\"choices\":[{\"delta\":{\"content\":\"streamed local\"}}]}\ndata: {\"choices\":[{\"finish_reason\":\"stop\"}]}\ndata: [DONE]\n"
+                        .to_vec(),
+                    "text/event-stream",
+                ),
+            )
+            .expect(1)
+            .mount(&stream_server)
+            .await;
+
+        let stream_cfg = Config {
+            provider: Provider::Llamacpp,
+            api_url: Some(format!("{}/v1", stream_server.uri())),
+            api_key: None,
+            timeout: 10,
+            ..Default::default()
+        };
+        let stream_provider = create_provider(&stream_cfg).await.unwrap();
+        let mut sink = BufferSink::default();
+        let stream_resp = stream_provider
+            .chat_stream(LLMRequest::default(), &mut sink)
+            .await
+            .unwrap();
+        assert_eq!(stream_resp.content, "streamed local");
+        assert_eq!(sink.text, "streamed local");
+    }
+
+    #[tokio::test]
+    async fn llamacpp_missing_jinja_error_fails_fast_with_actionable_diagnostic() {
+        use crate::llm::BufferSink;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        // 1. Non-streaming HTTP 500 with `tools param requires --jinja flag` must NOT retry (expect(1)).
+        let server_500 = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(500).set_body_json(json!({
+                "error": {
+                    "code": 500,
+                    "message": "tools param requires --jinja flag",
+                    "type": "server_error"
+                }
+            })))
+            .expect(1)
+            .mount(&server_500)
+            .await;
+
+        let cfg = Config {
+            provider: Provider::Llamacpp,
+            api_url: Some(server_500.uri()),
+            num_ctx: Some(32_768),
+            timeout: 10,
+            ..Default::default()
+        };
+        let provider = create_provider(&cfg).await.unwrap();
+        let req = LLMRequest {
+            model: "qwen3-8b.gguf".to_string(),
+            ..Default::default()
+        };
+        let err = provider.chat(req.clone()).await.unwrap_err();
+        assert!(!is_retryable_error(&err));
+        let msg = err.to_string();
+        assert!(msg.contains("--jinja"), "got: {msg}");
+        assert!(
+            msg.contains("llama-server --jinja --ctx-size 32768 -m qwen3-8b.gguf"),
+            "expected recommended launch command, got: {msg}"
+        );
+
+        // 2. Streaming HTTP 400 mentioning Jinja template engine not enabled also emits diagnostic.
+        let server_400 = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(400).set_body_string(
+                "Jinja chat template engine is not enabled for tool calling",
+            ))
+            .expect(1)
+            .mount(&server_400)
+            .await;
+
+        let cfg_stream = Config {
+            provider: Provider::Llamacpp,
+            api_url: Some(server_400.uri()),
+            num_ctx: None,
+            timeout: 10,
+            ..Default::default()
+        };
+        let stream_provider = create_provider(&cfg_stream).await.unwrap();
+        let mut sink = BufferSink::default();
+        let stream_err = stream_provider
+            .chat_stream(
+                LLMRequest {
+                    model: "qwen3-8b".to_string(),
+                    ..Default::default()
+                },
+                &mut sink,
+            )
+            .await
+            .unwrap_err();
+        let stream_msg = stream_err.to_string();
+        assert!(
+            stream_msg.contains("llama-server --jinja --ctx-size 16384 -m <model.gguf>"),
+            "expected fallback placeholder launch command, got: {stream_msg}"
+        );
     }
 }

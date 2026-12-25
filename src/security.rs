@@ -230,6 +230,7 @@ fn is_secret_name(path: &Path) -> bool {
             "jev",
             "typesafe",
             "ollama",
+            "llamacpp",
             "anthropic",
             "claude",
             "gemini",
