@@ -565,6 +565,16 @@ impl PickerModal {
     }
 }
 
+/// Screen-coordinate rectangle reserved inside the TUI transcript for an
+/// antialiased Kitty Graphics Protocol `"Cricket L I"` logo overlay.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KittyLogoSlot {
+    pub col: u16,
+    pub row: u16,
+    pub max_cols: u16,
+    pub rows: u16,
+}
+
 /// Complete state of the full-screen Cricket TUI.
 pub struct TuiApp {
     pub workspace_root: PathBuf,
@@ -583,6 +593,12 @@ pub struct TuiApp {
     pub last_total_lines: u16,
     /// Cached viewport height from the last draw pass.
     pub last_viewport_height: u16,
+    /// Whether the active terminal supports Kitty Graphics Protocol overlays.
+    pub kitty_graphics_enabled: bool,
+    /// Fully visible, uncovered logo slot reserved during the last draw pass.
+    pub active_kitty_slot: Option<KittyLogoSlot>,
+    /// Generation counter bumped on resize / `/clear` to force a clean Kitty redraw.
+    pub kitty_redraw_epoch: u64,
     /// Default collapse preference for new tool-call blocks.
     pub tools_collapsed_default: bool,
     /// Default collapse preference for new reasoning blocks.
@@ -622,6 +638,9 @@ impl TuiApp {
             follow_bottom: true,
             last_total_lines: 0,
             last_viewport_height: 10,
+            kitty_graphics_enabled: false,
+            active_kitty_slot: None,
+            kitty_redraw_epoch: 0,
             tools_collapsed_default: true,
             reasoning_collapsed_default: true,
             slash_popup: None,
@@ -737,6 +756,7 @@ impl TuiApp {
         self.entries.clear();
         self.scroll_offset = 0;
         self.follow_bottom = true;
+        self.kitty_redraw_epoch = self.kitty_redraw_epoch.wrapping_add(1);
         self.mark_dirty();
     }
 

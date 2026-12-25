@@ -14,8 +14,8 @@ use ratatui::Frame;
 use crate::banner;
 use crate::receipt::ReceiptStatus;
 use crate::tui::app::{
-    ApprovalModal, FilePopup, NoticeKind, PickerKind, PickerModal, SlashPopup, ToolRunStatus,
-    TranscriptEntry, TuiApp, ViewerKind, ViewerModal,
+    ApprovalModal, FilePopup, KittyLogoSlot, NoticeKind, PickerKind, PickerModal, SlashPopup,
+    ToolRunStatus, TranscriptEntry, TuiApp, ViewerKind, ViewerModal,
 };
 use crate::tui::markdown::{render_markdown, style_diff_line};
 use crate::ui::VerifyGateStatus;
@@ -28,6 +28,7 @@ const MUTED: Color = Color::DarkGray;
 pub fn draw(frame: &mut Frame, app: &mut TuiApp) {
     let area = frame.area();
     if area.width < 10 || area.height < 6 {
+        app.active_kitty_slot = None;
         let tiny = Paragraph::new("Terminal too small");
         frame.render_widget(tiny, area);
         return;
@@ -72,21 +73,66 @@ pub fn draw(frame: &mut Frame, app: &mut TuiApp) {
 fn render_transcript(frame: &mut Frame, area: Rect, app: &mut TuiApp) {
     // Inside the borders and the padding.
     let inner_width = area.width.saturating_sub(4).max(1) as usize;
-    let mut lines: Vec<Line<'static>> = Vec::new();
+    let mut wrapped_lines: Vec<Line<'static>> = Vec::new();
+    // Wrapped line index ranges `(start, row_count)` containing full-width
+    // `"Cricket L I"` banners eligible for Kitty RGBA overlay replacement.
+    let mut logo_ranges: Vec<(usize, usize)> = Vec::new();
 
     if app.entries.is_empty() {
-        lines.extend(build_welcome_card(app, inner_width));
+        let mut raw = Vec::new();
+        let banner_range = build_welcome_card_with_banner_range(app, inner_width, &mut raw);
+        let base_idx = wrapped_lines.len();
+        let mut mapped_start = None;
+        let mut mapped_count = 0usize;
+        for (idx, line) in raw.into_iter().enumerate() {
+            let start_now = wrapped_lines.len();
+            let pieces = wrap_line(line, inner_width);
+            if let Some((b_start, b_len)) = banner_range {
+                if idx == b_start {
+                    mapped_start = Some(start_now);
+                }
+                if idx >= b_start && idx < b_start + b_len {
+                    mapped_count += pieces.len();
+                }
+            }
+            wrapped_lines.extend(pieces);
+        }
+        let _ = base_idx;
+        if let Some(start) = mapped_start {
+            if mapped_count > 0 {
+                logo_ranges.push((start, mapped_count));
+            }
+        }
     } else {
         for entry in &app.entries {
-            append_entry_lines(&mut lines, entry, app, inner_width);
-            lines.push(Line::from(""));
+            let mut raw = Vec::new();
+            let banner_range = append_entry_lines(&mut raw, entry, app, inner_width);
+            raw.push(Line::from(""));
+            let mut mapped_start = None;
+            let mut mapped_count = 0usize;
+            for (idx, line) in raw.into_iter().enumerate() {
+                let start_now = wrapped_lines.len();
+                let pieces = wrap_line(line, inner_width);
+                if let Some((b_start, b_len)) = banner_range {
+                    if idx == b_start {
+                        mapped_start = Some(start_now);
+                    }
+                    if idx >= b_start && idx < b_start + b_len {
+                        mapped_count += pieces.len();
+                    }
+                }
+                wrapped_lines.extend(pieces);
+            }
+            if let Some(start) = mapped_start {
+                if mapped_count > 0 {
+                    logo_ranges.push((start, mapped_count));
+                }
+            }
         }
     }
 
-    let lines: Vec<Line<'static>> = lines.into_iter().flat_map(|line| wrap_line(line, inner_width)).collect();
-
     let viewport_height = area.height.saturating_sub(2);
-    let total_lines = lines.len().min(u16::MAX as usize) as u16;
+    let total_lines = wrapped_lines.len().min(u16::MAX as usize) as u16;
     app.last_viewport_height = viewport_height;
     app.last_total_lines = total_lines;
 
@@ -95,6 +141,37 @@ fn render_transcript(frame: &mut Frame, area: Rect, app: &mut TuiApp) {
         app.scroll_offset = max_scroll;
     } else if app.scroll_offset > max_scroll {
         app.scroll_offset = max_scroll;
+    }
+
+    // Show the Kitty RGBA logo ONLY when enabled, wide enough, fully visible
+    // inside the viewport, and completely uncovered by any popup or modal.
+    // Otherwise keep the 2x2 Unicode block lines intact as the seamless fallback.
+    let uncovered = app.slash_popup.is_none()
+        && app.file_popup.is_none()
+        && app.approval_modal.is_none()
+        && app.viewer_modal.is_none()
+        && app.picker_modal.is_none();
+    let vis_start = app.scroll_offset as usize;
+    let vis_end = vis_start.saturating_add(viewport_height as usize);
+
+    app.active_kitty_slot = None;
+    if app.kitty_graphics_enabled && uncovered && inner_width >= banner::BANNER_MIN_WIDTH {
+        if let Some(&(start, row_count)) = logo_ranges
+            .iter()
+            .rev()
+            .find(|&&(s, len)| s >= vis_start && s.saturating_add(len) <= vis_end)
+        {
+            for slot_line in &mut wrapped_lines[start..start + row_count] {
+                *slot_line = Line::from("");
+            }
+            let rel_row = (start - vis_start) as u16;
+            app.active_kitty_slot = Some(KittyLogoSlot {
+                col: area.x.saturating_add(2),
+                row: area.y.saturating_add(1).saturating_add(rel_row),
+                max_cols: inner_width.min(u16::MAX as usize) as u16,
+                rows: row_count.min(u16::MAX as usize) as u16,
+            });
+        }
     }
 
     let mut title_spans = vec![
@@ -118,7 +195,7 @@ fn render_transcript(frame: &mut Frame, area: Rect, app: &mut TuiApp) {
         .title(Line::from(title_spans))
         .padding(Padding::horizontal(1));
 
-    let paragraph = Paragraph::new(lines)
+    let paragraph = Paragraph::new(wrapped_lines)
         .block(block)
         .scroll((app.scroll_offset, 0));
 
@@ -140,11 +217,18 @@ fn render_transcript(frame: &mut Frame, area: Rect, app: &mut TuiApp) {
     }
 }
 
-/// Build the Orbitron `"Cricket L I"` welcome card shown on startup.
-fn build_welcome_card(app: &TuiApp, inner_width: usize) -> Vec<Line<'static>> {
-    let mut lines = Vec::new();
+/// Build the Orbitron `"Cricket L I"` welcome card shown on startup, returning
+/// the `(start_row, row_count)` of the embedded full-width wordmark when wide
+/// enough for a Kitty graphics overlay.
+fn build_welcome_card_with_banner_range(
+    app: &TuiApp,
+    inner_width: usize,
+    lines: &mut Vec<Line<'static>>,
+) -> Option<(usize, usize)> {
     lines.push(Line::from(""));
+    let banner_start = lines.len();
     let wordmark = banner::render_ratatui_banner(inner_width);
+    let banner_rows = wordmark.lines.len();
     lines.extend(wordmark.lines);
     lines.push(Line::from(""));
 
@@ -188,7 +272,8 @@ fn build_welcome_card(app: &TuiApp, inner_width: usize) -> Vec<Line<'static>> {
             Span::styled(desc, Style::default().fg(Color::Gray)),
         ]));
     }
-    lines
+    (inner_width >= banner::BANNER_MIN_WIDTH && banner_rows > 0)
+        .then_some((banner_start, banner_rows))
 }
 
 fn append_entry_lines(
@@ -196,7 +281,8 @@ fn append_entry_lines(
     entry: &TranscriptEntry,
     app: &TuiApp,
     inner_width: usize,
-) {
+) -> Option<(usize, usize)> {
+    let mut banner_range = None;
     match entry {
         TranscriptEntry::User { text } => {
             out.push(Line::from(vec![
@@ -333,9 +419,14 @@ fn append_entry_lines(
         }
         TranscriptEntry::Notice { kind, text } => {
             if *kind == NoticeKind::About {
+                let b_start = out.len();
                 let wordmark = banner::render_ratatui_banner(inner_width);
+                let b_len = wordmark.lines.len();
                 out.extend(wordmark.lines);
                 out.push(Line::from(""));
+                if inner_width >= banner::BANNER_MIN_WIDTH && b_len > 0 {
+                    banner_range = Some((b_start, b_len));
+                }
             }
             let (label, color) = match kind {
                 NoticeKind::Info | NoticeKind::About => ("ℹ", Color::Cyan),
@@ -361,6 +452,7 @@ fn append_entry_lines(
             }
         }
     }
+    banner_range
 }
 
 fn render_composer(frame: &mut Frame, area: Rect, app: &TuiApp) {

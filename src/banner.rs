@@ -376,13 +376,21 @@ pub fn should_show_banner(
         && receipt_format != ReceiptFormat::Json
 }
 
-/// Whether the current terminal supports the Kitty Graphics Protocol outside
-/// alternate-screen mode.
+/// Fixed Kitty Graphics Protocol image ID used for the Cricket wordmark so
+/// TUI overlay replacement and deletion never interfere with other images.
+pub const KITTY_LOGO_IMAGE_ID: u32 = 0x4352_4943;
+
+/// Default fallback cell pixel dimensions `(width_px, height_px)` when a
+/// terminal supports Kitty graphics but does not populate `ws_xpixel`/`ws_ypixel`.
+const DEFAULT_CELL_PX: (u16, u16) = (9, 18);
+
+/// Whether the current terminal supports the Kitty Graphics Protocol.
 pub fn supports_kitty_graphics() -> bool {
     supports_kitty_graphics_env(
         std::env::var("KITTY_WINDOW_ID").ok().as_deref(),
         std::env::var("TERM").ok().as_deref(),
         std::env::var("TERM_PROGRAM").ok().as_deref(),
+        std::env::var("KONSOLE_VERSION").ok().as_deref(),
         std::env::var("TMUX").ok().as_deref(),
         std::env::var("NO_COLOR").ok().as_deref(),
         std::env::var("CRICKET_NO_KITTY").ok().as_deref(),
@@ -393,6 +401,7 @@ pub(crate) fn supports_kitty_graphics_env(
     kitty_window_id: Option<&str>,
     term: Option<&str>,
     term_program: Option<&str>,
+    konsole_version: Option<&str>,
     tmux: Option<&str>,
     no_color: Option<&str>,
     no_kitty: Option<&str>,
@@ -407,19 +416,21 @@ pub(crate) fn supports_kitty_graphics_env(
     if kitty_window_id.map(|v| !v.is_empty()).unwrap_or(false) {
         return true;
     }
+    if konsole_version.map(|v| !v.is_empty()).unwrap_or(false) {
+        return true;
+    }
     if matches!(term, Some("xterm-kitty" | "xterm-ghostty")) {
         return true;
     }
     matches!(
         term_program.map(|s| s.to_ascii_lowercase()).as_deref(),
-        Some("ghostty" | "wezterm" | "kitty")
+        Some("ghostty" | "wezterm" | "kitty" | "konsole")
     )
 }
 
-/// Render a crisp 32-bit RGBA Kitty Graphics Protocol payload (`a=T,f=32`)
-/// for `"Cricket L I"`, chunked to <= 4096 base64 bytes per APC sequence.
-pub fn render_kitty_rgba(height_px: u32) -> Option<String> {
-    let scale = (height_px.clamp(24, 160)) as f32;
+/// Rasterize `"Cricket L I"` to a padded 32-bit RGBA buffer `(width, height, rgba_bytes)`.
+fn rasterize_wordmark_rgba(scale_px: f32) -> Option<(usize, usize, Vec<u8>)> {
+    let scale = scale_px.clamp(20.0, 220.0);
     let grid = rasterize_wordmark(scale, scale, scale * 0.03);
     if grid.width == 0 || grid.height == 0 {
         return None;
@@ -450,8 +461,11 @@ pub fn render_kitty_rgba(height_px: u32) -> Option<String> {
             rgba[idx + 3] = alpha;
         }
     }
+    Some((w, h, rgba))
+}
 
-    let encoded = base64_encode(&rgba);
+fn encode_kitty_chunks(first_header: &str, rgba: &[u8]) -> String {
+    let encoded = base64_encode(rgba);
     const CHUNK_SIZE: usize = 4096;
     let chunks: Vec<&str> = encoded
         .as_bytes()
@@ -463,12 +477,93 @@ pub fn render_kitty_rgba(height_px: u32) -> Option<String> {
     for (i, chunk) in chunks.iter().enumerate() {
         let more = usize::from(i + 1 < chunks.len());
         if i == 0 {
-            let _ = write!(out, "\x1b_Ga=T,f=32,s={w},v={h},m={more};{chunk}\x1b\\");
+            let _ = write!(out, "\x1b_G{first_header},m={more};{chunk}\x1b\\");
         } else {
             let _ = write!(out, "\x1b_Gm={more};{chunk}\x1b\\");
         }
     }
-    Some(out)
+    out
+}
+
+/// Render a crisp 32-bit RGBA Kitty Graphics Protocol payload (`a=T,f=32`)
+/// for `"Cricket L I"`, chunked to <= 4096 base64 bytes per APC sequence.
+pub fn render_kitty_rgba(height_px: u32) -> Option<String> {
+    let (w, h, rgba) = rasterize_wordmark_rgba(height_px.clamp(24, 160) as f32)?;
+    let header = format!("a=T,f=32,s={w},v={h},q=2");
+    Some(encode_kitty_chunks(&header, &rgba))
+}
+
+/// Render a Kitty Graphics Protocol RGBA logo sized from the terminal's real
+/// cell dimensions `(cell_w_px, cell_h_px)` to fit strictly within
+/// `(max_cols, rows)` cells, tagged with `image_id`, `C=1` (no cursor move),
+/// and `q=2` (suppress terminal responses).
+///
+/// Returns `(apc_payload, placed_cols, placed_rows)`.
+pub fn render_kitty_rgba_for_cells(
+    image_id: u32,
+    max_cols: u16,
+    rows: u16,
+    cell_px: (u16, u16),
+) -> Option<(String, u16, u16)> {
+    if max_cols == 0 || rows == 0 {
+        return None;
+    }
+    let cell_w = cell_px.0.max(1) as f32;
+    let cell_h = cell_px.1.max(1) as f32;
+    let max_w_px = (max_cols as f32) * cell_w;
+    let target_h_px = ((rows as f32) * cell_h * 0.88).clamp(24.0, 220.0);
+
+    // First rasterize at target height, then scale down proportionally if the
+    // rendered width would exceed `max_cols` cells.
+    let (mut w, mut h, mut rgba) = rasterize_wordmark_rgba(target_h_px)?;
+    if (w as f32) > max_w_px {
+        let ratio = (max_w_px / (w as f32)).clamp(0.1, 1.0);
+        let scaled = rasterize_wordmark_rgba((target_h_px * ratio).max(20.0))?;
+        w = scaled.0;
+        h = scaled.1;
+        rgba = scaled.2;
+    }
+
+    let placed_cols = ((w as f32 / cell_w).ceil() as u16).clamp(1, max_cols);
+    let placed_rows = ((h as f32 / cell_h).ceil() as u16).clamp(1, rows);
+    let header = format!(
+        "a=T,f=32,s={w},v={h},c={placed_cols},r={placed_rows},i={image_id},C=1,q=2"
+    );
+    let payload = encode_kitty_chunks(&header, &rgba);
+    Some((payload, placed_cols, placed_rows))
+}
+
+/// Build the escape sequence to position the cursor at 0-indexed `(col, row)`,
+/// draw a Kitty graphics payload without disturbing the cursor (`\x1b7` / `\x1b8`),
+/// and restore cursor state.
+pub fn kitty_draw_at(col: u16, row: u16, payload: &str) -> String {
+    format!(
+        "\x1b7\x1b[{};{}H{payload}\x1b8",
+        row.saturating_add(1),
+        col.saturating_add(1)
+    )
+}
+
+/// Build the Kitty Graphics Protocol deletion sequence for `image_id`
+/// (`d=I` frees image data and removes all placements; `q=2` suppresses replies).
+pub fn kitty_delete_image(image_id: u32) -> String {
+    format!("\x1b_Ga=d,d=I,i={image_id},q=2\x1b\\")
+}
+
+/// Query the terminal's pixel cell size `(cell_width_px, cell_height_px)` via
+/// `TIOCGWINSZ` on Unix, falling back to [`DEFAULT_CELL_PX`] if unavailable.
+pub fn terminal_cell_size_px() -> (u16, u16) {
+    #[cfg(unix)]
+    {
+        if let Some(ws) = query_unix_winsize() {
+            if ws.ws_col > 0 && ws.ws_row > 0 && ws.ws_xpixel > 0 && ws.ws_ypixel > 0 {
+                let cw = (ws.ws_xpixel / ws.ws_col).clamp(4, 64);
+                let ch = (ws.ws_ypixel / ws.ws_row).clamp(8, 128);
+                return (cw, ch);
+            }
+        }
+    }
+    DEFAULT_CELL_PX
 }
 
 /// Render the startup banner for the interactive REPL: uses Kitty Graphics
@@ -483,6 +578,37 @@ pub fn render_startup_banner(width: usize, use_color: bool, allow_kitty: bool) -
     render_ansi_banner(width, use_color)
 }
 
+#[cfg(unix)]
+#[repr(C)]
+struct UnixWinsize {
+    ws_row: u16,
+    ws_col: u16,
+    ws_xpixel: u16,
+    ws_ypixel: u16,
+}
+
+#[cfg(unix)]
+fn query_unix_winsize() -> Option<UnixWinsize> {
+    extern "C" {
+        fn ioctl(fd: i32, request: u64, ...) -> i32;
+    }
+    // TIOCGWINSZ on Linux is 0x5413; macOS/BSD is 0x40087468.
+    #[cfg(target_os = "linux")]
+    const TIOCGWINSZ: u64 = 0x5413;
+    #[cfg(not(target_os = "linux"))]
+    const TIOCGWINSZ: u64 = 0x4008_7468;
+
+    let mut ws = UnixWinsize {
+        ws_row: 0,
+        ws_col: 0,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    // Safety: standard POSIX TIOCGWINSZ ioctl on stdout (fd 1).
+    let rc = unsafe { ioctl(1, TIOCGWINSZ, &mut ws) };
+    (rc == 0).then_some(ws)
+}
+
 /// Detect current terminal column width (checks `COLUMNS`, then `TIOCGWINSZ`
 /// on Unix, defaulting to 80).
 pub fn terminal_width() -> usize {
@@ -495,32 +621,10 @@ pub fn terminal_width() -> usize {
     }
     #[cfg(unix)]
     {
-        #[repr(C)]
-        struct Winsize {
-            ws_row: u16,
-            ws_col: u16,
-            ws_xpixel: u16,
-            ws_ypixel: u16,
-        }
-        extern "C" {
-            fn ioctl(fd: i32, request: u64, ...) -> i32;
-        }
-        // TIOCGWINSZ on Linux is 0x5413; macOS/BSD is 0x40087468.
-        #[cfg(target_os = "linux")]
-        const TIOCGWINSZ: u64 = 0x5413;
-        #[cfg(not(target_os = "linux"))]
-        const TIOCGWINSZ: u64 = 0x4008_7468;
-
-        let mut ws = Winsize {
-            ws_row: 0,
-            ws_col: 0,
-            ws_xpixel: 0,
-            ws_ypixel: 0,
-        };
-        // Safety: standard POSIX TIOCGWINSZ ioctl on stdout (fd 1).
-        let rc = unsafe { ioctl(1, TIOCGWINSZ, &mut ws) };
-        if rc == 0 && ws.ws_col > 0 {
-            return ws.ws_col as usize;
+        if let Some(ws) = query_unix_winsize() {
+            if ws.ws_col > 0 {
+                return ws.ws_col as usize;
+            }
         }
     }
     80
@@ -763,13 +867,18 @@ mod tests {
 
     #[test]
     fn kitty_detection_and_rgba_chunking_work() {
-        assert!(supports_kitty_graphics_env(Some("1"), None, None, None, None, None));
-        assert!(supports_kitty_graphics_env(None, Some("xterm-kitty"), None, None, None, None));
-        assert!(supports_kitty_graphics_env(None, None, Some("ghostty"), None, None, None));
-        assert!(!supports_kitty_graphics_env(Some("1"), None, None, Some("/tmp/tmux"), None, None));
-        assert!(!supports_kitty_graphics_env(Some("1"), None, None, None, Some("1"), None));
-        assert!(!supports_kitty_graphics_env(Some("1"), None, None, None, None, Some("1")));
-        assert!(!supports_kitty_graphics_env(None, Some("xterm-256color"), None, None, None, None));
+        assert!(supports_kitty_graphics_env(Some("1"), None, None, None, None, None, None));
+        assert!(supports_kitty_graphics_env(None, Some("xterm-kitty"), None, None, None, None, None));
+        assert!(supports_kitty_graphics_env(None, None, Some("ghostty"), None, None, None, None));
+        assert!(supports_kitty_graphics_env(None, None, Some("WezTerm"), None, None, None, None));
+        // Konsole detection via KONSOLE_VERSION (and TERM_PROGRAM=konsole)
+        assert!(supports_kitty_graphics_env(None, Some("xterm-256color"), None, Some("241201"), None, None, None));
+        assert!(supports_kitty_graphics_env(None, None, Some("Konsole"), None, None, None, None));
+        // Suppressed under tmux, NO_COLOR, CRICKET_NO_KITTY, or unsupported terminals
+        assert!(!supports_kitty_graphics_env(Some("1"), None, None, Some("241201"), Some("/tmp/tmux"), None, None));
+        assert!(!supports_kitty_graphics_env(Some("1"), None, None, Some("241201"), None, Some("1"), None));
+        assert!(!supports_kitty_graphics_env(Some("1"), None, None, Some("241201"), None, None, Some("1")));
+        assert!(!supports_kitty_graphics_env(None, Some("xterm-256color"), None, None, None, None, None));
 
         let payload = render_kitty_rgba(40).expect("kitty rgba payload");
         assert!(payload.starts_with("\x1b_Ga=T,f=32,s="));
@@ -778,6 +887,21 @@ mod tests {
             payload.contains("m=0;"),
             "final chunk must terminate with m=0"
         );
+
+        let (placed, cols, rows) =
+            render_kitty_rgba_for_cells(KITTY_LOGO_IMAGE_ID, 67, 5, (9, 18)).expect("placed kitty");
+        assert!(cols >= 1 && cols <= 67, "cols={cols}");
+        assert!(rows >= 1 && rows <= 5, "rows={rows}");
+        assert!(placed.contains(&format!("i={KITTY_LOGO_IMAGE_ID}")));
+        assert!(placed.contains("C=1"));
+        assert!(placed.contains("q=2"));
+
+        let drawn = kitty_draw_at(2, 3, &placed);
+        assert!(drawn.starts_with("\x1b7\x1b[4;3H"));
+        assert!(drawn.ends_with("\x1b8"));
+
+        let del = kitty_delete_image(KITTY_LOGO_IMAGE_ID);
+        assert_eq!(del, format!("\x1b_Ga=d,d=I,i={KITTY_LOGO_IMAGE_ID},q=2\x1b\\"));
     }
 
     #[test]

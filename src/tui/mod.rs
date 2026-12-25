@@ -51,13 +51,27 @@ static PANIC_HOOK_INSTALLED: Once = Once::new();
 /// Whether the TUI has the terminal, so that nothing else may print to it.
 static ON_SCREEN: AtomicBool = AtomicBool::new(false);
 
+/// Whether a Kitty Graphics Protocol logo image is currently placed on screen
+/// and must be deleted before leaving alternate screen or panicking.
+static KITTY_IMAGE_ACTIVE: AtomicBool = AtomicBool::new(false);
+
 pub fn on_screen() -> bool {
     ON_SCREEN.load(Ordering::Relaxed)
+}
+
+fn clear_kitty_logo_overlay() {
+    if KITTY_IMAGE_ACTIVE.swap(false, Ordering::Relaxed) {
+        let seq = crate::banner::kitty_delete_image(crate::banner::KITTY_LOGO_IMAGE_ID);
+        let mut out = io::stdout();
+        let _ = out.write_all(seq.as_bytes());
+        let _ = out.flush();
+    }
 }
 
 /// Unconditionally restore terminal state (idempotent; safe in `Drop` and panic
 /// hooks).
 pub fn restore_terminal_state() {
+    clear_kitty_logo_overlay();
     let mut out = io::stdout();
     let _ = execute!(
         out,
@@ -267,6 +281,7 @@ pub async fn run_tui(
         agent.telemetry_snapshot(),
         worktree_branch,
     );
+    app.kitty_graphics_enabled = crate::banner::supports_kitty_graphics();
     let existing = agent.conversation_messages();
     if !existing.is_empty() {
         app.load_messages(&existing);
@@ -284,6 +299,9 @@ pub async fn run_tui(
     let mut bg_task: Option<tokio::task::JoinHandle<BgTaskOutcome>> = None;
     let mut spinner_interval = tokio::time::interval(Duration::from_millis(120));
     spinner_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    // Tracks the currently placed Kitty logo overlay `(slot, term_w, term_h, epoch)`
+    // so we delete/replace it on scroll, resize, `/clear`, popups, modals, or suspend.
+    let mut last_kitty_state: Option<(crate::tui::app::KittyLogoSlot, u16, u16, u64)> = None;
 
     let run_result: Result<()> = loop {
         // Dirty-gated redraw: only paint when state has changed.
@@ -292,6 +310,35 @@ pub async fn run_tui(
                 break Err(e).context("Failed to draw TUI frame");
             }
             app.clear_dirty();
+
+            // Synchronize optional Kitty Graphics Protocol logo overlay after ratatui paints.
+            let term_size = guard
+                .terminal_mut()
+                .size()
+                .map(|s| (s.width, s.height))
+                .unwrap_or((0, 0));
+            let desired_kitty = app
+                .active_kitty_slot
+                .map(|slot| (slot, term_size.0, term_size.1, app.kitty_redraw_epoch));
+            if desired_kitty != last_kitty_state {
+                clear_kitty_logo_overlay();
+                if let Some((slot, _, _, _)) = desired_kitty {
+                    let cell_px = crate::banner::terminal_cell_size_px();
+                    if let Some((payload, _, _)) = crate::banner::render_kitty_rgba_for_cells(
+                        crate::banner::KITTY_LOGO_IMAGE_ID,
+                        slot.max_cols,
+                        slot.rows,
+                        cell_px,
+                    ) {
+                        let seq = crate::banner::kitty_draw_at(slot.col, slot.row, &payload);
+                        let mut out = io::stdout();
+                        if out.write_all(seq.as_bytes()).is_ok() && out.flush().is_ok() {
+                            KITTY_IMAGE_ACTIVE.store(true, Ordering::Relaxed);
+                        }
+                    }
+                }
+                last_kitty_state = desired_kitty;
+            }
         }
 
         // Wait reactively for input events, agent events, task completion, or
@@ -316,6 +363,7 @@ pub async fn run_tui(
                         TuiAction::None
                     }
                     Event::Resize(_, _) => {
+                        app.kitty_redraw_epoch = app.kitty_redraw_epoch.wrapping_add(1);
                         app.mark_dirty();
                         TuiAction::None
                     }
@@ -792,6 +840,8 @@ pub async fn run_tui(
                                     input_tx = new_tx;
                                     input_rx = new_rx;
                                     reader = InputReader::spawn(input_tx.clone());
+                                    last_kitty_state = None;
+                                    app.kitty_redraw_epoch = app.kitty_redraw_epoch.wrapping_add(1);
                                     app.mark_dirty();
                                 }
                                 if let Some(backend) = p.backend.clone() {
@@ -1265,6 +1315,7 @@ async fn handle_tui_slash_command(
                 *input_tx = new_tx;
                 *input_rx = new_rx;
                 *reader = InputReader::spawn(input_tx.clone());
+                app.kitty_redraw_epoch = app.kitty_redraw_epoch.wrapping_add(1);
                 app.mark_dirty();
             }
             match res {
@@ -1347,6 +1398,7 @@ async fn handle_tui_slash_command(
                 *input_tx = new_tx;
                 *input_rx = new_rx;
                 *reader = InputReader::spawn(input_tx.clone());
+                app.kitty_redraw_epoch = app.kitty_redraw_epoch.wrapping_add(1);
                 app.mark_dirty();
                 match res {
                     Ok(()) => app.push_notice(NoticeKind::Info, "Setup updated."),
@@ -2050,5 +2102,59 @@ mod tests {
             }
             other => panic!("expected CopyToClipboard, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn kitty_logo_reserves_blank_rows_when_uncovered_and_falls_back_to_blocks_otherwise() {
+        let mut app = sample_app();
+        app.kitty_graphics_enabled = true;
+
+        // 1. Wide uncovered welcome card -> reserves blank rows and reports KittyLogoSlot
+        let wide_kitty = render_to_string(&mut app, 100, 26);
+        let slot = app
+            .active_kitty_slot
+            .expect("expected active KittyLogoSlot on wide uncovered welcome card");
+        assert_eq!(slot.col, 2);
+        assert_eq!(slot.row, 2);
+        assert_eq!(slot.rows as usize, crate::banner::quadrant_dimensions().1);
+        assert!(
+            !wide_kitty.contains('▙') && !wide_kitty.contains('▛'),
+            "reserved Kitty rows should be blank, not quadrant blocks:\n{wide_kitty}"
+        );
+
+        // 2. Opening a `/` popup covers the viewport -> disables Kitty slot and restores blocks
+        app.handle_key(key(KeyCode::Char('/')));
+        assert!(app.slash_popup.is_some());
+        let covered = render_to_string(&mut app, 100, 26);
+        assert!(app.active_kitty_slot.is_none());
+        assert!(
+            covered.contains('█') || covered.contains('▀') || covered.contains('▄'),
+            "expected block fallback when popup is open:\n{covered}"
+        );
+
+        // 3. Narrow terminal (< 68 cols) -> disables Kitty slot and shows compact wordmark
+        app.handle_key(key(KeyCode::Esc));
+        app.composer.clear();
+        let narrow = render_to_string(&mut app, 60, 26);
+        assert!(app.active_kitty_slot.is_none());
+        assert!(narrow.contains("Cricket L I"), "{narrow}");
+
+        // 4. `/about` notice reserves Kitty slot when fully visible, falls back when scrolled off
+        app.push_notice(NoticeKind::About, "Cricket v0.1.0\nActive: mistral");
+        let _about_full = render_to_string(&mut app, 100, 26);
+        assert!(
+            app.active_kitty_slot.is_some(),
+            "expected active KittyLogoSlot for fully visible /about notice"
+        );
+
+        // Push enough lines below `/about` that scrolling to the bottom clips the logo
+        for i in 0..30 {
+            app.push_notice(NoticeKind::Info, format!("line {i}"));
+        }
+        let _scrolled = render_to_string(&mut app, 100, 26);
+        assert!(
+            app.active_kitty_slot.is_none(),
+            "KittyLogoSlot must clear when /about logo scrolls out of view"
+        );
     }
 }
