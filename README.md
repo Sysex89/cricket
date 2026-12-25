@@ -468,7 +468,7 @@ and flags claims of edits or passing tests when no edit or check was observed.
 | `mcp_search` | Search and unlock tools from connected `--mcp` servers | query |
 | `mcp_call` | Invoke an unlocked MCP tool without mutating tool schemas (destructive) | tool, arguments |
 | `bash` | Run a shell command with process-group timeout cleanup (destructive) | command, timeout, cwd |
-| `smoke_run` | Run a program briefly to catch startup/runtime crashes (destructive) | command, timeout, cwd |
+| `smoke_run` | Run a program briefly to catch startup/runtime crashes (destructive). One that needs a display runs on a virtual one if `xvfb-run` is installed, and otherwise counts as not checked | command, timeout, cwd |
 | `git` | Run an allowlisted git command without a shell | command, timeout, cwd |
 | `git_status`, `git_diff`, `git_log`, `git_add`, `git_commit` | Specialized git helpers (`status`/`diff`/`log` allowed in `--plan` mode) | see `--list-tools` |
 

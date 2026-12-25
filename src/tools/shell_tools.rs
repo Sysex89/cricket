@@ -110,6 +110,15 @@ impl ProcessGroupGuard {
     }
 
     pub(crate) fn kill_now(&self) {
+        self.signal(9);
+    }
+
+    /// Ask the group to exit, so that it can clean up after itself.
+    fn terminate(&self) {
+        self.signal(15);
+    }
+
+    fn signal(&self, signal: i32) {
         extern "C" {
             fn kill(pid: i32, sig: i32) -> i32;
         }
@@ -119,7 +128,7 @@ impl ProcessGroupGuard {
             // after `child.wait()` reaps the leader, so `-pgid` refers strictly
             // to this process group.
             unsafe {
-                kill(-pgid, 9);
+                kill(-pgid, signal);
             }
         }
     }
@@ -156,6 +165,10 @@ pub(crate) async fn kill_process_group(
         let _ = child.wait().await;
     }
 }
+
+/// How long a command that ran out of time gets to exit before it is killed.
+#[cfg(unix)]
+const TERMINATE_GRACE: Duration = Duration::from_millis(300);
 
 async fn run_with_timeout(
     command: &str,
@@ -254,7 +267,11 @@ async fn run_with_timeout(
         }
         Err(_elapsed) => {
             #[cfg(unix)]
-            kill_process_group(&mut child, &mut pg_guard).await;
+            {
+                pg_guard.terminate();
+                tokio::time::sleep(TERMINATE_GRACE).await;
+                kill_process_group(&mut child, &mut pg_guard).await;
+            }
             #[cfg(not(unix))]
             kill_process_group(&mut child).await;
             Ok(None)
@@ -375,6 +392,13 @@ pub async fn execute_user_shell(
 /// starting up, short enough not to stall the agent.
 const SMOKE_DEFAULT_TIMEOUT_SECS: u64 = 5;
 
+/// Some versions of `xvfb-run` sleep this long before starting the program.
+/// Without it, a short smoke run would end before the program had begun.
+const XVFB_RUN_START_SECS: u64 = 3;
+
+/// Starts the result of a smoke run that says nothing about the program.
+pub const SMOKE_NOT_RUN: &str = "SMOKE NOT RUN";
+
 /// Tool for smoke-running a program to catch runtime/startup errors that
 /// compiling or importing can't (e.g. a GUI that crashes the moment it builds
 /// its widgets, a server that dies on a bad config).
@@ -399,8 +423,8 @@ impl Tool for SmokeRunTool {
         "Smoke-run a program to catch runtime errors that compiling misses. Runs \
          the command briefly: a non-zero exit is a FAILURE (the crash output is \
          returned); exiting 0, or still running after the timeout (a GUI or server \
-         that started without crashing), is a PASS. Use after writing or editing \
-         runnable code."
+         that started without crashing), is a PASS. A program that needs a \
+         display gets a virtual one. Use after writing or editing runnable code."
     }
 
     fn parameters(&self) -> &str {
@@ -443,22 +467,87 @@ impl Tool for SmokeRunTool {
     }
 }
 
+/// Whether a program gave up because there was no screen to open a window on.
+/// It may have caught the error and exited with 0, so the exit code can't tell.
+fn lacks_display(output: &str) -> bool {
+    const COMPLAINTS: &[&str] = &[
+        "no display",                      // Tk, and most programs' own messages
+        "graphical display",
+        "needs a display",
+        "requires a display",
+        "connect to display",              // Tk, Qt
+        "open display",                    // GTK, X11
+        "display environment variable is missing", // GLFW
+        "nor display is set",              // winit
+        "nosuchdisplay",                   // pyglet
+        "no available video device",       // SDL, pygame
+    ];
+    let output = output.to_lowercase();
+    COMPLAINTS.iter().any(|complaint| output.contains(complaint))
+}
+
 async fn run_smoke(
     command: &str,
     timeout: u64,
     cwd: Option<&str>,
     sandbox: Option<&OsSandboxConfig>,
 ) -> Result<ShellOutcome> {
-    let timeout = timeout.clamp(1, MAX_TIMEOUT_SECS);
+    run_smoke_with(command, timeout, cwd, sandbox, "xvfb-run").await
+}
 
-    let Some(output) = run_with_timeout(command, timeout, cwd, sandbox).await? else {
+/// Commands don't see the user's display, so one that asks for a display is run
+/// again on a virtual one. If that doesn't help, the program was never tried.
+async fn run_smoke_with(
+    command: &str,
+    timeout: u64,
+    cwd: Option<&str>,
+    sandbox: Option<&OsSandboxConfig>,
+    xvfb_run: &str,
+) -> Result<ShellOutcome> {
+    let first = launch(command, &format!("{command}`"), timeout, cwd, sandbox).await?;
+    if !first.lacks_display {
+        return Ok(first.outcome);
+    }
+    let on_virtual = format!("{xvfb_run} -a sh -c {}", crate::agent::shell_quote(command));
+    let label = format!("{command}` on a virtual display");
+    let second = launch(&on_virtual, &label, timeout, cwd, sandbox).await?;
+    if second.lacks_display || second.exit_code == Some(127) {
+        return Ok(ShellOutcome::Failed(redact(&format!(
+            "{SMOKE_NOT_RUN}: `{command}` needs a display, and `{xvfb_run}` could not provide \
+             one. That is not a fault in the program: don't change it to pass without a \
+             display. Say that it was not run."
+        ), None)));
+    }
+    Ok(second.outcome)
+}
+
+struct Launched {
+    outcome: ShellOutcome,
+    /// `None` if it was still running when its time was up.
+    exit_code: Option<i32>,
+    lacks_display: bool,
+}
+
+/// Run `command` once. `label` names it in the result, after an opening backtick.
+async fn launch(
+    command: &str,
+    label: &str,
+    timeout: u64,
+    cwd: Option<&str>,
+    sandbox: Option<&OsSandboxConfig>,
+) -> Result<Launched> {
+    let timeout = timeout.clamp(1, MAX_TIMEOUT_SECS);
+    let start = if command.contains("xvfb-run") { XVFB_RUN_START_SECS } else { 0 };
+
+    let Some(output) = run_with_timeout(command, start + timeout, cwd, sandbox).await? else {
         // Still running when the grace period elapsed: it started without
         // crashing. The process group was killed and the shell reaped.
-        return Ok(ShellOutcome::Ok(redact(&format!(
-            "SMOKE OK: `{}` was still running after {}s with no early crash, \
+        let outcome = ShellOutcome::Ok(redact(&format!(
+            "SMOKE OK: `{} was still running after {}s with no early crash, \
              and was then stopped.",
-            command, timeout
-        ), None)));
+            label, timeout
+        ), None));
+        return Ok(Launched { outcome, exit_code: None, lacks_display: false });
     };
 
     let stdout_str = String::from_utf8_lossy(&output.stdout);
@@ -477,15 +566,20 @@ async fn run_smoke(
     let combined = truncate_or_offload("smoke_run", &combined, MAX_SHELL_OUTPUT_CHARS);
     let exit_code = output.status.code().unwrap_or(-1);
 
-    if exit_code == 0 {
-        Ok(ShellOutcome::Ok(redact(&format!("SMOKE OK: `{}` exited 0.\n{}", command, combined), None)))
+    let outcome = if exit_code == 0 {
+        ShellOutcome::Ok(redact(&format!("SMOKE OK: `{} exited 0.\n{}", label, combined), None))
     } else {
-        Ok(ShellOutcome::Failed(redact(&format!(
-            "SMOKE FAILED: `{}` crashed at runtime with exit code {} \
+        ShellOutcome::Failed(redact(&format!(
+            "SMOKE FAILED: `{} crashed at runtime with exit code {} \
              (it may still compile). Output:\n{}",
-            command, exit_code, combined
-        ), None)))
-    }
+            label, exit_code, combined
+        ), None))
+    };
+    Ok(Launched {
+        outcome,
+        exit_code: Some(exit_code),
+        lacks_display: lacks_display(&combined),
+    })
 }
 
 /// Launch `command` and judge whether it *starts cleanly*.
@@ -514,7 +608,11 @@ async fn smoke_run_checked_with_sandbox(
     cwd: Option<&str>,
     sandbox: Option<&OsSandboxConfig>,
 ) -> Result<String> {
-    match run_smoke(command, timeout, cwd, sandbox).await? {
+    checked(run_smoke(command, timeout, cwd, sandbox).await?)
+}
+
+fn checked(outcome: ShellOutcome) -> Result<String> {
+    match outcome {
         ShellOutcome::Ok(out) => Ok(out),
         ShellOutcome::Failed(msg) => Err(anyhow::anyhow!("{}", msg)),
     }
@@ -648,6 +746,71 @@ mod tests {
     }
 
     #[cfg(unix)]
+    /// A stand-in for `xvfb-run -a CMD…`; `setup` runs before the command.
+    #[cfg(unix)]
+    fn fake_xvfb_run(dir: &std::path::Path, setup: &str) -> String {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join("xvfb-run");
+        std::fs::write(&path, format!("#!/bin/sh\nshift\n{setup}\nexec \"$@\"\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path.to_str().unwrap().to_string()
+    }
+
+    #[cfg(unix)]
+    const NEEDS_DISPLAY: &str = "[ -n \"$DISPLAY\" ] || { echo 'no display name and no $DISPLAY environment variable' >&2; exit 1; }";
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn smoke_run_waits_for_xvfb_run_to_start_the_program() {
+        let dir = tempfile::tempdir().unwrap();
+        let xvfb = fake_xvfb_run(dir.path(), "sleep 3");
+        // One second is over long before xvfb-run gets to the program.
+        let result = smoke_run(&format!("{xvfb} -a sh -c 'echo bad colour >&2; exit 1'"), 1, None).await.unwrap();
+        assert!(result.starts_with("SMOKE FAILED") && result.contains("bad colour"), "got: {result}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn program_without_a_display_is_judged_on_a_virtual_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let xvfb = fake_xvfb_run(dir.path(), "export DISPLAY=:99");
+        for (then, verdict) in [("echo 'it'\\''s bad' >&2; exit 1", "SMOKE FAILED"), ("echo fine", "SMOKE OK"), ("sleep 30", "SMOKE OK")] {
+            let command = format!("{NEEDS_DISPLAY}; {then}");
+            let (ShellOutcome::Ok(out) | ShellOutcome::Failed(out)) =
+                run_smoke_with(&command, 1, None, None, &xvfb).await.unwrap();
+            assert!(out.starts_with(verdict), "{then}: {out}");
+            assert!(out.contains("virtual display") && !out.contains("no display name and no $DISPLAY environment variable\n"), "{out}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bowing_out_politely_without_a_display_is_not_a_pass() {
+        let dir = tempfile::tempdir().unwrap();
+        let xvfb = fake_xvfb_run(dir.path(), "export DISPLAY=:99");
+        let game = "[ -n \"$DISPLAY\" ] || { echo 'This game needs a graphical display.'; exit 0; }; echo bad colour; exit 1";
+        for (xvfb, verdict) in [(xvfb.as_str(), "SMOKE FAILED"), ("/nonexistent/xvfb-run", SMOKE_NOT_RUN)] {
+            let error = run_smoke_with(game, 5, None, None, xvfb).await.and_then(checked).unwrap_err();
+            assert!(error.to_string().starts_with(verdict), "{error}");
+        }
+        // Showing something is not the same as lacking a display.
+        let out = run_smoke_with("echo Displaying 3 results", 5, None, None, "false").await.and_then(checked).unwrap();
+        assert!(out.starts_with("SMOKE OK"), "{out}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn program_that_gets_no_display_is_not_called_broken() {
+        let dir = tempfile::tempdir().unwrap();
+        let no_help = fake_xvfb_run(dir.path(), "");
+        for xvfb in ["/nonexistent/xvfb-run", &no_help] {
+            let Err(error) = run_smoke_with(NEEDS_DISPLAY, 5, None, None, xvfb).await.and_then(checked) else {
+                panic!("a program that never ran must not pass");
+            };
+            assert!(error.to_string().starts_with(SMOKE_NOT_RUN), "{xvfb}: {error}");
+        }
+    }
+
     #[tokio::test]
     async fn smoke_run_timeout_kills_process_group_grandchild() {
         let dir = tempfile::tempdir().unwrap();

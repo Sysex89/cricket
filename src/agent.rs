@@ -32,6 +32,7 @@ use crate::session::{
 use crate::skills::{LoadSkillTool, SharedSkills, SkillCatalog};
 use crate::tools::offload::{with_offloader, OutputOffloader};
 use crate::tools::parse_tool_call;
+use crate::tools::shell_tools::SMOKE_NOT_RUN;
 use crate::tools::ToolRegistry;
 use crate::test_suite::{self, TestSuite, Verdict};
 
@@ -1886,7 +1887,7 @@ impl Agent {
                 let state = self.session.verification.as_ref().expect("agent verification initialized");
                 let changes = shell_changes(&hashes, &state.source_hashes);
                 self.with_receipt(|r| changes.into_iter().for_each(|c| r.record_change(c)));
-                if name == "smoke_run" && self.tool_executed {
+                if name == "smoke_run" && self.tool_executed && !result.contains(SMOKE_NOT_RUN) {
                     let command = self.receipt_text(args.get("command").and_then(|v| v.as_str()).unwrap_or(""));
                     let check = Check {
                         command,
@@ -3312,6 +3313,9 @@ impl Agent {
                 awaiting_tests.extend(covered.into_iter().map(|path| (path, None)));
                 if last { break None; }
                 continue;
+            }
+            if !passed && output.contains(SMOKE_NOT_RUN) {
+                break Some("it needs a display, and there was none to run it on".to_string());
             }
             self.record_gate_check(&verifier.command, verifier.check, passed, duration_ms);
             if passed {
@@ -6435,6 +6439,27 @@ mod tests {
 
     const WRONG_ADD: &str = "def add(a, b):\n    return a - b\n";
     const RIGHT_ADD: &str = "def add(a, b):\n    return a + b\n";
+
+    #[tokio::test]
+    async fn program_that_needs_a_display_is_unverified_not_broken() {
+        if !python3_available() {
+            eprintln!("skipping program_that_needs_a_display_is_unverified_not_broken: no python3");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        // Refuses every display, so the host having xvfb-run makes no difference.
+        let game = "raise SystemExit('_tkinter.TclError: no display name and no $DISPLAY environment variable')\n";
+        let mut agent = scripted_agent(std::fs::canonicalize(dir.path()).unwrap(), vec![
+            response("", vec![write_call("1", "game.py", game)]),
+            response("Here is the game.", vec![]),
+        ]);
+        let answer = agent.run_turn("write a game").await.unwrap();
+        assert!(answer.contains("Here is the game.") && answer.contains("display"), "{answer}");
+        assert!(!agent.conversation.get_messages().iter().any(|m| m.content.contains("Fix the problem above")));
+        let receipt = agent.take_receipt().unwrap();
+        assert_eq!(receipt.status, ReceiptStatus::Unverified);
+        assert!(receipt.checks.is_empty(), "nothing was checked: {receipt:?}");
+    }
 
     #[tokio::test]
     async fn verify_gate_rejects_code_that_fails_the_projects_tests() {

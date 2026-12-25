@@ -129,7 +129,8 @@ only — `src/main.rs` is the entrypoint. Rust 1.89+ is required.
   `.cricket/verify` > auto-detect (`cargo check`, `make`, `go build ./...`,
   `tsc --noEmit`, Godot, per-file Python/shell/JS), then the project's tests
   (cargo, Go, pytest/unittest, npm-style, `make test`). An explicit command
-  replaces both. Failing tests go back to the model once per change, then the
+  replaces both. A program that asks for a display is judged under `xvfb-run`;
+  without one it stays unverified, not failed. Failing tests go back to the model once per change, then the
   turn ends unverified. `--no-verify`, `--no-shell`,
   and `--plan` disable enforcement.
 - `search_docs` is suppressed under `--confine` and when `~/.cricket/docs` is
