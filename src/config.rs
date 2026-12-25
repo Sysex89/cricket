@@ -160,7 +160,12 @@ pub fn save_user_config_in(dir: &Path, cfg: &UserConfig) -> Result<PathBuf> {
 /// Describes where an active API key was resolved from (never contains the secret).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ApiKeySource {
-    ExplicitFlagOrEnv,
+    ExplicitFlag,
+    EnvVar(String),
+    AuthStore {
+        path: PathBuf,
+        provider: String,
+    },
     ProjectKeyFile(PathBuf),
     HomeKeyFile(PathBuf),
     None,
@@ -169,7 +174,11 @@ pub enum ApiKeySource {
 impl fmt::Display for ApiKeySource {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            ApiKeySource::ExplicitFlagOrEnv => write!(f, "--api-key / LLM_API_KEY"),
+            ApiKeySource::ExplicitFlag => write!(f, "--api-key"),
+            ApiKeySource::EnvVar(var) => write!(f, "env ({var})"),
+            ApiKeySource::AuthStore { path, provider } => {
+                write!(f, "auth.json [{provider}] ({})", path.display())
+            }
             ApiKeySource::ProjectKeyFile(p) => write!(f, "project file ({})", p.display()),
             ApiKeySource::HomeKeyFile(p) => write!(f, "home file ({})", p.display()),
             ApiKeySource::None => write!(f, "not configured"),
@@ -177,40 +186,158 @@ impl fmt::Display for ApiKeySource {
     }
 }
 
-/// Resolve the API key along with its non-secret source description.
-pub fn resolve_api_key_with_source(
+/// Infer the canonical credential key name (e.g. `"mistral"`, `"openrouter"`,
+/// `"openai"`, `"ollama"`, `"llamacpp"`) from a runtime [`Provider`] and
+/// optional endpoint URL.
+pub(crate) fn credential_provider_name(provider: Provider, api_url: Option<&str>) -> &'static str {
+    crate::catalog::CatalogProvider::from_config(provider, api_url).as_str()
+}
+
+/// Endpoint-aware API key resolver along with its non-secret source description
+/// using the full Phase 2 precedence chain:
+///
+/// 1. `--api-key` (explicit CLI flag)
+/// 2. Environment variables (`LLM_API_KEY`, then provider-specific env vars such
+///    as `MISTRAL_API_KEY`, `OPENROUTER_API_KEY`, `OPENAI_API_KEY`; for Jev:
+///    `JEV_API_KEY`, `TYPESAFE_API_KEY`)
+/// 3. `$CRICKET_HOME/auth.json` (`~/.cricket/auth.json`)
+/// 4. Legacy `key.<provider>` / `key` files in the project root, then
+///    `$CRICKET_HOME`
+pub fn resolve_api_key_with_source_for_endpoint(
     provider: Provider,
+    api_url: Option<&str>,
     explicit: Option<String>,
     codebase_path: &Path,
 ) -> (Option<String>, ApiKeySource) {
-    resolve_api_key_with_source_in(
-        provider,
+    let provider_name = credential_provider_name(provider, api_url);
+    resolve_provider_api_key_with_source(
+        provider_name,
         explicit,
         codebase_path,
         &crate::session::cricket_home(),
     )
 }
 
-pub(crate) fn resolve_api_key_with_source_in(
-    provider: Provider,
+/// Resolve an API key by canonical provider name (`mistral`, `openrouter`,
+/// `openai`, `jev`, custom provider, etc.) using real process environment vars.
+pub fn resolve_provider_api_key_with_source(
+    provider_name: &str,
     explicit: Option<String>,
     codebase_path: &Path,
     cricket_home: &Path,
 ) -> (Option<String>, ApiKeySource) {
+    resolve_provider_api_key_with_source_env(
+        provider_name,
+        explicit,
+        codebase_path,
+        cricket_home,
+        |var| std::env::var(var).ok(),
+    )
+}
+
+/// Resolve the TypeSafe Jev claim-checker API key using the exact precedence:
+/// `--judge-api-key` > `JEV_API_KEY` > `TYPESAFE_API_KEY` >
+/// `$CRICKET_HOME/auth.json` (`jev`/`typesafe`) > legacy `key.jev`/`key.typesafe`.
+pub fn resolve_judge_api_key_with_source(
+    explicit: Option<String>,
+    codebase_path: &Path,
+    cricket_home: &Path,
+) -> (Option<String>, ApiKeySource) {
+    resolve_provider_api_key_with_source("jev", explicit, codebase_path, cricket_home)
+}
+
+/// Core precedence resolver parameterized on environment lookup so unit tests
+/// remain completely deterministic and hermetic.
+pub(crate) fn resolve_provider_api_key_with_source_env<F>(
+    provider_name: &str,
+    explicit: Option<String>,
+    codebase_path: &Path,
+    cricket_home: &Path,
+    env_lookup: F,
+) -> (Option<String>, ApiKeySource)
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let normalized = crate::auth::normalize_provider_key(provider_name)
+        .unwrap_or_else(|_| provider_name.trim().to_ascii_lowercase());
+    let is_jev = normalized == "jev";
+
+    // 1. Explicit CLI flag (`--api-key` / `--judge-api-key`).
     if let Some(key) = explicit {
         let key = key.trim();
         if !key.is_empty() {
-            return (Some(key.to_string()), ApiKeySource::ExplicitFlagOrEnv);
+            crate::security::register_secret(key);
+            return (Some(key.to_string()), ApiKeySource::ExplicitFlag);
         }
     }
 
-    let provider_file = format!("key.{}", provider);
+    // 2. Environment variables (`LLM_API_KEY` for main LLM providers, then
+    //    provider-specific env vars such as `MISTRAL_API_KEY`,
+    //    `OPENROUTER_API_KEY`, `OPENAI_API_KEY`, or `JEV_API_KEY`/`TYPESAFE_API_KEY`).
+    let mut env_candidates = Vec::new();
+    if !is_jev && !matches!(normalized.as_str(), "ollama" | "llamacpp") {
+        env_candidates.push("LLM_API_KEY".to_string());
+    }
+    env_candidates.extend(crate::auth::provider_env_vars(&normalized));
+    for var in env_candidates {
+        if let Some(raw) = env_lookup(&var) {
+            let key = raw.trim();
+            if !key.is_empty() {
+                crate::security::register_secret(key);
+                debug!("Loaded API key for '{}' from env {}", normalized, var);
+                return (Some(key.to_string()), ApiKeySource::EnvVar(var));
+            }
+        }
+    }
+
+    // 3. `$CRICKET_HOME/auth.json` (`0o600` credential store, symlink-safe).
+    match crate::auth::AuthStore::load_from(cricket_home) {
+        Ok(store) => {
+            if let Some((matched_provider, cred)) = store.get(&normalized) {
+                let key = cred.api_key.trim();
+                if !key.is_empty() {
+                    crate::security::register_secret(key);
+                    let path = crate::auth::auth_store_path_in(cricket_home);
+                    debug!(
+                        "Loaded API key for '{}' from {}",
+                        matched_provider,
+                        path.display()
+                    );
+                    return (
+                        Some(key.to_string()),
+                        ApiKeySource::AuthStore {
+                            path,
+                            provider: matched_provider.to_string(),
+                        },
+                    );
+                }
+            }
+        }
+        Err(e) => {
+            log::warn!("Skipping auth.json during key resolution: {e}");
+        }
+    }
+
+    // 4. Legacy `key.<provider>` / `key` files in project root, then `$CRICKET_HOME`.
+    let legacy_names: Vec<String> = if is_jev {
+        vec!["key.jev".to_string(), "key.typesafe".to_string()]
+    } else if normalized == "openrouter" {
+        vec![
+            "key.openrouter".to_string(),
+            "key.openai".to_string(),
+            "key".to_string(),
+        ]
+    } else {
+        vec![format!("key.{normalized}"), "key".to_string()]
+    };
+
     for (root, is_home) in [(codebase_path, false), (cricket_home, true)] {
-        for name in [provider_file.as_str(), "key"] {
+        for name in &legacy_names {
             let path = root.join(name);
             if let Ok(content) = std::fs::read_to_string(&path) {
                 let key = content.trim();
                 if !key.is_empty() {
+                    crate::security::register_secret(key);
                     debug!("Loaded API key from {}", path.display());
                     let source = if is_home {
                         ApiKeySource::HomeKeyFile(path)
@@ -226,27 +353,27 @@ pub(crate) fn resolve_api_key_with_source_in(
     (None, ApiKeySource::None)
 }
 
-/// Resolve the API key for a provider.
+/// Resolve the API key for a provider and optional endpoint URL.
 ///
-/// Precedence: an explicit key (from `--api-key` / `LLM_API_KEY`) wins. Otherwise
-/// Cricket looks for a key file, checking the project root before the global
-/// Cricket home (`~/.cricket`); within each, the provider-specific name
-/// (`key.<provider>`, e.g. `key.mistral`) is tried before a generic `key` file.
+/// Precedence: `--api-key` > env vars (`LLM_API_KEY`, then provider-specific
+/// env vars like `MISTRAL_API_KEY`, `OPENROUTER_API_KEY`, `OPENAI_API_KEY`) >
+/// `~/.cricket/auth.json` (`CRICKET_HOME`) > legacy `key.<provider>` / `key`
+/// files (project root before `$CRICKET_HOME`).
 ///
 /// The value is always trimmed, so a trailing newline in a key file or env var —
 /// a common cause of spurious `401 Unauthorized` responses — never reaches the
 /// Authorization header.
-pub fn resolve_api_key(
+pub fn resolve_api_key_for_endpoint(
     provider: Provider,
+    api_url: Option<&str>,
     explicit: Option<String>,
     codebase_path: &Path,
 ) -> Option<String> {
-    let roots = [codebase_path.to_path_buf(), crate::session::cricket_home()];
-    resolve_api_key_in(provider, explicit, &roots)
+    resolve_api_key_with_source_for_endpoint(provider, api_url, explicit, codebase_path).0
 }
 
-/// Core of [`resolve_api_key`], parameterized on the directories to search so it
-/// can be tested without touching the real environment.
+/// Legacy file-only helper kept for hermetic unit tests on directory order.
+#[cfg(test)]
 fn resolve_api_key_in(
     provider: Provider,
     explicit: Option<String>,
@@ -1194,5 +1321,240 @@ mod tests {
         std::fs::write(dir.join("config.toml"), "provider = [unclosed").unwrap();
         assert!(load_user_config_from(&dir).is_err());
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn api_key_precedence_chain_flag_env_auth_json_legacy_files() {
+        let project = temp_dir("prec-project");
+        let home = temp_dir("prec-home");
+
+        // Populate every layer simultaneously to verify strict top-down precedence.
+        std::fs::write(home.join("key"), "home-generic-key-0001\n").unwrap();
+        std::fs::write(home.join("key.mistral"), "home-mistral-key-0002\n").unwrap();
+        std::fs::write(project.join("key"), "proj-generic-key-0003\n").unwrap();
+        std::fs::write(project.join("key.mistral"), "proj-mistral-key-0004\n").unwrap();
+
+        let mut store = crate::auth::AuthStore::default();
+        store
+            .set_credential(
+                "mistral",
+                "auth-json-mistral-key-0005".to_string(),
+                crate::auth::AuthMethod::ApiKey,
+                None,
+            )
+            .unwrap();
+        store.save_in(&home).unwrap();
+
+        let both_envs = |var: &str| match var {
+            "LLM_API_KEY" => Some("env-llm-key-0006".to_string()),
+            "MISTRAL_API_KEY" => Some("env-mistral-key-0007".to_string()),
+            _ => None,
+        };
+        let provider_env_only = |var: &str| match var {
+            "MISTRAL_API_KEY" => Some("env-mistral-key-0007".to_string()),
+            _ => None,
+        };
+        let no_env = |_: &str| None;
+
+        // 1. Explicit --api-key beats everything.
+        let (k, s) = resolve_provider_api_key_with_source_env(
+            "mistral",
+            Some("  cli-flag-key-0008 \n".to_string()),
+            &project,
+            &home,
+            both_envs,
+        );
+        assert_eq!(k.as_deref(), Some("cli-flag-key-0008"));
+        assert_eq!(s, ApiKeySource::ExplicitFlag);
+
+        // 2a. LLM_API_KEY beats provider-specific env & auth.json.
+        let (k, s) = resolve_provider_api_key_with_source_env(
+            "mistral",
+            None,
+            &project,
+            &home,
+            both_envs,
+        );
+        assert_eq!(k.as_deref(), Some("env-llm-key-0006"));
+        assert_eq!(s, ApiKeySource::EnvVar("LLM_API_KEY".to_string()));
+
+        // 2b. Provider-specific env (MISTRAL_API_KEY) beats auth.json.
+        let (k, s) = resolve_provider_api_key_with_source_env(
+            "mistral",
+            None,
+            &project,
+            &home,
+            provider_env_only,
+        );
+        assert_eq!(k.as_deref(), Some("env-mistral-key-0007"));
+        assert_eq!(s, ApiKeySource::EnvVar("MISTRAL_API_KEY".to_string()));
+
+        // 3. auth.json beats legacy project/home key files.
+        let (k, s) = resolve_provider_api_key_with_source_env(
+            "mistral",
+            None,
+            &project,
+            &home,
+            no_env,
+        );
+        assert_eq!(k.as_deref(), Some("auth-json-mistral-key-0005"));
+        assert_eq!(
+            s,
+            ApiKeySource::AuthStore {
+                path: home.join("auth.json"),
+                provider: "mistral".to_string(),
+            }
+        );
+
+        // 4. Without auth.json entry, project key.mistral > project key > home key.mistral > home key.
+        std::fs::remove_file(home.join("auth.json")).unwrap();
+        let (k, s) = resolve_provider_api_key_with_source_env(
+            "mistral",
+            None,
+            &project,
+            &home,
+            no_env,
+        );
+        assert_eq!(k.as_deref(), Some("proj-mistral-key-0004"));
+        assert_eq!(s, ApiKeySource::ProjectKeyFile(project.join("key.mistral")));
+
+        std::fs::remove_file(project.join("key.mistral")).unwrap();
+        let (k, s) = resolve_provider_api_key_with_source_env(
+            "mistral",
+            None,
+            &project,
+            &home,
+            no_env,
+        );
+        assert_eq!(k.as_deref(), Some("proj-generic-key-0003"));
+        assert_eq!(s, ApiKeySource::ProjectKeyFile(project.join("key")));
+
+        std::fs::remove_file(project.join("key")).unwrap();
+        let (k, s) = resolve_provider_api_key_with_source_env(
+            "mistral",
+            None,
+            &project,
+            &home,
+            no_env,
+        );
+        assert_eq!(k.as_deref(), Some("home-mistral-key-0002"));
+        assert_eq!(s, ApiKeySource::HomeKeyFile(home.join("key.mistral")));
+
+        std::fs::remove_file(home.join("key.mistral")).unwrap();
+        let (k, s) = resolve_provider_api_key_with_source_env(
+            "mistral",
+            None,
+            &project,
+            &home,
+            no_env,
+        );
+        assert_eq!(k.as_deref(), Some("home-generic-key-0001"));
+        assert_eq!(s, ApiKeySource::HomeKeyFile(home.join("key")));
+
+        for secret in [
+            "home-generic-key-0001",
+            "home-mistral-key-0002",
+            "proj-generic-key-0003",
+            "proj-mistral-key-0004",
+            "auth-json-mistral-key-0005",
+            "env-llm-key-0006",
+            "env-mistral-key-0007",
+            "cli-flag-key-0008",
+        ] {
+            crate::security::unregister_secret(secret);
+        }
+        std::fs::remove_dir_all(&project).ok();
+        std::fs::remove_dir_all(&home).ok();
+    }
+
+    #[test]
+    fn jev_key_precedence_ignores_llm_api_key_and_generic_key_file() {
+        let project = temp_dir("prec-jev-proj");
+        let home = temp_dir("prec-jev-home");
+
+        std::fs::write(project.join("key"), "llm-generic-file-key").unwrap();
+        std::fs::write(home.join("key.typesafe"), "legacy-typesafe-file-key").unwrap();
+
+        let llm_only = |var: &str| match var {
+            "LLM_API_KEY" => Some("should-not-match-jev".to_string()),
+            _ => None,
+        };
+
+        // LLM_API_KEY and generic `key` must NOT be used for Jev; falls through to key.typesafe.
+        let (k, s) = resolve_provider_api_key_with_source_env(
+            "jev",
+            None,
+            &project,
+            &home,
+            llm_only,
+        );
+        assert_eq!(k.as_deref(), Some("legacy-typesafe-file-key"));
+        assert_eq!(s, ApiKeySource::HomeKeyFile(home.join("key.typesafe")));
+
+        // auth.json["jev"] beats legacy key.typesafe.
+        let mut store = crate::auth::AuthStore::default();
+        store
+            .set_credential(
+                "jev",
+                "auth-json-jev-key-9001".to_string(),
+                crate::auth::AuthMethod::ApiKey,
+                None,
+            )
+            .unwrap();
+        store.save_in(&home).unwrap();
+        let (k, s) = resolve_provider_api_key_with_source_env(
+            "jev",
+            None,
+            &project,
+            &home,
+            llm_only,
+        );
+        assert_eq!(k.as_deref(), Some("auth-json-jev-key-9001"));
+        assert_eq!(
+            s,
+            ApiKeySource::AuthStore {
+                path: home.join("auth.json"),
+                provider: "jev".to_string(),
+            }
+        );
+
+        // TYPESAFE_API_KEY beats auth.json; JEV_API_KEY beats TYPESAFE_API_KEY.
+        let (k, s) = resolve_provider_api_key_with_source_env(
+            "jev",
+            None,
+            &project,
+            &home,
+            |v| match v {
+                "TYPESAFE_API_KEY" => Some("env-typesafe-key-9002".to_string()),
+                _ => None,
+            },
+        );
+        assert_eq!(k.as_deref(), Some("env-typesafe-key-9002"));
+        assert_eq!(s, ApiKeySource::EnvVar("TYPESAFE_API_KEY".to_string()));
+
+        let (k, s) = resolve_provider_api_key_with_source_env(
+            "jev",
+            None,
+            &project,
+            &home,
+            |v| match v {
+                "JEV_API_KEY" => Some("env-jev-key-9003".to_string()),
+                "TYPESAFE_API_KEY" => Some("env-typesafe-key-9002".to_string()),
+                _ => None,
+            },
+        );
+        assert_eq!(k.as_deref(), Some("env-jev-key-9003"));
+        assert_eq!(s, ApiKeySource::EnvVar("JEV_API_KEY".to_string()));
+
+        for secret in [
+            "legacy-typesafe-file-key",
+            "auth-json-jev-key-9001",
+            "env-typesafe-key-9002",
+            "env-jev-key-9003",
+        ] {
+            crate::security::unregister_secret(secret);
+        }
+        std::fs::remove_dir_all(&project).ok();
+        std::fs::remove_dir_all(&home).ok();
     }
 }

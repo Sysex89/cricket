@@ -7,11 +7,14 @@
 use log::{debug, warn};
 use serde_json::{json, Value};
 use std::fmt;
+use std::path::Path;
 use std::time::{Duration, Instant};
 
-use crate::config::redact_url_for_debug;
+use crate::auth::AuthStore;
+use crate::config::{self, redact_url_for_debug};
 use crate::obs;
 use crate::security;
+use crate::session;
 
 const MAX_ANSWER_CHARS: usize = 2_000;
 const CLAIM_THRESHOLD: f64 = 0.8;
@@ -63,6 +66,31 @@ pub struct ClaimEvaluation {
     pub claims_tests_ran: f64,
     pub claims_edits: f64,
     pub latency_ms: u64,
+}
+
+/// Resolve the TypeSafe Jev API key using the Phase 2 precedence chain:
+/// `--judge-api-key` > `JEV_API_KEY` > `TYPESAFE_API_KEY` >
+/// `$CRICKET_HOME/auth.json` (`jev`/`typesafe`) > legacy `key.jev`/`key.typesafe`.
+pub fn resolve_judge_api_key(explicit: Option<String>, codebase_path: &Path) -> Option<String> {
+    resolve_judge_api_key_in(explicit, codebase_path, &session::cricket_home())
+}
+
+pub(crate) fn resolve_judge_api_key_in(
+    explicit: Option<String>,
+    codebase_path: &Path,
+    cricket_home: &Path,
+) -> Option<String> {
+    config::resolve_judge_api_key_with_source(explicit, codebase_path, cricket_home).0
+}
+
+/// Optional fallback Jev API endpoint from `$CRICKET_HOME/auth.json` when
+/// neither `--judge-url` nor `TYPESAFE_API_URL` is provided.
+pub fn resolve_judge_api_url_from_auth(cricket_home: &Path) -> Option<String> {
+    let store = AuthStore::load_from(cricket_home).ok()?;
+    store
+        .get("jev")
+        .and_then(|(_, cred)| cred.base_url.clone())
+        .filter(|u| !u.trim().is_empty())
 }
 
 fn mode_name(mode: JudgeMode) -> &'static str {
@@ -481,5 +509,52 @@ mod tests {
             .await;
         let slow_cfg = test_config(JudgeMode::On, slow_server.uri());
         assert!(evaluate_claims(&slow_cfg, "tests pass", &[], &[]).await.is_empty());
+    }
+
+    #[test]
+    fn resolves_jev_key_and_base_url_from_auth_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let secret = "ts-jev-stored-secret-558811";
+        let mut store = AuthStore::default();
+        store
+            .set_credential(
+                "jev",
+                secret.to_string(),
+                crate::auth::AuthMethod::ApiKey,
+                Some("https://api.typesafe.example/v1/systemone".to_string()),
+            )
+            .unwrap();
+        store.save_in(dir.path()).unwrap();
+
+        let (resolved, source) = config::resolve_provider_api_key_with_source_env(
+            "jev",
+            None,
+            dir.path(),
+            dir.path(),
+            |_| None,
+        );
+        assert_eq!(resolved.as_deref(), Some(secret));
+        assert!(matches!(
+            source,
+            config::ApiKeySource::AuthStore { ref provider, .. } if provider == "jev"
+        ));
+        assert_eq!(
+            resolve_judge_api_url_from_auth(dir.path()).as_deref(),
+            Some("https://api.typesafe.example/v1/systemone")
+        );
+
+        // Explicit flag overrides auth.json.
+        let (override_key, override_src) = config::resolve_provider_api_key_with_source_env(
+            "jev",
+            Some("ts-explicit-flag-key-558812".to_string()),
+            dir.path(),
+            dir.path(),
+            |_| None,
+        );
+        assert_eq!(override_key.as_deref(), Some("ts-explicit-flag-key-558812"));
+        assert_eq!(override_src, config::ApiKeySource::ExplicitFlag);
+
+        security::unregister_secret(secret);
+        security::unregister_secret("ts-explicit-flag-key-558812");
     }
 }

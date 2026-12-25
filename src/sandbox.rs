@@ -558,10 +558,12 @@ mod tests {
         let outside = temp_root("bwrap-secrets-outside");
         let env_file = root.join(".env");
         let key_file = root.join("key.mistral");
+        let auth_file = root.join("auth.json");
         let cargo_toml = root.join("Cargo.toml");
         let key_rs = root.join("key.rs");
         std::fs::write(&env_file, "DUMMY=1").unwrap();
         std::fs::write(&key_file, "dummy-key").unwrap();
+        std::fs::write(&auth_file, r#"{"version":1,"providers":{}}"#).unwrap();
         std::fs::write(&cargo_toml, "[package]").unwrap();
         std::fs::write(&key_rs, "pub fn key() {}").unwrap();
 
@@ -592,7 +594,7 @@ mod tests {
         )
         .expect("root bind mount must be present");
 
-        for secret in [&env_file, &key_file] {
+        for secret in [&env_file, &key_file, &auth_file] {
             let mask_idx = find_subsequence(
                 &args,
                 &[

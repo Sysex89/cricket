@@ -8,6 +8,7 @@ use std::io::{IsTerminal, Write as _};
 use std::path::{Path, PathBuf};
 
 mod agent;
+mod auth;
 mod banner;
 mod cache_audit;
 mod catalog;
@@ -64,8 +65,8 @@ struct Args {
     #[arg(long, alias = "summary-model")]
     light_model: Option<String>,
 
-    /// API key for the LLM provider
-    #[arg(short, long, env = "LLM_API_KEY")]
+    /// API key for the LLM provider (overrides LLM_API_KEY, provider env vars, auth.json, and key files)
+    #[arg(short, long)]
     api_key: Option<String>,
 
     /// API endpoint URL (overrides default for provider)
@@ -210,8 +211,8 @@ struct Args {
     #[arg(long, default_value = "jev-1.14.0")]
     judge_model: String,
 
-    /// TypeSafe Jev API key
-    #[arg(long, env = "TYPESAFE_API_KEY")]
+    /// TypeSafe Jev API key (overrides JEV_API_KEY, TYPESAFE_API_KEY, auth.json, and key.jev)
+    #[arg(long)]
     judge_api_key: Option<String>,
 
     /// Connect an allowlisted stdio MCP server from ~/.cricket/mcp.json (repeatable)
@@ -248,9 +249,9 @@ enum CliCommand {
 
 #[derive(Subcommand, Debug, Clone, PartialEq, Eq)]
 enum AuthCliAction {
-    /// Log in to a provider (OAuth PKCE / guided key setup)
+    /// Log in to a provider (OpenRouter OAuth PKCE or guided masked key paste)
     Login {
-        /// Provider name (mistral, openai, openrouter, ollama, llamacpp)
+        /// Provider name (openrouter, mistral, openai, jev, custom, ...)
         provider: Option<String>,
         /// Avoid opening a browser (use manual code paste for SSH/headless)
         #[arg(long)]
@@ -258,9 +259,9 @@ enum AuthCliAction {
     },
     /// Show configured providers and API key resolution sources
     Status,
-    /// Remove stored credentials for a provider
+    /// Remove stored credentials for a provider from auth.json
     Logout {
-        /// Provider name (mistral, openai, openrouter)
+        /// Provider name (openrouter, mistral, openai, jev, custom, ...)
         provider: String,
     },
 }
@@ -472,6 +473,8 @@ async fn main() -> Result<()> {
 
     // Load optional persistent defaults from $CRICKET_HOME/config.toml (rejecting symlinks).
     let user_cfg = config::load_user_config().context("Failed to load config.toml")?;
+    // Pre-register any stored tokens from $CRICKET_HOME/auth.json for redaction.
+    auth::register_stored_secrets();
     let effective = resolve_effective_settings(&args, &user_cfg)?;
     let original_path = args.path.clone().unwrap_or_else(|| PathBuf::from("."));
 
@@ -486,8 +489,12 @@ async fn main() -> Result<()> {
 
     // Resolve the API key against the original codebase root (gitignored
     // key.<provider> files are not present in fresh worktrees).
-    let api_key =
-        config::resolve_api_key(effective.provider, args.api_key.clone(), &original_path);
+    let api_key = config::resolve_api_key_for_endpoint(
+        effective.provider,
+        effective.api_url.as_deref(),
+        args.api_key.clone(),
+        &original_path,
+    );
 
     let active_worktree = if let Some(ref wt_name) = args.worktree {
         let wt = worktree::WorktreeSession::create(&original_path, Some(wt_name.as_str()))
@@ -561,11 +568,17 @@ async fn main() -> Result<()> {
         }
     }
     agent.set_allow_shell(!args.no_shell);
+    let judge_api_key = judge::resolve_judge_api_key(args.judge_api_key.clone(), &original_path);
+    let judge_url = args
+        .judge_url
+        .clone()
+        .or_else(|| judge::resolve_judge_api_url_from_auth(&session::cricket_home()))
+        .unwrap_or_default();
     agent.set_judge(judge::JudgeConfig {
         mode: args.judge,
-        api_url: args.judge_url.unwrap_or_default(),
-        api_key: args.judge_api_key,
-        model: args.judge_model,
+        api_url: judge_url,
+        api_key: judge_api_key,
+        model: args.judge_model.clone(),
         timeout_secs: 5,
     });
     if !args.mcp.is_empty() {
@@ -676,6 +689,7 @@ async fn main() -> Result<()> {
             effective.receipt,
             &original_path,
             args.api_key.as_deref(),
+            args.judge_api_key.as_deref(),
         )
         .await;
         drop(agent);
@@ -712,10 +726,13 @@ async fn handle_cli_subcommand(
             let output = commands::handle_auth_action(
                 &mapped,
                 effective.provider,
+                effective.api_url.as_deref(),
                 original_path,
                 &session::cricket_home(),
                 args.api_key.as_deref(),
-            )?;
+                args.judge_api_key.as_deref(),
+            )
+            .await?;
             println!("{output}");
             Ok(())
         }
@@ -753,6 +770,7 @@ async fn run_interactive_mode(
     receipt_format: ReceiptFormat,
     original_root: &Path,
     explicit_api_key: Option<&str>,
+    explicit_judge_key: Option<&str>,
 ) -> Result<()> {
     let stdout_is_tty = std::io::stdout().is_terminal();
     if banner::should_show_banner(stdout_is_tty, false, false, false, receipt_format) {
@@ -828,6 +846,7 @@ async fn run_interactive_mode(
                             agent,
                             original_root,
                             explicit_api_key,
+                            explicit_judge_key,
                             stdout_is_tty,
                         )
                         .await?
@@ -901,6 +920,7 @@ async fn handle_slash_command(
     agent: &mut Agent,
     original_root: &Path,
     explicit_api_key: Option<&str>,
+    explicit_judge_key: Option<&str>,
     stdout_is_tty: bool,
 ) -> Result<bool> {
     match cmd {
@@ -1090,14 +1110,36 @@ async fn handle_slash_command(
             }
         },
         SlashCommand::Auth(action) => {
+            let mutates_creds = matches!(
+                action,
+                AuthAction::Login { .. } | AuthAction::Logout { .. }
+            );
             match commands::handle_auth_action(
                 &action,
                 agent.config().provider,
+                agent.config().api_url.as_deref(),
                 original_root,
                 &session::cricket_home(),
                 explicit_api_key,
-            ) {
-                Ok(msg) => println!("{msg}"),
+                explicit_judge_key,
+            )
+            .await
+            {
+                Ok(msg) => {
+                    println!("{msg}");
+                    if mutates_creds {
+                        match agent
+                            .refresh_auth(original_root, explicit_api_key, explicit_judge_key)
+                            .await
+                        {
+                            Ok(true) => {
+                                println!("Refreshed active session credentials.");
+                            }
+                            Ok(false) => {}
+                            Err(e) => warn!("Could not hot-refresh session credentials: {:#}", e),
+                        }
+                    }
+                }
                 Err(e) => error!("Auth error: {:#}", e),
             }
         }
@@ -1144,28 +1186,191 @@ async fn handle_slash_command(
                 );
             }
             SetupAction::Save => {
-                let mut next = config::load_user_config().unwrap_or_default();
-                let cp = CatalogProvider::from_config(
-                    agent.config().provider,
-                    agent.config().api_url.as_deref(),
+                save_agent_defaults_to_config(agent);
+            }
+            SetupAction::Wizard => {
+                let loaded = config::load_user_config().ok();
+                let path = config::user_config_path();
+                println!(
+                    "{}",
+                    commands::format_setup_summary(
+                        agent.config(),
+                        agent.compact_threshold(),
+                        loaded.as_ref(),
+                        &path,
+                        original_root,
+                        explicit_api_key,
+                    )
                 );
-                next.provider = Some(cp.as_str().to_string());
-                next.model = Some(agent.config().model.clone());
-                next.light_model = agent.config().light_model.clone();
-                next.api_url = agent.config().api_url.clone();
-                next.compact_threshold = Some(agent.compact_threshold());
-                next.num_ctx = agent.config().num_ctx;
-                next.max_tokens = Some(agent.config().max_tokens);
-                next.temperature = Some(agent.config().temperature);
-                next.timeout = Some(agent.config().timeout);
-                match config::save_user_config(&next) {
-                    Ok(path) => println!("Saved defaults to {} (0o600).", path.display()),
-                    Err(e) => error!("Could not save config.toml: {:#}", e),
+                if std::io::stdin().is_terminal() && stdout_is_tty {
+                    if let Err(e) = run_interactive_setup_wizard(
+                        agent,
+                        original_root,
+                        explicit_api_key,
+                        explicit_judge_key,
+                    )
+                    .await
+                    {
+                        error!("Setup wizard cancelled: {:#}", e);
+                    }
                 }
             }
         },
     }
     Ok(false)
+}
+
+fn save_agent_defaults_to_config(agent: &Agent) {
+    let mut next = config::load_user_config().unwrap_or_default();
+    let cp = CatalogProvider::from_config(
+        agent.config().provider,
+        agent.config().api_url.as_deref(),
+    );
+    next.provider = Some(cp.as_str().to_string());
+    next.model = Some(agent.config().model.clone());
+    next.light_model = agent.config().light_model.clone();
+    next.api_url = agent.config().api_url.clone();
+    next.compact_threshold = Some(agent.compact_threshold());
+    next.num_ctx = agent.config().num_ctx;
+    next.max_tokens = Some(agent.config().max_tokens);
+    next.temperature = Some(agent.config().temperature);
+    next.timeout = Some(agent.config().timeout);
+    match config::save_user_config(&next) {
+        Ok(path) => println!("Saved defaults to {} (0o600).", path.display()),
+        Err(e) => error!("Could not save config.toml: {:#}", e),
+    }
+}
+
+/// Guided interactive `/setup` flow for provider selection, authentication
+/// (OpenRouter OAuth PKCE or masked key paste), model selection, and optional
+/// `config.toml` persistence.
+async fn run_interactive_setup_wizard(
+    agent: &mut Agent,
+    original_root: &Path,
+    explicit_api_key: Option<&str>,
+    explicit_judge_key: Option<&str>,
+) -> Result<()> {
+    if !prompt_yes_no("\nRun guided provider/auth & config.toml setup now?") {
+        return Ok(());
+    }
+
+    println!("\nChoose a provider to configure:");
+    println!("  1) OpenRouter (OAuth 2.0 PKCE or API key)");
+    println!("  2) Mistral");
+    println!("  3) OpenAI");
+    println!("  4) Ollama (local)");
+    println!("  5) llama.cpp / llama-server (local)");
+    println!("  6) TypeSafe Jev (receipt claim checker)");
+    println!("  7) Keep current provider");
+    let choice = auth::prompt_tty_line("Provider [1-7, Enter to keep current]: ")?;
+
+    let cricket_home = session::cricket_home();
+    let selected_provider: Option<&str> = match choice.to_ascii_lowercase().as_str() {
+        "" | "7" => None,
+        "1" | "openrouter" | "or" => Some("openrouter"),
+        "2" | "mistral" => Some("mistral"),
+        "3" | "openai" => Some("openai"),
+        "4" | "ollama" => Some("ollama"),
+        "5" | "llamacpp" | "llama.cpp" => Some("llamacpp"),
+        "6" | "jev" | "typesafe" => Some("jev"),
+        other => anyhow::bail!("Unknown selection '{other}'"),
+    };
+
+    if let Some("jev") = selected_provider {
+        let res = auth::run_interactive_login(&cricket_home, Some("jev"), false).await?;
+        println!("{}", res.summary);
+        if agent
+            .refresh_auth(original_root, explicit_api_key, explicit_judge_key)
+            .await?
+        {
+            println!("Refreshed active session Jev credentials.");
+        }
+        return Ok(());
+    }
+
+    let target_cp = match selected_provider {
+        Some(p) => CatalogProvider::parse(p).unwrap_or_else(|| {
+            CatalogProvider::from_config(agent.config().provider, agent.config().api_url.as_deref())
+        }),
+        None => CatalogProvider::from_config(agent.config().provider, agent.config().api_url.as_deref()),
+    };
+
+    if !matches!(target_cp, CatalogProvider::Ollama | CatalogProvider::Llamacpp) {
+        let (existing_key, source) = config::resolve_provider_api_key_with_source(
+            target_cp.as_str(),
+            None,
+            original_root,
+            &cricket_home,
+        );
+        let should_login = if existing_key.is_some() {
+            println!("Existing {} credentials found via {source}.", target_cp.display_name());
+            prompt_yes_no("Update/re-authenticate credentials?")
+        } else {
+            println!("No {} credentials configured yet.", target_cp.display_name());
+            prompt_yes_no("Authenticate now?")
+        };
+        if should_login {
+            let login_target = if target_cp == CatalogProvider::OpenRouter {
+                let mode = auth::prompt_tty_line(
+                    "OpenRouter login method: [1] OAuth 2.0 PKCE (recommended), [2] Manual API key [1]: ",
+                )?;
+                if mode == "2" {
+                    "openrouter-key"
+                } else {
+                    "openrouter"
+                }
+            } else {
+                target_cp.as_str()
+            };
+            let res = auth::run_interactive_login(&cricket_home, Some(login_target), false).await?;
+            println!("{}", res.summary);
+        }
+    }
+
+    let presets = catalog::presets_for_provider(target_cp);
+    let default_model = if target_cp
+        == CatalogProvider::from_config(agent.config().provider, agent.config().api_url.as_deref())
+    {
+        agent.config().model.clone()
+    } else if let Some(first) = presets.first() {
+        first.id.to_string()
+    } else {
+        agent.config().model.clone()
+    };
+
+    if !presets.is_empty() {
+        println!("\nCurated presets for {}:", target_cp.display_name());
+        for p in &presets {
+            println!("  - {:<30} ({})", p.id, p.notes);
+        }
+    }
+    let entered_model =
+        auth::prompt_tty_line(&format!("Model [Enter for {default_model}]: "))?;
+    let chosen_model = if entered_model.is_empty() {
+        default_model
+    } else {
+        entered_model
+    };
+
+    let spec = format!("{}:{}", target_cp.as_str(), chosen_model);
+    let target = catalog::resolve_model_target(
+        &spec,
+        agent.config().provider,
+        agent.config().api_url.as_deref(),
+    )?;
+    let msg = agent
+        .switch_model(target, original_root, explicit_api_key)
+        .await?;
+    println!("{msg}");
+    let _ = agent
+        .refresh_auth(original_root, explicit_api_key, explicit_judge_key)
+        .await?;
+
+    if prompt_yes_no("\nSave these defaults to ~/.cricket/config.toml (0o600)?") {
+        save_agent_defaults_to_config(agent);
+    }
+
+    Ok(())
 }
 
 /// Run an interactive command with a scoped Ctrl-C watcher that cancels the

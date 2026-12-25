@@ -577,8 +577,9 @@ impl Agent {
         next_cfg.num_ctx = target.num_ctx.or(next_cfg.num_ctx);
 
         if provider_changed {
-            next_cfg.api_key = crate::config::resolve_api_key(
+            next_cfg.api_key = crate::config::resolve_api_key_for_endpoint(
                 next_cfg.provider,
+                next_cfg.api_url.as_deref(),
                 explicit_api_key.map(str::to_string),
                 key_search_root,
             );
@@ -617,6 +618,83 @@ impl Agent {
             summary.push_str("\nWarning: no API key resolved for this provider (see /auth status).");
         }
         Ok(summary)
+    }
+
+    /// Re-resolve credentials for the active provider and TypeSafe Jev judge
+    /// after an interactive `/auth login` or `/auth logout`, rebuilding the
+    /// underlying HTTP provider client if the active API key changed.
+    pub async fn refresh_auth(
+        &mut self,
+        key_search_root: &std::path::Path,
+        explicit_api_key: Option<&str>,
+        explicit_judge_key: Option<&str>,
+    ) -> Result<bool> {
+        let cricket_home = crate::session::cricket_home();
+        self.refresh_auth_in(
+            key_search_root,
+            &cricket_home,
+            explicit_api_key,
+            explicit_judge_key,
+            |var| std::env::var(var).ok(),
+        )
+        .await
+    }
+
+    pub(crate) async fn refresh_auth_in<F>(
+        &mut self,
+        key_search_root: &std::path::Path,
+        cricket_home: &std::path::Path,
+        explicit_api_key: Option<&str>,
+        explicit_judge_key: Option<&str>,
+        env_lookup: F,
+    ) -> Result<bool>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let mut changed = false;
+
+        let provider_name = crate::config::credential_provider_name(
+            self.config.provider,
+            self.config.api_url.as_deref(),
+        );
+        let (resolved_key, _) = crate::config::resolve_provider_api_key_with_source_env(
+            provider_name,
+            explicit_api_key.map(str::to_string),
+            key_search_root,
+            cricket_home,
+            &env_lookup,
+        );
+        if resolved_key != self.config.api_key {
+            let mut next_cfg = self.config.clone();
+            next_cfg.api_key = resolved_key;
+            let next_provider = crate::llm::providers::create_provider(&next_cfg)
+                .await
+                .context("Failed to refresh LLM provider with updated credentials")?;
+            self.config = next_cfg;
+            self.llm_provider = next_provider;
+            self.refresh_offloader();
+            changed = true;
+        }
+
+        let (resolved_judge_key, _) = crate::config::resolve_provider_api_key_with_source_env(
+            "jev",
+            explicit_judge_key.map(str::to_string),
+            key_search_root,
+            cricket_home,
+            &env_lookup,
+        );
+        if resolved_judge_key != self.judge.api_key {
+            self.judge.api_key = resolved_judge_key;
+            changed = true;
+        }
+        if self.judge.api_url.trim().is_empty() {
+            if let Some(url) = crate::judge::resolve_judge_api_url_from_auth(cricket_home) {
+                self.judge.api_url = url;
+                changed = true;
+            }
+        }
+
+        Ok(changed)
     }
 
     /// Execute a direct `! <cmd>` user shell command anchored to `-p`,
@@ -8160,6 +8238,67 @@ for line in sys.stdin:
         agent.set_allow_shell(false);
         let err = agent.run_user_shell("echo hi").await.unwrap_err().to_string();
         assert!(err.contains("--no-shell"), "unexpected error: {err}");
+    }
+
+    #[tokio::test]
+    async fn refresh_auth_hot_reloads_openrouter_and_jev_keys_from_auth_json() {
+        let project = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let or_key = "sk-or-v1-hot-refresh-token-112233";
+        let jev_key = "ts-jev-hot-refresh-token-445566";
+
+        let config = Config {
+            codebase_path: project.path().to_path_buf(),
+            provider: crate::Provider::Openai,
+            api_url: Some("https://openrouter.ai/api/v1/chat/completions".to_string()),
+            model: "qwen/qwen3-coder".to_string(),
+            api_key: None,
+            ..Default::default()
+        };
+        let provider = Arc::new(MockProvider {
+            responses: Mutex::new(VecDeque::new()),
+            seen: Mutex::new(Vec::new()),
+        });
+        let mut agent = Agent::new(config, provider).unwrap();
+        assert!(agent.config().api_key.is_none());
+
+        let mut store = crate::auth::AuthStore::default();
+        store
+            .set_credential(
+                "openrouter",
+                or_key.to_string(),
+                crate::auth::AuthMethod::OauthPkce,
+                None,
+            )
+            .unwrap();
+        store
+            .set_credential(
+                "jev",
+                jev_key.to_string(),
+                crate::auth::AuthMethod::ApiKey,
+                Some("https://api.typesafe.example/v1/systemone".to_string()),
+            )
+            .unwrap();
+        store.save_in(home.path()).unwrap();
+
+        let changed = agent
+            .refresh_auth_in(project.path(), home.path(), None, None, |_| None)
+            .await
+            .unwrap();
+        assert!(changed);
+        assert_eq!(agent.config().api_key.as_deref(), Some(or_key));
+        assert_eq!(agent.judge.api_key.as_deref(), Some(jev_key));
+        assert_eq!(agent.judge.api_url, "https://api.typesafe.example/v1/systemone");
+
+        // Second refresh with unchanged store returns false.
+        let changed_again = agent
+            .refresh_auth_in(project.path(), home.path(), None, None, |_| None)
+            .await
+            .unwrap();
+        assert!(!changed_again);
+
+        crate::security::unregister_secret(or_key);
+        crate::security::unregister_secret(jev_key);
     }
 
     #[test]

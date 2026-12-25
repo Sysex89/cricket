@@ -5,6 +5,7 @@ use anyhow::Result;
 use std::fmt::Write as _;
 use std::path::Path;
 
+use crate::auth::{self, AuthStore};
 use crate::catalog::{self, CatalogProvider};
 use crate::config::{self, UserConfig};
 use crate::Provider;
@@ -42,7 +43,7 @@ pub const COMMAND_SPECS: &[CommandSpec] = &[
     CommandSpec {
         name: "/auth",
         aliases: &[],
-        usage: "/auth [status|login [<provider>]|logout <provider>]",
+        usage: "/auth [status|login [<provider>] [--no-browser]|logout <provider>]",
         summary: "Inspect or manage provider authentication",
     },
     CommandSpec {
@@ -54,8 +55,8 @@ pub const COMMAND_SPECS: &[CommandSpec] = &[
     CommandSpec {
         name: "/setup",
         aliases: &[],
-        usage: "/setup [save]",
-        summary: "Show configuration summary or save current defaults to config.toml",
+        usage: "/setup [status|save]",
+        summary: "Guided provider/auth setup, status, or save config.toml",
     },
     CommandSpec {
         name: "/plan",
@@ -178,6 +179,7 @@ pub enum PlanAction {
 /// Sub-action for `/setup`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SetupAction {
+    Wizard,
     Show,
     Save,
 }
@@ -413,11 +415,12 @@ fn parse_local_args(raw_args: &str) -> ReplInput {
 
 fn parse_setup_args(raw_args: &str) -> ReplInput {
     match raw_args.to_ascii_lowercase().as_str() {
-        "" | "show" | "status" => ReplInput::Command(SlashCommand::Setup(SetupAction::Show)),
+        "" | "wizard" => ReplInput::Command(SlashCommand::Setup(SetupAction::Wizard)),
+        "show" | "status" => ReplInput::Command(SlashCommand::Setup(SetupAction::Show)),
         "save" => ReplInput::Command(SlashCommand::Setup(SetupAction::Save)),
         _ => ReplInput::InvalidUsage {
             command: "/setup",
-            message: "Usage: /setup [save]".to_string(),
+            message: "Usage: /setup [status|save]".to_string(),
         },
     }
 }
@@ -508,208 +511,183 @@ pub fn format_help() -> String {
 }
 
 /// Execute `/auth` or `cricket auth ...`.
-///
-/// Designed cleanly for Phase 2 (`src/auth.rs`) to plug in `auth.json` and
-/// OpenRouter OAuth 2.0 PKCE without changing the CLI or `/` command contract.
-pub fn handle_auth_action(
+pub async fn handle_auth_action(
     action: &AuthAction,
     active_provider: Provider,
+    active_api_url: Option<&str>,
     codebase_path: &Path,
     cricket_home: &Path,
     explicit_key: Option<&str>,
+    explicit_judge_key: Option<&str>,
 ) -> Result<String> {
     match action {
         AuthAction::Status => Ok(format_auth_status(
             active_provider,
+            active_api_url,
             codebase_path,
             cricket_home,
             explicit_key,
+            explicit_judge_key,
         )),
         AuthAction::Login {
             provider,
             no_browser,
         } => {
-            let target = provider
-                .as_deref()
-                .map(|p| {
-                    CatalogProvider::parse(p).ok_or_else(|| {
-                        anyhow::anyhow!(
-                            "Unknown provider '{p}'. Expected one of: mistral, openai, openrouter, ollama, llamacpp"
-                        )
-                    })
-                })
-                .transpose()?
-                .unwrap_or_else(|| CatalogProvider::from_config(active_provider, None));
-            Ok(format_auth_login_guidance(target, *no_browser, cricket_home))
+            let res =
+                auth::run_interactive_login(cricket_home, provider.as_deref(), *no_browser).await?;
+            log::debug!(
+                "Auth login succeeded for provider={} method={} store={}",
+                res.provider,
+                res.auth_method,
+                res.store_path.display()
+            );
+            Ok(res.summary)
         }
         AuthAction::Logout { provider } => {
-            let target = CatalogProvider::parse(provider).ok_or_else(|| {
-                anyhow::anyhow!(
-                    "Unknown provider '{provider}'. Expected one of: mistral, openai, openrouter, ollama, llamacpp"
-                )
-            })?;
-            handle_auth_logout(target, cricket_home)
+            auth::logout_provider(cricket_home, provider, codebase_path)
         }
     }
 }
 
-fn format_auth_status(
+pub(crate) fn format_auth_status(
     active_provider: Provider,
+    active_api_url: Option<&str>,
     codebase_path: &Path,
     cricket_home: &Path,
     explicit_key: Option<&str>,
+    explicit_judge_key: Option<&str>,
 ) -> String {
+    format_auth_status_with_env(
+        active_provider,
+        active_api_url,
+        codebase_path,
+        cricket_home,
+        explicit_key,
+        explicit_judge_key,
+        |var| std::env::var(var).ok(),
+    )
+}
+
+pub(crate) fn format_auth_status_with_env<F>(
+    active_provider: Provider,
+    active_api_url: Option<&str>,
+    codebase_path: &Path,
+    cricket_home: &Path,
+    explicit_key: Option<&str>,
+    explicit_judge_key: Option<&str>,
+    env_lookup: F,
+) -> String
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let active_cp = CatalogProvider::from_config(active_provider, active_api_url);
     let mut out = String::new();
-    let _ = writeln!(out, "Authentication status (active provider: {active_provider}):");
     let _ = writeln!(
         out,
-        "  LLM_API_KEY env:        {}",
-        if std::env::var("LLM_API_KEY")
-            .ok()
-            .filter(|v| !v.trim().is_empty())
-            .is_some()
-        {
-            "set"
-        } else {
-            "not set"
-        }
+        "Authentication status (active provider: {} / {}):",
+        active_cp.as_str(),
+        active_cp.display_name()
     );
 
-    let auth_json = cricket_home.join("auth.json");
-    let _ = writeln!(
-        out,
-        "  Credential store:       {} ({})",
-        auth_json.display(),
-        if auth_json.exists() {
-            "present"
-        } else {
-            "not created yet"
+    let llm_env_status = match env_lookup("LLM_API_KEY")
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+    {
+        Some(v) => format!("set ({})", auth::mask_key_preview(&v)),
+        None => "not set".to_string(),
+    };
+    let _ = writeln!(out, "  LLM_API_KEY env:        {llm_env_status}");
+
+    let auth_json = auth::auth_store_path_in(cricket_home);
+    let loaded_store = AuthStore::load_from(cricket_home);
+    match &loaded_store {
+        Ok(store) => {
+            let state = if auth_json.exists() {
+                format!("present ({} stored)", store.providers.len())
+            } else {
+                "not created yet".to_string()
+            };
+            let _ = writeln!(out, "  Credential store:       {} ({state})", auth_json.display());
         }
-    );
+        Err(e) => {
+            let _ = writeln!(
+                out,
+                "  Credential store:       {} (error: {e})",
+                auth_json.display()
+            );
+        }
+    }
+
+    let store_ref = loaded_store.as_ref().ok();
+
+    let mut provider_order: Vec<String> = vec![
+        "mistral".to_string(),
+        "openrouter".to_string(),
+        "openai".to_string(),
+        "jev".to_string(),
+        "ollama".to_string(),
+        "llamacpp".to_string(),
+    ];
+    if let Some(store) = store_ref {
+        for key in store.providers.keys() {
+            let normalized = auth::normalize_provider_key(key).unwrap_or_else(|_| key.clone());
+            if !provider_order.iter().any(|p| p == &normalized) {
+                provider_order.push(normalized);
+            }
+        }
+    }
 
     out.push_str("\nProviders:\n");
-    for (label, runtime_p, env_var, key_file) in [
-        ("mistral", Provider::Mistral, Some("MISTRAL_API_KEY"), Some("key.mistral")),
-        ("openai", Provider::Openai, Some("OPENAI_API_KEY"), Some("key.openai")),
-        ("openrouter", Provider::Openai, Some("OPENROUTER_API_KEY"), Some("key.openrouter")),
-        ("ollama", Provider::Ollama, None, None),
-        ("llamacpp", Provider::Openai, None, None),
-    ] {
-        if matches!(label, "ollama" | "llamacpp") {
+    for label in &provider_order {
+        if matches!(label.as_str(), "ollama" | "llamacpp") {
             let _ = writeln!(out, "  {:<12} local server (no API key required)", label);
             continue;
         }
-        let (_, resolved) = config::resolve_api_key_with_source_in(
-            runtime_p,
-            explicit_key.map(str::to_string),
+
+        let explicit = if label == "jev" {
+            explicit_judge_key.map(str::to_string)
+        } else if label == active_cp.as_str() {
+            explicit_key.map(str::to_string)
+        } else {
+            None
+        };
+
+        let (key_opt, source) = config::resolve_provider_api_key_with_source_env(
+            label,
+            explicit,
             codebase_path,
             cricket_home,
+            &env_lookup,
         );
-        let provider_env_set = env_var
-            .and_then(|v| std::env::var(v).ok())
-            .filter(|v| !v.trim().is_empty())
-            .is_some();
-        let home_specific = key_file
-            .map(|f| cricket_home.join(f).is_file())
-            .unwrap_or(false);
-        let status = if label == "openrouter" {
-            if home_specific {
-                format!("home file ({})", cricket_home.join("key.openrouter").display())
-            } else if provider_env_set {
-                "OPENROUTER_API_KEY env set".to_string()
-            } else if explicit_key.filter(|k| !k.trim().is_empty()).is_some() {
-                "--api-key / LLM_API_KEY".to_string()
-            } else {
-                "not configured".to_string()
+
+        let stored_entry = store_ref.and_then(|s| s.get(label)).map(|(_, c)| c);
+
+        let status = match (key_opt, source) {
+            (Some(key), config::ApiKeySource::AuthStore { .. }) => {
+                let preview = auth::mask_key_preview(&key);
+                let method = stored_entry
+                    .map(|c| c.auth_method.to_string())
+                    .unwrap_or_else(|| "api_key".to_string());
+                format!("auth.json ({method}, {preview})")
             }
-        } else if resolved != config::ApiKeySource::None {
-            resolved.to_string()
-        } else if provider_env_set {
-            format!("{} env set (export LLM_API_KEY or run auth login)", env_var.unwrap_or(""))
-        } else {
-            "not configured".to_string()
+            (Some(key), src) => {
+                let preview = auth::mask_key_preview(&key);
+                if stored_entry.is_some() {
+                    format!("{src} ({preview}) [overrides auth.json]")
+                } else {
+                    format!("{src} ({preview})")
+                }
+            }
+            (None, _) => "not configured".to_string(),
         };
         let _ = writeln!(out, "  {:<12} {}", label, status);
     }
 
-    out.push_str("\nTip: set LLM_API_KEY or save a private 0o600 key file under ");
-    let _ = write!(out, "{}/key.<provider>.", cricket_home.display());
+    out.push_str(
+        "\nPrecedence: --api-key > env (LLM_API_KEY / provider env) > auth.json > legacy key.<provider> / key\n\
+         Commands:   cricket auth login [<provider>] [--no-browser]  |  cricket auth logout <provider>",
+    );
     out
-}
-
-fn format_auth_login_guidance(
-    provider: CatalogProvider,
-    no_browser: bool,
-    cricket_home: &Path,
-) -> String {
-    match provider {
-        CatalogProvider::Ollama | CatalogProvider::Llamacpp => {
-            format!(
-                "{} runs locally and does not require API login.\n\
-                 Check server status with: cricket local {}",
-                provider.display_name(),
-                provider.as_str()
-            )
-        }
-        CatalogProvider::OpenRouter => {
-            let mode_note = if no_browser {
-                " (--no-browser manual code paste)"
-            } else {
-                " (loopback OAuth callback)"
-            };
-            format!(
-                "OpenRouter OAuth 2.0 PKCE login{mode_note} is scheduled for Phase 2 (src/auth.rs).\n\
-                 In the meantime, configure your OpenRouter key via:\n  \
-                 export LLM_API_KEY=\"sk-or-...\"\n  \
-                 cricket --provider openai --api-url {} --model qwen/qwen3-coder\n\
-                 Or store it in a 0o600 file at {}/key.openai.",
-                CatalogProvider::OpenRouter.default_api_url(),
-                cricket_home.display()
-            )
-        }
-        CatalogProvider::Mistral | CatalogProvider::Openai => {
-            let key_path = cricket_home.join(format!("key.{}", provider.as_str()));
-            format!(
-                "Interactive masked login for {} (~/.cricket/auth.json) is scheduled for Phase 2 (src/auth.rs).\n\
-                 Configure credentials now via either:\n  \
-                 1. export LLM_API_KEY=\"<your-key>\"\n  \
-                 2. install -m 600 /dev/null \"{}\" and write your key there.",
-                provider.display_name(),
-                key_path.display()
-            )
-        }
-    }
-}
-
-fn handle_auth_logout(provider: CatalogProvider, cricket_home: &Path) -> Result<String> {
-    if matches!(provider, CatalogProvider::Ollama | CatalogProvider::Llamacpp) {
-        return Ok(format!(
-            "{} is a local provider and has no stored credentials to remove.",
-            provider.display_name()
-        ));
-    }
-    let key_path = cricket_home.join(format!("key.{}", provider.as_str()));
-    match std::fs::symlink_metadata(&key_path) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() {
-                anyhow::bail!(
-                    "Refusing to remove symlinked key file: {}",
-                    key_path.display()
-                );
-            }
-            std::fs::remove_file(&key_path)?;
-            Ok(format!(
-                "Removed stored key file {}. (If LLM_API_KEY is exported in your shell, unset it separately.)",
-                key_path.display()
-            ))
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(format!(
-            "No stored key file found at {} for {}.",
-            key_path.display(),
-            provider.as_str()
-        )),
-        Err(e) => Err(e.into()),
-    }
 }
 
 /// Probe local Ollama and/or `llama-server` instances (for `cricket local` and `/local`).
@@ -845,8 +823,9 @@ pub fn format_setup_summary(
         "  API endpoint:      {}",
         config::redact_url_for_debug(&cfg.get_api_url())
     );
-    let (_, key_source) = config::resolve_api_key_with_source(
+    let (_, key_source) = config::resolve_api_key_with_source_for_endpoint(
         cfg.provider,
+        cfg.api_url.as_deref(),
         explicit_api_key.map(str::to_string),
         key_search_root,
     );
@@ -871,9 +850,11 @@ pub fn format_setup_summary(
         }
     }
     out.push_str("\nActions:\n");
+    out.push_str("  /setup             Guided provider/auth & config.toml setup wizard\n");
     out.push_str("  /setup save        Persist current provider/model/options to config.toml (0o600)\n");
-    out.push_str("  /model list        Browse curated presets & hot-swap models\n");
+    out.push_str("  /auth login        Log in with OpenRouter OAuth PKCE or masked API key paste\n");
     out.push_str("  /auth status       Inspect API key resolution\n");
+    out.push_str("  /model list        Browse curated presets & hot-swap models\n");
     out.push_str("  /local             Detect local Ollama and llama-server instances");
     out
 }
@@ -998,6 +979,10 @@ mod tests {
         );
         assert_eq!(
             parse_repl_input("/setup"),
+            ReplInput::Command(SlashCommand::Setup(SetupAction::Wizard))
+        );
+        assert_eq!(
+            parse_repl_input("/setup status"),
             ReplInput::Command(SlashCommand::Setup(SetupAction::Show))
         );
         assert_eq!(
@@ -1057,43 +1042,116 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn auth_logout_removes_stored_key_and_rejects_symlink() {
+    #[tokio::test]
+    async fn auth_logout_removes_provider_from_auth_json_and_rejects_symlink() {
         let dir = tempfile::tempdir().unwrap();
-        let key_file = dir.path().join("key.mistral");
-        std::fs::write(&key_file, "dummy-secret").unwrap();
+        let secret = "sk-mistral-logout-test-778899";
+        let mut store = AuthStore::default();
+        store
+            .set_credential("mistral", secret.to_string(), auth::AuthMethod::ApiKey, None)
+            .unwrap();
+        store.save_in(dir.path()).unwrap();
 
         let msg = handle_auth_action(
             &AuthAction::Logout {
                 provider: "mistral".to_string(),
             },
             Provider::Mistral,
+            None,
             dir.path(),
             dir.path(),
             None,
+            None,
         )
+        .await
         .unwrap();
-        assert!(msg.contains("Removed"));
-        assert!(!key_file.exists());
+        assert!(msg.contains("Removed 'mistral'"), "{msg}");
+        assert!(!msg.contains(secret), "logout output must never leak secret");
+        assert!(AuthStore::load_from(dir.path()).unwrap().get("mistral").is_none());
 
         #[cfg(unix)]
         {
-            let target = dir.path().join("other");
-            std::fs::write(&target, "keep").unwrap();
-            std::os::unix::fs::symlink(&target, &key_file).unwrap();
+            std::fs::remove_file(dir.path().join("auth.json")).unwrap();
+            let target = dir.path().join("other.json");
+            std::fs::write(&target, r#"{"version":1,"providers":{}}"#).unwrap();
+            std::os::unix::fs::symlink(&target, dir.path().join("auth.json")).unwrap();
             let err = handle_auth_action(
                 &AuthAction::Logout {
                     provider: "mistral".to_string(),
                 },
                 Provider::Mistral,
+                None,
                 dir.path(),
                 dir.path(),
                 None,
+                None,
             )
+            .await
             .unwrap_err()
             .to_string();
-            assert!(err.contains("symlink"));
+            assert!(err.contains("symlink"), "{err}");
             assert!(target.exists());
         }
+
+        crate::security::unregister_secret(secret);
+    }
+
+    #[test]
+    fn auth_status_shows_sources_masked_and_never_leaks_raw_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let or_secret = "sk-or-v1-secret-openrouter-token-123456";
+        let env_secret = "sk-mistral-env-secret-token-987654";
+        let legacy_secret = "sk-openai-legacy-secret-token-555555";
+
+        let mut store = AuthStore::default();
+        store
+            .set_credential(
+                "openrouter",
+                or_secret.to_string(),
+                auth::AuthMethod::OauthPkce,
+                None,
+            )
+            .unwrap();
+        store
+            .set_credential(
+                "deepseek",
+                "sk-deepseek-custom-token-444444".to_string(),
+                auth::AuthMethod::ApiKey,
+                Some("https://api.deepseek.com/v1".to_string()),
+            )
+            .unwrap();
+        store.save_in(dir.path()).unwrap();
+        std::fs::write(dir.path().join("key.openai"), legacy_secret).unwrap();
+
+        let status = format_auth_status_with_env(
+            Provider::Mistral,
+            None,
+            dir.path(),
+            dir.path(),
+            None,
+            None,
+            |var| match var {
+                "MISTRAL_API_KEY" => Some(env_secret.to_string()),
+                _ => None,
+            },
+        );
+
+        assert!(status.contains("oauth_pkce"), "{status}");
+        assert!(status.contains("MISTRAL_API_KEY"), "{status}");
+        assert!(status.contains("key.openai"), "{status}");
+        assert!(status.contains("deepseek"), "{status}");
+        assert!(status.contains("sk-o...3456"), "{status}");
+        assert!(!status.contains(or_secret), "raw OpenRouter key leaked");
+        assert!(!status.contains(env_secret), "raw Mistral env key leaked");
+        assert!(!status.contains(legacy_secret), "raw OpenAI legacy key leaked");
+        assert!(
+            !status.contains("sk-deepseek-custom-token-444444"),
+            "raw custom key leaked"
+        );
+
+        crate::security::unregister_secret(or_secret);
+        crate::security::unregister_secret(env_secret);
+        crate::security::unregister_secret(legacy_secret);
+        crate::security::unregister_secret("sk-deepseek-custom-token-444444");
     }
 }

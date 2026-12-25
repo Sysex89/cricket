@@ -1,7 +1,61 @@
 //! Shared helpers for keeping credentials out of child processes and tool output.
 
+use std::collections::BTreeSet;
 use std::path::Path;
+use std::sync::{OnceLock, RwLock};
 use tokio::process::Command;
+
+static REGISTERED_SECRETS: OnceLock<RwLock<BTreeSet<String>>> = OnceLock::new();
+
+fn secret_registry() -> &'static RwLock<BTreeSet<String>> {
+    REGISTERED_SECRETS.get_or_init(|| RwLock::new(BTreeSet::new()))
+}
+
+/// Register a runtime credential (e.g., loaded from `~/.cricket/auth.json` or
+/// resolved at startup) so [`redact`] scrubs it from tool output, receipts,
+/// logs, and error messages even when not passed as `explicit_key`.
+pub fn register_secret(secret: &str) {
+    let trimmed = secret.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    if let Ok(mut guard) = secret_registry().write() {
+        guard.insert(trimmed.to_owned());
+    }
+}
+
+/// Register multiple runtime credentials with [`redact`].
+pub fn register_secrets<'a, I>(secrets: I)
+where
+    I: IntoIterator<Item = &'a str>,
+{
+    let items: Vec<String> = secrets
+        .into_iter()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect();
+    if items.is_empty() {
+        return;
+    }
+    if let Ok(mut guard) = secret_registry().write() {
+        for item in items {
+            guard.insert(item);
+        }
+    }
+}
+
+/// Remove a secret from the runtime redaction registry (test cleanup helper).
+#[cfg(test)]
+pub(crate) fn unregister_secret(secret: &str) {
+    let trimmed = secret.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    if let Ok(mut guard) = secret_registry().write() {
+        guard.remove(trimmed);
+    }
+}
 
 /// Give child processes only the environment needed for ordinary shell work and
 /// Rust builds. In particular, API tokens and provider-specific settings are
@@ -45,8 +99,18 @@ pub fn configure_child(command: &mut Command) {
 /// guessing based on token shape: ordinary long strings are not credentials.
 pub fn redact(text: &str, explicit_key: Option<&str>) -> String {
     let mut secrets = Vec::<String>::new();
-    if let Some(key) = explicit_key.filter(|key| !key.is_empty()) {
-        secrets.push(key.to_owned());
+    let mut push_unique = |raw: &str| {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() && !secrets.iter().any(|known| known == trimmed) {
+            secrets.push(trimmed.to_owned());
+        }
+        if raw != trimmed && !raw.is_empty() && !secrets.iter().any(|known| known == raw) {
+            secrets.push(raw.to_owned());
+        }
+    };
+
+    if let Some(key) = explicit_key {
+        push_unique(key);
     }
     for name in [
         "LLM_API_KEY",
@@ -54,11 +118,15 @@ pub fn redact(text: &str, explicit_key: Option<&str>) -> String {
         "OPENAI_API_KEY",
         "OPENROUTER_API_KEY",
         "TYPESAFE_API_KEY",
+        "JEV_API_KEY",
     ] {
         if let Ok(key) = std::env::var(name) {
-            if !key.is_empty() && !secrets.iter().any(|known| known == &key) {
-                secrets.push(key);
-            }
+            push_unique(&key);
+        }
+    }
+    if let Ok(guard) = secret_registry().read() {
+        for key in guard.iter() {
+            push_unique(key);
         }
     }
 
@@ -159,6 +227,8 @@ fn is_secret_name(path: &Path) -> bool {
             "mistral",
             "openai",
             "openrouter",
+            "jev",
+            "typesafe",
             "ollama",
             "anthropic",
             "claude",
@@ -200,7 +270,8 @@ fn is_secret_name(path: &Path) -> bool {
 
     matches!(
         name.as_str(),
-        ".env"
+        "auth.json"
+            | ".env"
             | ".envrc"
             | ".netrc"
             | ".npmrc"
@@ -267,6 +338,10 @@ mod tests {
             "key.mistral",
             "key.openai",
             "key.openrouter",
+            "key.jev",
+            "key.typesafe",
+            "auth.json",
+            ".cricket/auth.json",
             "server.key",
             "cert.pem",
             "id_rsa",
@@ -356,7 +431,39 @@ mod tests {
         let alias = dir.join("ordinary-name");
         symlink("key.openai", &alias).unwrap();
         assert!(is_secret_path(&alias));
+        let alias_auth = dir.join("ordinary-auth-alias");
+        symlink("auth.json", &alias_auth).unwrap();
+        assert!(is_secret_path(&alias_auth));
         let _ = std::fs::remove_file(alias);
+        let _ = std::fs::remove_file(alias_auth);
         let _ = std::fs::remove_dir(dir);
+    }
+
+    #[test]
+    fn redacts_registered_runtime_secrets_without_explicit_key() {
+        let secret = "sk-registered-runtime-secret-token-77419";
+        register_secret(secret);
+        let rendered = redact(
+            &format!("error: bearer {secret} failed with status 401"),
+            None,
+        );
+        unregister_secret(secret);
+        assert_eq!(rendered, "error: bearer <redacted> failed with status 401");
+        assert!(!rendered.contains(secret));
+    }
+
+    #[test]
+    fn redacts_jev_api_key_from_env() {
+        static JEV_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = JEV_ENV_LOCK.lock().unwrap();
+        let prev = std::env::var_os("JEV_API_KEY");
+        let secret = "jev-dummy-test-key-441122";
+        std::env::set_var("JEV_API_KEY", secret);
+        let rendered = redact(&format!("Authorization: Bearer {secret}"), None);
+        match prev {
+            Some(val) => std::env::set_var("JEV_API_KEY", val),
+            None => std::env::remove_var("JEV_API_KEY"),
+        }
+        assert_eq!(rendered, "Authorization: Bearer <redacted>");
     }
 }
