@@ -43,9 +43,13 @@ if [ ! -d "$target" ]; then
   exit 2
 fi
 
-# Locate the built binary (prefer release).
+# Locate the built binary (prefer release) wherever Cargo puts it.
+if ! target_dir="$("$script_dir/target-dir")" || [ -z "$target_dir" ]; then
+  target_dir="$repo_dir/target"
+  echo "warning: could not ask cargo for its target directory; trying $target_dir" >&2
+fi
 bin=""
-for candidate in "$repo_dir/target/release/cricket" "$repo_dir/target/debug/cricket"; do
+for candidate in "$target_dir/release/cricket" "$target_dir/debug/cricket"; do
   if [ -x "$candidate" ]; then
     bin="$candidate"
     break

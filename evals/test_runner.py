@@ -479,6 +479,45 @@ pathlib.Path('marker-pass').write_text(str(attempt))
         self.assertEqual(empty["mean_pass_at_k"], 0.0)
         self.assertEqual(empty["mean_pass_pow_k"], 0.0)
 
+    def test_built_agent_comes_from_cargos_target_directory(self):
+        """Cargo config can move target-dir; a leftover ./target binary must not be run."""
+        with tempfile.TemporaryDirectory() as temp:
+            base = Path(temp)
+            repo = base / "repo"
+            (repo / "evals/tasks").mkdir(parents=True)
+            (repo / "evals/tasks/one.json").write_text(json.dumps({
+                "id": "one", "prompt": "one",
+                "graders": [{"type": "shell", "cmd": "echo '{\"passed\": true}'"}],
+            }))
+            stale = repo / "target/release/cricket"
+            stale.parent.mkdir(parents=True)
+            write_executable(stale, "#!/usr/bin/env bash\necho STALE BINARY\n")
+            moved = base / "moved-target"
+            bindir = base / "bin"
+            bindir.mkdir()
+            write_executable(bindir / "cargo", f"""#!/usr/bin/env bash
+case "$1" in
+  metadata) echo '{{"packages":[],"target_directory":"{moved}","version":1}}' ;;
+  build) mkdir -p '{moved}/release'
+         printf '#!/usr/bin/env bash\\necho FRESH BINARY\\n' > '{moved}/release/cricket'
+         chmod +x '{moved}/release/cricket' ;;
+esac
+""")
+            env = {**os.environ, "PATH": f"{bindir}{os.pathsep}{os.environ['PATH']}"}
+            env.pop("CRICKET_EVAL_AGENT", None)
+            for extra in ([], ["--no-build"]):
+                with self.subTest(extra=extra):
+                    transcripts = base / f"transcripts{len(extra)}"
+                    done = subprocess.run(
+                        [sys.executable, str(RUNNER), "--repo-root", str(repo),
+                         "--results-dir", str(base / "results"),
+                         "--transcripts-dir", str(transcripts), *extra],
+                        text=True, capture_output=True, check=False, env=env)
+                    self.assertEqual(done.returncode, 0, done.stderr)
+                    logs = "".join(p.read_text() for p in transcripts.rglob("*.log"))
+                    self.assertIn("FRESH BINARY", logs)
+                    self.assertNotIn("STALE BINARY", logs)
+
     def test_invalid_jobs_and_trials_rejected(self):
         with tempfile.TemporaryDirectory(prefix="cricket-eval-invalid-") as temp:
             base = Path(temp)

@@ -17,7 +17,8 @@ BINDIR      ?= $(PREFIX)/bin
 CRICKET_HOME ?= $(HOME)/.cricket
 DOCSDIR      := $(CRICKET_HOME)/docs
 
-BIN     := target/release/cricket
+# Asked of Cargo, and only when a recipe needs it: config can move target-dir.
+BIN      = $(shell "$(CURDIR)/scripts/target-dir")/release/cricket
 WRAPPER := $(CURDIR)/scripts/cricket-run
 
 .PHONY: all build test dist install uninstall clean run help

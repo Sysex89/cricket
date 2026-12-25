@@ -86,7 +86,7 @@ make uninstall                     # remove the binary + wrapper (keeps your dat
 Plain cargo also works if you only want the binary:
 
 ```bash
-cargo build --release && cp target/release/cricket /usr/local/bin/cricket
+cargo install --path . --root /usr/local     # -> /usr/local/bin/cricket
 # or
 cargo install --path .
 ```

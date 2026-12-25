@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+#
+# Print the directory Cargo builds this repo into. That is not always ./target:
+# `build.target-dir` in any Cargo config file and $CARGO_TARGET_DIR both move it,
+# and a hard-coded ./target then quietly picks up whatever old binary is there.
+
+set -euo pipefail
+
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
+cargo metadata --no-deps --format-version 1 \
+  | sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p'

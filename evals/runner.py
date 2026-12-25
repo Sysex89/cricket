@@ -383,6 +383,20 @@ def format_summary_table(summary: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def release_binary(repo_root: Path) -> Path | None:
+    """Where Cargo puts this checkout's release binary, or None if Cargo can't say.
+
+    Not always ./target: Cargo config and CARGO_TARGET_DIR can both move it, and
+    a binary left behind in ./target would be evaluated instead of this checkout.
+    """
+    try:
+        done = subprocess.run(["cargo", "metadata", "--no-deps", "--format-version", "1"],
+                              cwd=repo_root, capture_output=True, text=True, check=True)
+        return Path(json.loads(done.stdout)["target_directory"]) / "release/cricket"
+    except (OSError, subprocess.CalledProcessError, ValueError, KeyError):
+        return None
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo-root", type=Path, default=Path(__file__).resolve().parent.parent)
@@ -392,7 +406,7 @@ def main() -> int:
     parser.add_argument("--agent", default=os.environ.get("CRICKET_EVAL_AGENT"),
                         help="explicit agent executable; otherwise build this checkout")
     parser.add_argument("--no-build", action="store_true",
-                        help="use target/release/cricket or PATH cricket without rebuilding")
+                        help="use the last release build or PATH cricket without rebuilding")
     parser.add_argument("--jobs", type=int, default=1,
                         help="number of concurrent task/trial executions (default: 1)")
     parser.add_argument("--trials", type=int, default=1,
@@ -412,8 +426,8 @@ def main() -> int:
     transcripts_dir = (args.transcripts_dir or repo_root / "evals/transcripts").resolve()
     agent = args.agent
     if not agent and args.no_build:
-        candidate = repo_root / "target/release/cricket"
-        agent = str(candidate) if candidate.is_file() else shutil.which("cricket")
+        candidate = release_binary(repo_root)
+        agent = str(candidate) if candidate and candidate.is_file() else shutil.which("cricket")
     if agent:
         agent_path = Path(agent)
         if agent_path.is_file() or os.sep in agent or (os.altsep and os.altsep in agent):
@@ -430,7 +444,12 @@ def main() -> int:
         build = subprocess.run(["cargo", "build", "--release"], cwd=repo_root)
         if build.returncode:
             return build.returncode
-        agent = str(repo_root / "target/release/cricket")
+        built = release_binary(repo_root)
+        if built is None or not built.is_file():
+            print("eval: cargo built no release binary where it said it would", file=sys.stderr)
+            return 2
+        agent = str(built)
+        print(f"eval: using {agent}", file=sys.stderr)
     elif not Path(agent).is_file() and shutil.which(agent) is None:
         print(f"eval: agent executable unavailable: {agent}", file=sys.stderr)
         return 2
