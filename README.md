@@ -6,44 +6,59 @@
 
 A Rust-based CLI coding agent that navigates and modifies codebases by letting
 an LLM drive filesystem, AST, shell, git, skill, and MCP tools. It is tuned to
-run reliably on cheap, open-weights models (Mistral, local Ollama, OpenAI-compatible
-servers) without giving up strong harness guarantees.
+run reliably on cheap, open-weights models (Mistral, OpenRouter, local Ollama,
+`llama.cpp` / `llama-server`, and OpenAI-compatible servers) without giving up
+strong harness guarantees.
 
 ## Features
 
-- **Agentic tool-calling loop**: the model decides which tools to call, sees the
-  results, and iterates until the task is done — with parallel batching for
-  contiguous read-only calls and scoped `Ctrl-C` turn cancellation.
+- **Full-screen `ratatui` TUI & clean plain mode**: interactive TTY sessions
+  open an alternate-buffer TUI with the Orbitron `"Cricket L I"` welcome card,
+  streaming markdown transcript, collapsible tool/reasoning blocks, scrollable
+  diff approval modal (`[y/n/a/e]`), `/` command & `@` file fuzzy popups,
+  interactive `/model` / `/sessions` / `/local` pickers, multi-line
+  bracketed-paste composer, and live telemetry footer. `-c`, pipes, `--no-tui`,
+  and `--receipt json` stay on a clean plain-text frontend with zero ANSI bleed.
+- **Agentic tool-calling loop**: parallel batching for contiguous read-only
+  calls, scoped `Ctrl-C` turn cancellation, interleaved `reasoning_content` /
+  `thinking` preservation across active tool loops, a bounded depth-1 read-only
+  `explore` subagent, and a persisted `update_plan` checklist with loop-guarded
+  step budgets.
 - **Native function calling + text fallback**: supports Mistral, OpenAI-compatible
-  endpoints, and Ollama (plus `--strict-tools` JSON Schema enforcement), with a
-  stream-gated text parser that recovers inline tool calls emitted by smaller
-  open-weights models without leaking raw JSON to stdout.
-- **Hash-anchored & indentation-tolerant editing**: `read_file` formats lines as
+  endpoints (including OpenRouter OAuth 2.0 PKCE login), Ollama (explicit
+  `options.num_ctx` and `/api/show` capability checks), and dedicated
+  `llama.cpp` (`llama-server` with `"cache_prompt": true`, `/props` `n_ctx`
+  auto-scaling, and `--jinja` diagnostics), plus `--strict-tools` and a
+  stream-gated text fallback parser.
+- **Hash-anchored editing & instant syntax sensor**: `read_file` formats lines as
   `LINE:HASH|content`; `edit_file` supports exact `old_string` replacement,
   hash-verified `start_anchor`/`end_anchor` spans, accidental prefix stripping,
-  whitespace/indentation normalization, and a read-before-edit staleness guard.
+  whitespace/indentation normalization, a read-before-edit staleness guard, and
+  immediate post-edit Tree-sitter syntax warnings.
 - **Tree-sitter structural navigation**: `repo_map` builds compact AST outlines
   ranked by cross-file references, and `find_symbol` jumps to symbol definitions
   (with `LINE:HASH` edit anchors) or AST identifier references across Rust,
   Python, JavaScript, TypeScript, Go, C, C++, and GDScript.
 - **Two-stage context compaction & scratch offloading**: Stage 1 deterministically
-  masks stale bulky tool outputs at 75% of the context threshold; Stage 2
-  summarizes older turns via a cheap `--light-model` while pinning the original
-  task. Truncated tool outputs spill redacted full text to `.cricket/scratch/`
-  for selective inspection.
-- **KV-cache prefix auditing**: freezes session-start prompt metadata, injects
-  nested subdirectory `CRICKET.md`/`AGENTS.md` instructions via tool outputs
-  instead of mutating the system prompt, supports `--prompt-cache-key`, and
-  reports prefix busts and cache hit rates via `/cache` and turn receipts.
+  masks stale bulky tool outputs and older turns' reasoning blocks at 75% of the
+  context threshold; Stage 2 summarizes older turns via `--light-model` while
+  pinning the original task and active plan checklist. Truncated tool outputs
+  spill redacted full text to `.cricket/scratch/` for selective inspection.
+- **KV-cache prefix auditing & static MCP routing**: freezes session-start prompt
+  metadata, injects nested subdirectory `CRICKET.md`/`AGENTS.md` instructions via
+  tool outputs instead of mutating the system prompt, routes discovered MCP tools
+  through a static `mcp_call(tool, arguments)` tool (zero `tools_changed` cache
+  busts), supports `--prompt-cache-key`, and reports prefix busts and cache hit
+  rates via `/cache` and turn receipts.
 - **Progressive-disclosure skills, docs, hooks, and MCP**: loads instruction-only
   `SKILL.md` packages on demand (`load_skill`), greps vendored reference docs in
   `~/.cricket/docs` (`search_docs`), runs user-global `pre_tool_use` /
-  `post_tool_use` hooks, and connects allowlisted stdio MCP servers (`--mcp`)
-  with deferred `mcp_search` discovery.
-- **Layered safety & isolation**: unified diff/command approval previews,
-  declarative `--allow`/`--deny` glob rules (`permissions.json`), path
-  confinement (`--confine`), Linux `bubblewrap` OS sandboxing (`--sandbox`),
-  isolated `--worktree` branches, and per-turn `/undo`.
+  `post_tool_use` hooks, and connects allowlisted stdio MCP servers (`--mcp`).
+- **Layered safety, isolation & git-tree `/undo`**: unified diff/command approval
+  previews, declarative `--allow`/`--deny` glob rules (`permissions.json`), path
+  confinement (`--confine`), Linux `bubblewrap` OS sandboxing (`--sandbox`) with
+  recursive project secret masking, isolated `--worktree` branches, and off-index
+  `git write-tree` `/undo` covering `bash`/codegen edits across `--resume`.
 - **Durable verification, receipts, and claim checking**: SHA-256 source
   snapshots and crash checkpoints enforce deterministic checks before completion,
   print a harness-observed receipt (`--receipt text|json|off`), and optionally
@@ -146,11 +161,12 @@ Commands:
 Options:
   -p, --path <DIRECTORY>            Codebase directory (default: current directory)
       --provider <PROVIDER>         LLM provider [default: mistral]
-                                    [possible values: mistral, openai, ollama]
+                                    [possible values: mistral, openai, ollama, llamacpp]
       --model <MODEL>               Model to use [default: mistral-small-latest]
       --light-model <MODEL>         Smaller model for light tasks like compaction
                                     (default on Mistral: ministral-3b-2512)
-  -a, --api-key <API_KEY>           API key for the provider [env: LLM_API_KEY]
+      --num-ctx <TOKENS>            Context window override for local providers (Ollama default: 16384)
+  -a, --api-key <API_KEY>           API key for the provider (overrides env & auth.json)
       --api-url <API_URL>           Override the provider endpoint [env: LLM_API_URL]
       --max-tokens <N>              Max tokens in a response [default: 4096]
       --temperature <T>             Sampling temperature [default: 0.2]
@@ -158,6 +174,7 @@ Options:
       --max-iterations <N>          Max model<->tool round trips per turn [default: 10]
   -y, --yes                         Auto-approve destructive tool calls
       --plan                        Start in read-only plan mode
+      --no-tui                      Use the plain line-oriented REPL instead of the full-screen TUI
       --no-stream                   Disable streaming output
       --strict-tools                Send OpenAI-style strict JSON schemas for tools
       --prompt-cache-key <KEY>      Opt-in prompt cache routing key for OpenAI-compatible APIs
@@ -214,25 +231,33 @@ compact_threshold = 24000
 
 ### Environment Variables
 
-- `LLM_API_KEY` — API key for the LLM provider.
+- `LLM_API_KEY` (and provider-specific `MISTRAL_API_KEY`, `OPENROUTER_API_KEY`,
+  `OPENAI_API_KEY`) — API key overrides for the LLM provider.
 - `LLM_API_URL` — custom API endpoint URL.
-- `CRICKET_PROVIDER` / `CRICKET_MODEL` — default provider and model overrides.
+- `CRICKET_PROVIDER` / `CRICKET_MODEL` / `CRICKET_NUM_CTX` / `CRICKET_NO_TUI` —
+  default provider, model, local context window, and plain-REPL overrides.
 - `CRICKET_HOME` — base directory for Cricket data (default: `~/.cricket`).
 - `CRICKET_VERIFY` — project verification command override (below `--verify-cmd`,
   above `.cricket/verify`).
 - `CRICKET_OBS` — enable JSONL span/trace observability (`1`/`true` writes to
   `$CRICKET_HOME/obs.jsonl` or `./cricket-obs.jsonl`, or pass an explicit file path).
-- `TYPESAFE_API_URL` / `TYPESAFE_API_KEY` — endpoint and key for `--judge`.
+- `TYPESAFE_API_URL` / `JEV_API_KEY` / `TYPESAFE_API_KEY` — endpoint and key for `--judge`.
 
-### API key resolution
+### Authentication & API key resolution
 
-Cricket resolves the API key in this order, using the first non-empty match
-(always trimmed of trailing whitespace):
+Run `cricket auth login openrouter` for client-secret-free OpenRouter OAuth 2.0
+`S256` PKCE login (with `--no-browser` fallback for SSH), or `cricket auth login
+<provider>` for raw-mode masked key paste validated against `/v1/models`.
+Credentials are stored atomically with `0o600` permissions in
+`~/.cricket/auth.json` (symlinks rejected, registered for runtime redaction).
 
-1. `--api-key`/`-a` or `LLM_API_KEY`.
-2. `key.<provider>` (e.g. `key.mistral`) in the original project root, then in
-   `~/.cricket` (`$CRICKET_HOME`).
-3. A generic `key` file in the same two locations.
+Cricket resolves API keys in strict order (first non-empty match):
+
+1. `--api-key`/`-a`
+2. Environment variables (`LLM_API_KEY`, then provider-specific `MISTRAL_API_KEY`
+   / `OPENROUTER_API_KEY` / `OPENAI_API_KEY`; for Jev: `JEV_API_KEY` > `TYPESAFE_API_KEY`)
+3. `~/.cricket/auth.json` (`$CRICKET_HOME/auth.json`)
+4. Legacy `key.<provider>` then generic `key` in the project root, then `$CRICKET_HOME`.
 
 ### Project instructions & progressive-disclosure skills
 
@@ -282,7 +307,7 @@ cancel cleanly, or `Ctrl-D` to exit.
 | `/new` | Start a fresh session (preserves pending workspace verification) |
 | `/save` | Save the current session to disk |
 | `/compact` | Mask stale tool outputs and summarize older history now |
-| `/undo` | Revert file-tool edits (`write_file`, `edit_file`, `delete_file`) from the last turn |
+| `/undo` | Revert workspace mutations from the last turn (off-index git tree in git repos, surviving `--resume`, or file-tool snapshots outside git) |
 | `/cache` | Show KV-cache prefix hashes, bust reasons, and hit rate |
 | `/status` | Show session, model, context usage, sandbox, and verification status |
 | `/permissions` | Show active allow/deny rules and isolation flags |
@@ -306,8 +331,8 @@ cancel cleanly, or `Ctrl-D` to exit.
   all namespaces including network by default (opt in with
   `--sandbox-allow-network`), binds system paths and Rust toolchains read-only,
   mounts an isolated tmpfs `$HOME` (`/sandbox-home`), mounts the project root
-  read-write, and masks top-level project secret files (`key.*`, `.env*`) to
-  `/dev/null`.
+  read-write, and recursively masks project secret files (`key.*`, `.env*`,
+  `auth.json`, private keys) across subdirectories to `/dev/null`.
 - **`--worktree [<NAME>]`**: Creates an isolated linked git worktree on branch
   `cricket/<slug>` under `<repo-parent>/.cricket-worktrees/` (compatible with
   `--sandbox`). Clean, unadvanced worktrees auto-remove on exit; dirty or
@@ -337,10 +362,11 @@ and diagnostics.
   other/timeout fail-closed) and `post_tool_use` (appends redacted stdout/stderr
   notes back into the tool observation).
 - **MCP (`~/.cricket/mcp.json` + `--mcp <SERVER>`)**: Connects explicitly
-  requested stdio MCP servers from user-global config. Rather than bloating
-  every turn with external schemas, Cricket advertises `mcp_search` to discover
-  and unlock `mcp__<server>__<tool>` proxies on demand. Every proxied MCP tool
-  is treated as destructive unless explicitly `--allow`'d.
+  requested stdio MCP servers from user-global config. Rather than bloating or
+  mutating tool schemas mid-session, Cricket advertises static `mcp_search` and
+  `mcp_call(tool, arguments)` tools from turn 0 (zero `tools_changed` KV-cache
+  busts). Every `mcp_call` invocation is treated as destructive unless
+  explicitly `--allow`'d.
 
 ## Sessions, Compaction, Scratch Offloading, and KV Caching
 
@@ -390,7 +416,10 @@ and flags claims of edits or passing tests when no edit or check was observed.
 | `find_symbol` | Jump to symbol definitions (`LINE:HASH` bodies) or AST references | name, mode (`definition`\|`references`), path, max_results |
 | `search_docs` | Search vendored reference docs in `~/.cricket/docs` (not `--confine`d) | query, subdir, max_matches |
 | `load_skill` | Load full `SKILL.md` instructions for an indexed skill | name |
+| `explore` | Bounded depth-1 read-only subagent for multi-file codebase exploration | question, path |
+| `update_plan` | Maintain a structured plan checklist persisted across compaction & resume | items |
 | `mcp_search` | Search and unlock tools from connected `--mcp` servers | query |
+| `mcp_call` | Invoke an unlocked MCP tool without mutating tool schemas (destructive) | tool, arguments |
 | `bash` | Run a shell command with process-group timeout cleanup (destructive) | command, timeout, cwd |
 | `smoke_run` | Run a program briefly to catch startup/runtime crashes (destructive) | command, timeout, cwd |
 | `git` | Run an allowlisted git command without a shell | command, timeout, cwd |
@@ -402,10 +431,12 @@ and flags claims of edits or passing tests when no edit or check was observed.
 |----------|------------------|--------------|-----------|
 | **Mistral** (`mistral`) | `https://api.mistral.ai/v1/chat/completions` | native + text fallback | yes |
 | **OpenAI-compatible** (`openai`) | `https://api.openai.com/v1/chat/completions` | native + text fallback | yes |
-| **Ollama** (`ollama`) | `http://localhost:11434/api/chat` | native + text fallback | yes |
+| **Ollama** (`ollama`) | `http://localhost:11434/api/chat` (`num_ctx` default `16384`) | native + text fallback | yes |
+| **llama.cpp** (`llamacpp`) | `http://127.0.0.1:8080/v1/chat/completions` (`cache_prompt: true`) | native + text fallback | yes |
 
 Point `--provider openai --api-url <url>` at any OpenAI-compatible server
-(OpenRouter, vLLM, `llama-server`). Transient transport errors and HTTP 408,
+(OpenRouter, vLLM), or run `cricket local` / `/local` to discover and configure
+local Ollama and `llama-server` instances automatically. Transient transport errors and HTTP 408,
 429, 5xx, and 529 responses retry up to 3 attempts with jitter, `Retry-After` /
 `retry-after-ms` parsing, and an overall deadline (including pre-stream setup
 before response bytes are emitted).
@@ -420,40 +451,46 @@ cricket/
 ├── scripts/
 │   └── cricket-run           # Wrapper: run against another folder, confined, repo key
 └── src/
-    ├── main.rs               # CLI entry point, subcommands, worktree setup, REPL
-    ├── agent.rs              # Agent loop, batching, compaction, undo, verify gate
+    ├── main.rs               # CLI entry point, auth/local subcommands, worktree, TUI/REPL dispatch
+    ├── agent.rs              # AgentEvent loop, batching, compaction, explore, plan, undo, verify gate
+    ├── auth.rs               # Atomic 0o600 auth.json store, OpenRouter OAuth PKCE & masked login
     ├── banner.rs             # Orbitron "Cricket L I" quadrant, Kitty RGBA & SVG renderer
-    ├── catalog.rs            # Curated model presets, live discovery & local probes
+    ├── catalog.rs            # Curated model presets & live /v1/models + /api/tags discovery
     ├── commands.rs           # Strict '/' command router, suggestions & '!' shell parser
     ├── config.rs             # Config, config.toml loader/saver, system prompt & scoped instructions
     ├── cache_audit.rs        # KV-cache prefix stability & hit-rate auditor
+    ├── git_undo.rs           # Off-index GIT_INDEX_FILE + git write-tree /undo snapshots
     ├── hooks.rs              # Global pre_tool_use / post_tool_use hook runner
     ├── judge.rs              # Optional TypeSafe Jev receipt claim checker
-    ├── mcp.rs                # Allowlisted stdio MCP client & deferred mcp_search
+    ├── local.rs              # Ollama /api/show + llama-server /props discovery & wizard
+    ├── mcp.rs                # Allowlisted stdio MCP client & static mcp_search / mcp_call
     ├── permissions.rs        # Deny-first glob permission rules & session approvals
     ├── preview.rs            # Unified diff & command approval previews
     ├── receipt.rs            # Per-turn harness receipt (changes, checks, tokens)
     ├── router.rs             # Main vs. light model routing
     ├── sandbox.rs            # --confine path guard & Linux bwrap OS sandbox
-    ├── security.rs           # Secret-path filtering, key redaction, child env
-    ├── session.rs            # Atomic locked session persistence & checkpoints
+    ├── security.rs           # Secret-path filtering, runtime key redaction, child env
+    ├── session.rs            # Atomic locked session persistence, plan & checkpoints
     ├── skills.rs             # Progressive-disclosure SKILL.md catalog & loader
+    ├── ui.rs                 # Typed async AgentEvent stream & PlainFrontend
     ├── worktree.rs           # Automatic isolated git worktree sessions
+    ├── tui/                  # Full-screen ratatui + crossterm TUI (mod/app/markdown/render)
     ├── obs/
     │   └── mod.rs            # CRICKET_OBS JSONL span & trace logging
     ├── llm/
-    │   ├── mod.rs            # CancelToken, message/request/usage types
-    │   └── providers.rs      # Mistral, OpenAI-compatible, Ollama + retries/SSE
+    │   ├── mod.rs            # CancelToken, message/reasoning/request/usage types
+    │   └── providers.rs      # Mistral, OpenAI-compatible, Ollama, llama.cpp + retries/SSE
     └── tools/
         ├── mod.rs            # Tool trait, registry, explicit tool(...) parser
-        ├── ast.rs            # Tree-sitter multi-language symbol & ref extractor
+        ├── agent_tools.rs    # Depth-1 read-only explore subagent & update_plan checklist
+        ├── ast.rs            # Tree-sitter multi-language symbol, ref & syntax checker
         ├── docs_tools.rs     # search_docs: grep ~/.cricket/docs
-        ├── file_tools.rs     # LINE:HASH reads & anchored/fuzzy edits
+        ├── file_tools.rs     # LINE:HASH reads, anchored/fuzzy edits & post-edit syntax sensor
         ├── git_tools.rs      # Shell-free allowlisted git tools
         ├── grep_tools.rs     # Bounded regex file search
         ├── map_tools.rs      # repo_map: reference-ranked AST outlines
         ├── offload.rs        # .cricket/scratch/ spill files for large outputs
-        ├── shell_tools.rs    # Process-group bounded bash & smoke_run
+        ├── shell_tools.rs    # Process-group bounded bash, smoke_run & user '! <cmd>'
         └── symbol_tools.rs   # find_symbol: definitions & AST references
 ```
 
