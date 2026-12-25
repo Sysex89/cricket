@@ -392,7 +392,10 @@ and diagnostics.
   pointers. When context reaches 75% of `--compact-threshold` (default 6,000
   tokens), Stage 1 masks older bulky tool outputs in place; at 100%, Stage 2
   summarizes older history with `--light-model` while keeping the initial user
-  task and recent tail verbatim.
+  task, the current request and the recent tail verbatim. Each masking pass makes
+  the provider re-process part of the prompt instead of reading it from its cache,
+  so Stage 1 waits until it can free a quarter of the threshold, unless Stage 2 is
+  about to run.
 - **KV-cache audit**: Run `/cache` in the REPL (or inspect `cache_busts` and
   `cached_tokens` in receipts / `CRICKET_OBS`) to monitor `(system_prompt, tools)`
   prefix stability and provider cache hit rates.

@@ -3980,20 +3980,38 @@ impl Agent {
     /// enabled and context reaches 75% of `compact_threshold`, replace large
     /// older tool outputs with compact placeholders while leaving recent tool
     /// results intact.
+    ///
+    /// Changing an old message makes the provider process everything after it
+    /// again instead of reading it from its cache. So wait until masking frees a
+    /// quarter of the threshold, unless Stage 2 is about to summarize the same
+    /// messages: a masked output can be fetched again, a summarized one is gone.
     fn maybe_mask_observations(&mut self) -> usize {
         if !self.compact_enabled
             || self.effective_context_tokens() < self.compact_threshold.saturating_mul(3) / 4
         {
             return 0;
         }
-        self.mask_older_observations()
+        let min_tokens_freed = if self.summary_is_due() { 0 } else { self.compact_threshold / 4 };
+        self.mask_older_observations(min_tokens_freed)
+    }
+
+    /// Whether Stage 2 would summarize if it ran now.
+    fn summary_is_due(&self) -> bool {
+        self.effective_context_tokens() >= self.compact_threshold
+            && split_conversation(&self.conversation.get_messages(), self.keep_recent)
+                .is_some_and(|split| self.enough_to_summarize(&split.older))
+    }
+
+    fn enough_to_summarize(&self, older: &[Message]) -> bool {
+        older.len() >= 2 && crate::llm::estimate_tokens(older) >= self.compact_threshold / 3
     }
 
     /// Replace large (`> 600` chars) unmasked `role == "tool"` messages in the
     /// `older` slice (respecting `pinned_task`, `keep_recent`, and tool-batch
     /// boundaries) with compact placeholders, and clear older turns' assistant
     /// `reasoning` blocks while keeping the latest turn's reasoning intact.
-    fn mask_older_observations(&mut self) -> usize {
+    /// Changes nothing if that would free fewer than `min_tokens_freed`.
+    fn mask_older_observations(&mut self, min_tokens_freed: usize) -> usize {
         const MASK_PREFIX: &str = "[observation masked:";
         const MASK_MIN_CHARS: usize = 600;
         const MASK_FIRST_LINE_MAX_CHARS: usize = 160;
@@ -4071,6 +4089,9 @@ impl Agent {
             messages
         };
 
+        if chars_saved / 4 < min_tokens_freed {
+            return 0;
+        }
         let total_changes = masked_count + cleared_reasoning;
         if total_changes > 0 {
             self.conversation.set_messages(rebuilt);
@@ -4108,7 +4129,7 @@ impl Agent {
     /// `min_older_tokens`.
     pub async fn compact_now(&mut self) -> Result<String> {
         let before_tokens = self.effective_context_tokens();
-        let masked = self.mask_older_observations();
+        let masked = self.mask_older_observations(0);
         let timer = obs::Timer::start();
         let messages = self.conversation.get_messages();
         let summarized = match split_conversation(&messages, self.keep_recent) {
@@ -4164,12 +4185,9 @@ impl Agent {
             obs::log_compaction(older_len, timer.elapsed_ms(), false);
             return Ok(0);
         }
-        if enforce_min_tokens {
-            let min_older_tokens = self.compact_threshold / 3;
-            if crate::llm::estimate_tokens(&split.older) < min_older_tokens {
-                obs::log_compaction(older_len, timer.elapsed_ms(), false);
-                return Ok(0);
-            }
+        if enforce_min_tokens && !self.enough_to_summarize(&split.older) {
+            obs::log_compaction(older_len, timer.elapsed_ms(), false);
+            return Ok(0);
         }
 
         let prev_ctx = (self.last_prompt_tokens, self.tokens_added_since_usage);
@@ -5548,8 +5566,8 @@ mod tests {
         agent.set_auto_save(false);
 
         let long_first_line = format!("{}é{}", "a".repeat(159), "b".repeat(40));
-        let old_read_output = format!("\n  \n  {long_first_line}\n{}\n", "line\n".repeat(120));
-        let old_bash_output = format!("\ncargo test\n{}\n", "ok\n".repeat(250));
+        let old_read_output = format!("\n  \n  {long_first_line}\n{}\n", "line\n".repeat(700));
+        let old_bash_output = format!("\ncargo test\n{}\n", "ok\n".repeat(1_200));
         let recent_bash_output = format!("recent header\n{}\n", "z".repeat(800));
         assert!(old_read_output.chars().count() > 600);
         assert!(old_bash_output.chars().count() > 600);
@@ -5640,7 +5658,7 @@ mod tests {
 
         // Re-running leaves already-masked observations untouched.
         let snapshot = after.clone();
-        assert_eq!(agent.mask_older_observations(), 0);
+        assert_eq!(agent.mask_older_observations(0), 0);
         assert_eq!(
             agent.conversation.get_messages()[2].content,
             snapshot[2].content
@@ -5649,6 +5667,66 @@ mod tests {
             agent.conversation.get_messages()[3].content,
             snapshot[3].content
         );
+    }
+
+    #[test]
+    fn masking_waits_for_a_worthwhile_batch_unless_a_summary_is_due() {
+        // Threshold 6000: masking starts at 4500 and wants to free 1500 tokens.
+        let history = |old_results: usize, notes: &str| {
+            let mut messages = vec![Message::new("user", "TASK")];
+            for n in 0..old_results {
+                messages.push(Message::assistant_tool_calls("", vec![read_call(&format!("f{n}"))]));
+                messages.push(Message::tool_result("read", "read_file", &"r".repeat(4_000)));
+            }
+            messages.push(Message::new("assistant", notes));
+            for n in 0..8 {
+                messages.push(Message::new(["user", "assistant"][n % 2], "recent"));
+            }
+            messages
+        };
+        let masked_at = |context: usize, messages: Vec<Message>| {
+            let mut agent = agent_rooted_at(fresh_temp_dir("mask-batch"), false);
+            agent.conversation.set_messages(messages);
+            agent.last_prompt_tokens = Some(context);
+            agent.maybe_mask_observations()
+        };
+        assert_eq!(masked_at(4_400, history(2, "")), 0, "below the starting point");
+        assert_eq!(masked_at(4_600, history(1, "")), 0, "frees only about 1000 tokens");
+        assert_eq!(masked_at(4_600, history(2, "")), 2);
+        // Over the threshold with little to summarize: still worth waiting.
+        assert_eq!(masked_at(6_100, history(1, "")), 0);
+        // With enough old history a summary would follow at once, so mask first.
+        assert_eq!(masked_at(6_100, history(1, &"n".repeat(5_000))), 1);
+    }
+
+    #[tokio::test]
+    async fn long_reading_turn_masks_in_batches() {
+        let dir = fresh_temp_dir("mask-turn");
+        let mut steps = Vec::new();
+        for n in 0..14 {
+            std::fs::write(dir.join(format!("f{n}.txt")), format!("{n} {}\n", "x".repeat(4_000))).unwrap();
+            steps.push(response("", vec![read_call(&format!("f{n}.txt"))]));
+        }
+        steps.push(response("Done.", vec![]));
+        let mock = Arc::new(MockProvider {
+            responses: Mutex::new(VecDeque::from(steps)),
+            seen: Mutex::new(Vec::new()),
+        });
+        let config = Config { codebase_path: dir, ..Config::default() };
+        let mut agent = Agent::new(config, mock.clone()).unwrap();
+        agent.set_auto_save(false);
+        // The four results that are never masked nearly fill the space below 4500,
+        // where masking starts, so every further read crosses it again.
+        agent.set_compact_threshold(6_000);
+        assert_eq!(agent.run_turn("read them all").await.unwrap(), "Done.");
+
+        let seen = mock.seen.lock().unwrap();
+        let rewritten: Vec<usize> = seen.windows(2)
+            .map(|pair| pair[0].iter().zip(&pair[1]).filter(|(a, b)| a.content != b.content).count())
+            .filter(|&changed| changed > 0)
+            .collect();
+        assert!(!rewritten.is_empty(), "nothing was masked");
+        assert!(rewritten.iter().all(|&changed| changed >= 2), "masked piecemeal: {rewritten:?}");
     }
 
     #[tokio::test]
@@ -10519,7 +10597,7 @@ for line in sys.stdin:
         // Run Turn 2, then trigger Stage 1 observation masking: Turn 1's reasoning
         // blocks must be cleared while Turn 2's reasoning stays intact.
         assert_eq!(agent.run_turn("second turn").await.unwrap(), "Turn 2 answer.");
-        let cleared = agent.mask_older_observations();
+        let cleared = agent.mask_older_observations(0);
         assert_eq!(cleared, 2, "both Turn 1 assistant reasoning blocks should be cleared");
 
         let msgs = agent.conversation_messages();
