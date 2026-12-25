@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
 use futures_util::future::{join_all, Either};
-use log::{debug, info};
+use log::{debug, info, warn};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
@@ -86,6 +86,12 @@ const PLAN_STEP_BUDGET_MULTIPLIER: usize = 2;
 /// Default for `--max-iterations`. High enough for real tasks; the loop guard
 /// is what stops a stuck model early.
 pub const DEFAULT_MAX_ITERATIONS: usize = 50;
+
+/// Opens the message about a reply that reached the token limit.
+const CUT_OFF: &str = "The reply was cut off";
+
+/// How often per turn a cut-off answer may be continued.
+const MAX_CONTINUATIONS: usize = 2;
 
 /// Longest wait for a provider to report a model's context size.
 const CONTEXT_LOOKUP_SECS: u64 = 3;
@@ -1999,6 +2005,7 @@ impl Agent {
             .saturating_mul(PLAN_STEP_BUDGET_MULTIPLIER)
             .max(base_budget.saturating_add(4));
         let mut repeated_steps: usize = 0;
+        let mut continuations: usize = 0;
         let mut executed_iterations: usize = 0;
 
         let stop_reason = loop {
@@ -2070,7 +2077,7 @@ impl Agent {
 
             let cancel = self.cancel_token.clone();
             let mut streamed_reasoning = false;
-            let response = if stream_now {
+            let mut response = if stream_now {
                 if let Some(tx) = self.event_tx.clone() {
                     let mut sink = ChannelTokenSink::new(tx);
                     let res = tokio::select! {
@@ -2124,6 +2131,35 @@ impl Agent {
                 }
             }
 
+            let cut_off = response.was_cut_off().then(|| {
+                format!("{CUT_OFF} at the limit of {} tokens, which includes thinking.", self.config.max_tokens)
+            });
+            if let Some(why) = &cut_off {
+                warn!("{why}");
+                for call in response.tool_calls.iter_mut().filter(|call| call.parse_error.is_some()) {
+                    call.parse_error = Some(why.clone());
+                }
+            }
+            // Half an answer is not an answer, so let the model go on.
+            if let Some(why) = cut_off.as_ref().filter(|_| response.tool_calls.is_empty() && continuations < MAX_CONTINUATIONS) {
+                continuations += 1;
+                let partial = response.content.trim();
+                if !partial.is_empty() {
+                    self.emit_event(if stream_now {
+                        AgentEvent::StreamFinished { had_text: true, trailing_note: None }
+                    } else {
+                        AgentEvent::AssistantMessage { text: response.content.clone(), interim: true }
+                    });
+                }
+                let said = if partial.is_empty() { "(nothing beyond thinking)" } else { &response.content };
+                self.push_message(Message::new("assistant", said).with_reasoning(response.reasoning.clone()));
+                self.push_message(Message::new("user", &format!(
+                    "{why} Go on from exactly where it stopped, without repeating it. Think less. \
+                     If you were about to call a tool, call it now."
+                )));
+                continue;
+            }
+
             // No tool calls => the model wants to finish. Run the verify-gate
             // first: if it wrote runnable code this turn that nothing has
             // checked, run the check now and feed the result back instead of
@@ -2160,6 +2196,10 @@ impl Agent {
                         self.set_pending_verification(&pending_verify);
                         self.last_turn_unverified = note.is_some();
                         self.gate_note = note.clone();
+                        let note = match (note, &cut_off) {
+                            (Some(note), Some(why)) => Some(format!("{note}\n\n{why}")),
+                            (note, why) => note.or_else(|| why.clone()),
+                        };
                         let answer = match &note {
                             Some(n) => format!("{}\n\n{}", response.content.trim_end(), n),
                             None => response.content.clone(),
@@ -2419,10 +2459,7 @@ impl Agent {
             };
 
             if let Some(err) = &call.parse_error {
-                let msg = format!(
-                    "Invalid JSON arguments for tool '{}': {}. Pass a valid JSON object.",
-                    call.name, err
-                );
+                let msg = bad_arguments(&call.name, err);
                 prepared.push(PreparedCall::Failed(crate::security::redact(
                     &msg,
                     api_key.as_deref(),
@@ -2622,11 +2659,7 @@ impl Agent {
         }
 
         if let Some(err) = &call.parse_error {
-            return Err(anyhow::anyhow!(
-                "Invalid JSON arguments for tool '{}': {}. Pass a valid JSON object.",
-                call.name,
-                err
-            ));
+            return Err(anyhow::anyhow!(bad_arguments(&call.name, err)));
         }
 
         let args: HashMap<String, Value> = call
@@ -6439,6 +6472,54 @@ mod tests {
 
     const WRONG_ADD: &str = "def add(a, b):\n    return a - b\n";
     const RIGHT_ADD: &str = "def add(a, b):\n    return a + b\n";
+
+    fn cut_off(content: &str, tool_calls: Vec<ToolCall>) -> LLMResponse {
+        LLMResponse { finish_reason: Some("length".to_string()), ..response(content, tool_calls) }
+    }
+
+    #[tokio::test]
+    async fn model_is_told_when_its_tool_call_was_cut_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let half = ToolCall {
+            parse_error: Some("EOF while parsing a string at line 1 column 9805".to_string()),
+            ..write_call("1", "game.txt", "")
+        };
+        let mut agent = scripted_agent(std::fs::canonicalize(dir.path()).unwrap(), vec![
+            cut_off("", vec![half]),
+            response("Done.", vec![]),
+        ]);
+        agent.run_turn("write a game").await.unwrap();
+        let messages = agent.conversation.get_messages();
+        let told = &messages.iter().find(|m| m.role == "tool").unwrap().content;
+        assert!(told.contains("cut off") && told.contains("write_file") && told.contains(&agent.config.max_tokens.to_string()), "{told}");
+        assert!(!told.contains("JSON"), "it wrote valid JSON as far as it got: {told}");
+        assert!(!dir.path().join("game.txt").exists());
+    }
+
+    #[tokio::test]
+    async fn answer_that_was_cut_off_is_continued() {
+        let dir = tempfile::tempdir().unwrap();
+        // The second reply is all thinking, with no room left for an answer.
+        let mut agent = scripted_agent(std::fs::canonicalize(dir.path()).unwrap(), vec![
+            cut_off("The answer is", vec![]),
+            cut_off("", vec![]),
+            response("forty-two.", vec![]),
+        ]);
+        assert_eq!(agent.run_turn("what is it?").await.unwrap(), "forty-two.");
+        let messages = agent.conversation.get_messages();
+        assert_eq!(messages.iter().filter(|m| m.role == "user" && m.content.contains("cut off")).count(), 2);
+        assert!(messages.iter().any(|m| m.role == "assistant" && m.content == "The answer is"));
+        assert!(messages.iter().all(|m| !m.content.is_empty()), "providers refuse empty messages: {messages:?}");
+    }
+
+    #[tokio::test]
+    async fn endlessly_cut_off_answer_ends_the_turn_and_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut agent = scripted_agent(std::fs::canonicalize(dir.path()).unwrap(), vec![cut_off("on and on", vec![]); 3]);
+        let answer = agent.run_turn("ramble").await.unwrap();
+        assert!(answer.starts_with("on and on") && answer.contains("cut off"), "{answer}");
+        assert!(!agent.last_turn_unverified);
+    }
 
     #[tokio::test]
     async fn program_that_needs_a_display_is_unverified_not_broken() {
@@ -11372,6 +11453,17 @@ fn shell_changes(
 }
 
 /// First line of a (possibly multi-line) string, for compact annotations.
+/// What to tell the model about a call whose arguments could not be read.
+fn bad_arguments(tool: &str, err: &str) -> String {
+    if err.starts_with(CUT_OFF) {
+        return format!(
+            "{err} The call to '{tool}' was incomplete, so it did not run. Think less and make a \
+             shorter call. To write a long file, write the first part, then add the rest with edit_file."
+        );
+    }
+    format!("Invalid JSON arguments for tool '{tool}': {err}. Pass a valid JSON object.")
+}
+
 /// The most informative single line of a failed check: the last non-empty
 /// line. Checkers put the diagnosis there (`SyntaxError: ...`, `error: could
 /// not compile ...`), while the first line is usually only the harness's own

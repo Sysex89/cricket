@@ -211,7 +211,7 @@ impl Default for LLMRequest {
         LLMRequest {
             messages: Vec::new(),
             model: "mistral-small-latest".to_string(),
-            max_tokens: 4096,
+            max_tokens: DEFAULT_MAX_TOKENS,
             temperature: Some(0.7),
             stream: false,
             tools: Vec::new(),
@@ -222,6 +222,9 @@ impl Default for LLMRequest {
     }
 }
 
+/// Longest reply to ask for, thinking included. Enough to write a long file.
+pub const DEFAULT_MAX_TOKENS: usize = 16_384;
+
 /// Response from the LLM
 #[derive(Debug, Clone)]
 pub struct LLMResponse {
@@ -230,11 +233,17 @@ pub struct LLMResponse {
     pub reasoning: Option<String>,
     #[allow(dead_code)]
     pub model: String,
-    #[allow(dead_code)]
     pub finish_reason: Option<String>,
     pub usage: Option<Usage>,
     /// Tool calls the model wants to make (empty = final answer)
     pub tool_calls: Vec<ToolCall>,
+}
+
+impl LLMResponse {
+    /// Whether the model had more to say but reached the token limit.
+    pub fn was_cut_off(&self) -> bool {
+        matches!(self.finish_reason.as_deref(), Some("length" | "model_length"))
+    }
 }
 
 /// Token usage information

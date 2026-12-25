@@ -460,6 +460,13 @@ fn compute_retry_delay(
     }
 }
 
+/// How long to wait for a reply that arrives all at once: the configured
+/// timeout, plus the time a slow model needs to write `max_tokens`.
+fn reply_timeout(timeout_secs: u64, max_tokens: usize) -> Duration {
+    const SLOW_TOKENS_PER_SEC: u64 = 50;
+    Duration::from_secs(timeout_secs + max_tokens as u64 / SLOW_TOKENS_PER_SEC)
+}
+
 fn retry_deadline(timeout_secs: u64) -> Duration {
     Duration::from_secs(timeout_secs.saturating_mul(2).clamp(10, 300))
 }
@@ -717,7 +724,7 @@ impl LLMProvider for MistralProvider {
 
                     let response = req_builder
                         .json(&payload)
-                        .timeout(Duration::from_secs(config.timeout))
+                        .timeout(reply_timeout(config.timeout, req.max_tokens))
                         .send()
                         .await
                         .map_err(|error| safe_transport_error(
@@ -835,7 +842,7 @@ impl LLMProvider for OpenAIProvider {
 
                     let response = req_builder
                         .json(&payload)
-                        .timeout(Duration::from_secs(config.timeout))
+                        .timeout(reply_timeout(config.timeout, req.max_tokens))
                         .send()
                         .await
                         .map_err(|error| safe_transport_error(
@@ -945,7 +952,7 @@ impl LLMProvider for OllamaProvider {
 
                     let response = req_builder
                         .json(&payload)
-                        .timeout(Duration::from_secs(config.timeout * 2)) // Ollama can be slower
+                        .timeout(reply_timeout(config.timeout * 2, req.max_tokens)) // Ollama can be slower
                         .send()
                         .await
                         .map_err(|error| safe_transport_error(
@@ -1061,7 +1068,7 @@ impl LLMProvider for LlamacppProvider {
 
                     let response = req_builder
                         .json(&payload)
-                        .timeout(Duration::from_secs(config.timeout * 2))
+                        .timeout(reply_timeout(config.timeout * 2, req.max_tokens))
                         .send()
                         .await
                         .map_err(|error| {
@@ -1398,6 +1405,12 @@ fn parse_openai_response(json: &Value, _request: &LLMRequest) -> Result<LLMRespo
 }
 
 /// Parse Ollama API response
+/// Why the reply ended, or `None` while it is still going.
+fn ollama_finish_reason(json: &Value) -> Option<String> {
+    let done = json.get("done").and_then(Value::as_bool).unwrap_or(false);
+    done.then(|| json.get("done_reason").and_then(Value::as_str).unwrap_or("stop").to_string())
+}
+
 fn parse_ollama_response(json: &Value, _request: &LLMRequest) -> Result<LLMResponse> {
     let message = json
         .get("message")
@@ -1414,11 +1427,7 @@ fn parse_ollama_response(json: &Value, _request: &LLMRequest) -> Result<LLMRespo
         extract_reasoning_field(message, &["thinking", "reasoning_content", "reasoning"])
             .map(str::to_string);
 
-    let finish_reason = if json.get("done").and_then(|v| v.as_bool()).unwrap_or(false) {
-        Some("stop".to_string())
-    } else {
-        None
-    };
+    let finish_reason = ollama_finish_reason(json);
 
     // Ollama reports token counts as prompt_eval_count / eval_count.
     let usage = {
@@ -1758,7 +1767,8 @@ fn build_ollama_payload(request: &LLMRequest, config: &Config, stream: bool) -> 
         "model": request.model,
         "messages": messages_to_ollama_json(&request.messages),
         "options": {
-            "num_predict": request.max_tokens,
+            // A longer reply would push the conversation out of the window.
+            "num_predict": request.max_tokens.min(num_ctx / 2),
             "num_ctx": num_ctx
         },
         "stream": stream
@@ -2165,8 +2175,8 @@ impl OllamaNdjsonDecoder {
                 self.tool_calls.extend(calls);
             }
         }
-        if json.get("done").and_then(|v| v.as_bool()).unwrap_or(false) {
-            self.finish_reason = Some("stop".to_string());
+        if let Some(reason) = ollama_finish_reason(&json) {
+            self.finish_reason = Some(reason);
             let prompt = json.get("prompt_eval_count").and_then(|v| v.as_u64());
             let completion = json.get("eval_count").and_then(|v| v.as_u64());
             if prompt.is_some() || completion.is_some() {
@@ -4614,6 +4624,50 @@ mod tests {
         assert!(
             crate::llm::estimate_tokens(&with_r) >= crate::llm::estimate_tokens(&without_r) + 90
         );
+    }
+
+    /// Replies that end at the token limit, or take long to write.
+    mod long_replies {
+        use super::*;
+        use crate::llm::BufferSink;
+
+        #[test]
+        fn ollama_says_when_a_reply_was_cut_off() {
+            for (reason, expected) in [("length", true), ("stop", false)] {
+                let reply = json!({ "message": { "content": "half" }, "done": true, "done_reason": reason });
+                let response = parse_ollama_response(&reply, &LLMRequest::default()).unwrap();
+                assert_eq!(response.was_cut_off(), expected);
+                let mut decoder = OllamaNdjsonDecoder::default();
+                let mut sink = BufferSink::default();
+                decoder.push_chunk(format!("{reply}\n").as_bytes(), &mut sink);
+                assert_eq!(decoder.finish(&mut sink).was_cut_off(), expected);
+            }
+        }
+
+        #[test]
+        fn ollama_reply_leaves_room_for_the_conversation() {
+            let request = LLMRequest { max_tokens: 16_384, ..LLMRequest::default() };
+            let config = Config { num_ctx: Some(8_192), ..Config::default() };
+            assert_eq!(build_ollama_payload(&request, &config, false)["options"]["num_predict"], 4_096);
+        }
+
+        #[tokio::test]
+        async fn long_reply_gets_longer_than_the_timeout() {
+            use wiremock::{matchers::method, Mock, MockServer, ResponseTemplate};
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .respond_with(ResponseTemplate::new(200)
+                    .set_delay(Duration::from_millis(1_500))
+                    .set_body_json(json!({ "choices": [{ "message": { "content": "a long file" } }] })))
+                .mount(&server).await;
+            for provider in [Provider::Mistral, Provider::Openai] {
+                let config = Config { provider, api_url: Some(server.uri()), timeout: 1, ..Config::default() };
+                let llm = create_provider(&config).await.unwrap();
+                let request = LLMRequest { max_tokens: 1_000, ..LLMRequest::default() };
+                assert_eq!(llm.chat(request).await.unwrap().content, "a long file", "{provider:?}");
+            }
+            assert_eq!(server.received_requests().await.unwrap().len(), 2, "a retry is billed again");
+        }
     }
 
     /// Mistral's reasoning models send `content` as a list of typed parts.

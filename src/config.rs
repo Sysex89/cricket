@@ -546,7 +546,7 @@ impl Default for Config {
             light_model: None,
             api_key: None,
             api_url: None,
-            max_tokens: 4096,
+            max_tokens: crate::llm::DEFAULT_MAX_TOKENS,
             temperature: 0.2,
             timeout: 30,
             stream: false,

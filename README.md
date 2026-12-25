@@ -180,10 +180,12 @@ Options:
       --num-ctx <TOKENS>            Context window override for local providers (Ollama default: 16384)
   -a, --api-key <API_KEY>           API key for the provider (overrides env & auth.json)
       --api-url <API_URL>           Override the provider endpoint [env: LLM_API_URL]
-      --max-tokens <N>              Max tokens in a response [default: 4096]
+      --max-tokens <N>              Max tokens in a response, thinking included
+                                    [default: 16384]; lower it if a model refuses that many
       --temperature <T>             Sampling temperature [default: 0.2]; left out for models
                                     that only accept their own
-      --timeout <SECS>              Timeout for LLM API requests in seconds [default: 30]
+      --timeout <SECS>              Timeout for LLM API requests in seconds [default: 30];
+                                    long replies get extra time
       --max-iterations <N>          Max model<->tool round trips per turn [default: 50]
   -y, --yes                         Auto-approve destructive tool calls
       --plan                        Start in read-only plan mode

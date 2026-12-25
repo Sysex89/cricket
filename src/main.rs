@@ -79,7 +79,7 @@ struct Args {
     #[arg(long, env = "LLM_API_URL")]
     api_url: Option<String>,
 
-    /// Maximum tokens in response [default: 4096]
+    /// Maximum tokens in a response, thinking included [default: 16384]
     #[arg(long)]
     max_tokens: Option<usize>,
 
@@ -414,7 +414,7 @@ fn resolve_effective_settings(args: &Args, user_cfg: &UserConfig) -> Result<Effe
         model,
         light_model,
         api_url,
-        max_tokens: args.max_tokens.or(user_cfg.max_tokens).unwrap_or(4096),
+        max_tokens: args.max_tokens.or(user_cfg.max_tokens).unwrap_or(llm::DEFAULT_MAX_TOKENS),
         temperature: args.temperature.or(user_cfg.temperature).unwrap_or(0.2),
         timeout: args.timeout.or(user_cfg.timeout).unwrap_or(30),
         max_iterations: args
@@ -1787,6 +1787,10 @@ mod tests {
         assert_eq!(eff.pinned_compact_threshold, Some(12_000));
         assert!(!eff.stream);
         assert_eq!(eff.receipt, ReceiptFormat::Off);
+
+        // Room to write a whole file when nothing else is configured.
+        let plain = resolve_effective_settings(&args_from_cfg, &UserConfig::default()).unwrap();
+        assert_eq!(plain.max_tokens, 16_384);
 
         // Explicit CLI flags beat config.toml.
         let args_override = Args::try_parse_from([
