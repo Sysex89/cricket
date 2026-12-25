@@ -138,7 +138,7 @@ def last_receipt(output: str) -> dict[str, Any] | None:
 
 
 def run_task(task_file: Path, repo_root: Path, agent: str, transcript_dir: Path,
-             trial: int | None = None) -> dict[str, Any]:
+             trial: int | None = None, global_agent_args: list[str] | None = None) -> dict[str, Any]:
     task = json.loads(task_file.read_text(encoding="utf-8"))
     task_id = str(task.get("id", task_file.stem))
     task_name = str(task.get("name", task_id))
@@ -182,7 +182,8 @@ def run_task(task_file: Path, repo_root: Path, agent: str, transcript_dir: Path,
             extra_args = task.get("agent_args") or []
             if not isinstance(extra_args, list) or not all(isinstance(a, str) for a in extra_args):
                 raise ValueError("agent_args must be a list of strings")
-            argv = [agent, "-y", "--no-save", "--confine", "--receipt", "json", *extra_args, "-c", prompt]
+            cli_args = list(global_agent_args or [])
+            argv = [agent, "-y", "--no-save", "--confine", "--receipt", "json", *cli_args, *extra_args, "-c", prompt]
             transcript += [f"\n--- agent command: {' '.join(argv[1:-1])} {prompt!r} ---\n"]
             try:
                 agent_exit, out, _ = run_process(argv, workspace, agent_env, timeout, merge_stderr=True)
@@ -253,6 +254,9 @@ def run_task(task_file: Path, repo_root: Path, agent: str, transcript_dir: Path,
     if receipt:
         summary = {key: receipt.get(key) for key in ("status", "tool_calls", "prompt_tokens",
                                                        "completion_tokens", "duration_ms")}
+        for opt_key in ("cached_tokens", "tokens_per_sec", "estimated_cost_usd"):
+            if receipt.get(opt_key) is not None:
+                summary[opt_key] = receipt.get(opt_key)
         summary["verified"] = receipt.get("verified")
         summary["checks"] = len(receipt.get("checks") or [])
     result: dict[str, Any] = {
@@ -298,6 +302,9 @@ def compute_summary(results: list[dict[str, Any]], trials: int) -> dict[str, Any
     total_prompt_tokens = 0
     total_completion_tokens = 0
     total_duration_ms = 0
+    total_cost_usd = 0.0
+    has_cost = False
+    tps_samples: list[float] = []
     for item in results:
         receipt = item.get("receipt")
         if isinstance(receipt, dict):
@@ -305,11 +312,18 @@ def compute_summary(results: list[dict[str, Any]], trials: int) -> dict[str, Any
             total_prompt_tokens += int(receipt.get("prompt_tokens") or 0)
             total_completion_tokens += int(receipt.get("completion_tokens") or 0)
             total_duration_ms += int(receipt.get("duration_ms") or 0)
+            cost = receipt.get("estimated_cost_usd")
+            if isinstance(cost, (int, float)) and math.isfinite(cost):
+                total_cost_usd += float(cost)
+                has_cost = True
+            tps = receipt.get("tokens_per_sec")
+            if isinstance(tps, (int, float)) and math.isfinite(tps) and tps > 0:
+                tps_samples.append(float(tps))
 
     total_runs = len(results)
     passed_runs = sum(1 for item in results if item.get("passed"))
     num_tasks = len(tasks_summary)
-    return {
+    out: dict[str, Any] = {
         "trials": trials,
         "tasks": tasks_summary,
         "total_runs": total_runs,
@@ -323,6 +337,11 @@ def compute_summary(results: list[dict[str, Any]], trials: int) -> dict[str, Any
         "total_completion_tokens": total_completion_tokens,
         "total_duration_ms": total_duration_ms,
     }
+    if has_cost:
+        out["total_estimated_cost_usd"] = round(total_cost_usd, 6)
+    if tps_samples:
+        out["mean_tokens_per_sec"] = round(sum(tps_samples) / len(tps_samples), 1)
+    return out
 
 
 def format_summary_table(summary: dict[str, Any]) -> str:
@@ -374,12 +393,17 @@ def format_summary_table(summary: dict[str, Any]) -> str:
         )
     else:
         lines.append(f"{'Total':<{task_width}}  {total_ratio:>{passed_width}}  {summary['mean_pass_at_1']:>7.2f}")
-    lines.append(
+    footer = (
         f"Pass rate: {summary['pass_rate'] * 100:.1f}% ({total_ratio}) | "
         f"tool calls: {summary['total_tool_calls']} | "
         f"tokens: {summary['total_prompt_tokens']} in / {summary['total_completion_tokens']} out | "
         f"duration: {summary['total_duration_ms']} ms"
     )
+    if summary.get("mean_tokens_per_sec") is not None:
+        footer += f" | {summary['mean_tokens_per_sec']:.1f} tok/s"
+    if summary.get("total_estimated_cost_usd") is not None:
+        footer += f" | ~${summary['total_estimated_cost_usd']:.4f}"
+    lines.append(footer)
     return "\n".join(lines)
 
 
@@ -411,6 +435,18 @@ def main() -> int:
                         help="number of concurrent task/trial executions (default: 1)")
     parser.add_argument("--trials", type=int, default=1,
                         help="number of trials to run per task (default: 1)")
+    parser.add_argument("--provider", help="forward --provider <PROVIDER> to cricket")
+    parser.add_argument("--model", help="forward --model <MODEL> to cricket")
+    parser.add_argument("--api-url", help="forward --api-url <URL> to cricket")
+    parser.add_argument("--num-ctx", type=int, help="forward --num-ctx <TOKENS> to cricket")
+    parser.add_argument("--judge", choices=("off", "shadow", "on"),
+                        help="forward --judge <MODE> to cricket (e.g. shadow for Jev baselines)")
+    parser.add_argument("--agent-arg", action="append", default=[],
+                        help="extra argument forwarded to cricket before -c (repeatable; use --agent-arg=--flag for dashed flags)")
+    parser.add_argument("--task", action="append", default=[],
+                        help="only run tasks whose filename/id matches this substring (repeatable)")
+    parser.add_argument("extra_agent_args", nargs="*",
+                        help="optional extra cricket flags passed after '--'")
     args = parser.parse_args()
 
     if args.jobs < 1:
@@ -419,6 +455,20 @@ def main() -> int:
     if args.trials < 1:
         print(f"eval: --trials must be >= 1 (got {args.trials})", file=sys.stderr)
         return 2
+
+    global_agent_args: list[str] = []
+    if args.provider:
+        global_agent_args.extend(["--provider", args.provider])
+    if args.model:
+        global_agent_args.extend(["--model", args.model])
+    if args.api_url:
+        global_agent_args.extend(["--api-url", args.api_url])
+    if args.num_ctx is not None:
+        global_agent_args.extend(["--num-ctx", str(args.num_ctx)])
+    if args.judge:
+        global_agent_args.extend(["--judge", args.judge])
+    global_agent_args.extend(args.agent_arg)
+    global_agent_args.extend(args.extra_agent_args)
 
     repo_root = args.repo_root.resolve()
     tasks_dir = (args.tasks_dir or repo_root / "evals/tasks").resolve()
@@ -455,8 +505,14 @@ def main() -> int:
         return 2
 
     task_files = sorted(tasks_dir.glob("*.json"))
+    if args.task:
+        needles = [n.lower() for n in args.task]
+        task_files = [
+            tf for tf in task_files
+            if any(needle in tf.stem.lower() for needle in needles)
+        ]
     if not task_files:
-        print(f"eval: no task JSON files in {tasks_dir}", file=sys.stderr)
+        print(f"eval: no task JSON files matched in {tasks_dir}", file=sys.stderr)
         return 2
     results_dir.mkdir(parents=True, exist_ok=True)
     stamp = dt.datetime.now().strftime("%Y%m%d_%H%M%S_%f")
@@ -471,7 +527,8 @@ def main() -> int:
 
     def execute_item(task_file: Path, trial: int | None) -> dict[str, Any]:
         try:
-            return run_task(task_file, repo_root, agent, run_transcripts_dir, trial=trial)
+            return run_task(task_file, repo_root, agent, run_transcripts_dir,
+                            trial=trial, global_agent_args=global_agent_args)
         except Exception as exc:  # preserve a machine-readable failure record
             record: dict[str, Any] = {
                 "task": task_file.stem, "passed": False, "details": f"runner error: {exc}",

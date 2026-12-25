@@ -2157,4 +2157,221 @@ mod tests {
             "KittyLogoSlot must clear when /about logo scrolls out of view"
         );
     }
+
+    #[test]
+    fn cross_terminal_matrix_verifies_kitty_fallback_and_osc52_passthrough() {
+        struct TerminalProfile {
+            name: &'static str,
+            kitty_window_id: Option<&'static str>,
+            term: Option<&'static str>,
+            term_program: Option<&'static str>,
+            konsole_version: Option<&'static str>,
+            tmux: Option<&'static str>,
+            sty: Option<&'static str>,
+            expect_kitty: bool,
+            expect_osc52_prefix: &'static str,
+        }
+
+        let profiles = [
+            TerminalProfile {
+                name: "Kitty",
+                kitty_window_id: Some("1"),
+                term: Some("xterm-kitty"),
+                term_program: None,
+                konsole_version: None,
+                tmux: None,
+                sty: None,
+                expect_kitty: true,
+                expect_osc52_prefix: "\x1b]52;c;",
+            },
+            TerminalProfile {
+                name: "Ghostty",
+                kitty_window_id: None,
+                term: Some("xterm-ghostty"),
+                term_program: Some("ghostty"),
+                konsole_version: None,
+                tmux: None,
+                sty: None,
+                expect_kitty: true,
+                expect_osc52_prefix: "\x1b]52;c;",
+            },
+            TerminalProfile {
+                name: "WezTerm",
+                kitty_window_id: None,
+                term: Some("xterm-256color"),
+                term_program: Some("WezTerm"),
+                konsole_version: None,
+                tmux: None,
+                sty: None,
+                expect_kitty: true,
+                expect_osc52_prefix: "\x1b]52;c;",
+            },
+            TerminalProfile {
+                name: "Konsole",
+                kitty_window_id: None,
+                term: Some("xterm-256color"),
+                term_program: None,
+                konsole_version: Some("241201"),
+                tmux: None,
+                sty: None,
+                expect_kitty: true,
+                expect_osc52_prefix: "\x1b]52;c;",
+            },
+            TerminalProfile {
+                name: "Alacritty",
+                kitty_window_id: None,
+                term: Some("alacritty"),
+                term_program: Some("Alacritty"),
+                konsole_version: None,
+                tmux: None,
+                sty: None,
+                expect_kitty: false,
+                expect_osc52_prefix: "\x1b]52;c;",
+            },
+            TerminalProfile {
+                name: "tmux",
+                kitty_window_id: Some("1"),
+                term: Some("tmux-256color"),
+                term_program: Some("ghostty"),
+                konsole_version: Some("241201"),
+                tmux: Some("/tmp/tmux-1000/default,123,0"),
+                sty: None,
+                expect_kitty: false,
+                expect_osc52_prefix: "\x1bPtmux;\x1b\x1b]52;c;",
+            },
+            TerminalProfile {
+                name: "screen",
+                kitty_window_id: None,
+                term: Some("screen-256color"),
+                term_program: None,
+                konsole_version: None,
+                tmux: None,
+                sty: Some("1234.pts-0"),
+                expect_kitty: false,
+                expect_osc52_prefix: "\x1bP\x1b]52;c;",
+            },
+        ];
+
+        for prof in profiles {
+            let detected = crate::banner::supports_kitty_graphics_env(
+                prof.kitty_window_id,
+                prof.term,
+                prof.term_program,
+                prof.konsole_version,
+                prof.tmux,
+                None,
+                None,
+            );
+            assert_eq!(detected, prof.expect_kitty, "profile {}", prof.name);
+
+            let mut app = sample_app();
+            app.kitty_graphics_enabled = detected;
+            let frame = render_to_string(&mut app, 100, 26);
+            assert_eq!(
+                app.active_kitty_slot.is_some(),
+                prof.expect_kitty,
+                "KittyLogoSlot mismatch for {}",
+                prof.name
+            );
+            if !prof.expect_kitty {
+                assert!(
+                    frame.contains('█') || frame.contains('▀') || frame.contains('▄'),
+                    "expected block fallback for {}:\n{frame}",
+                    prof.name
+                );
+            }
+
+            let osc52 = clipboard::encode_osc52_sequence(
+                "fn main() {}",
+                prof.tmux.is_some(),
+                prof.tmux.is_none() && prof.sty.is_some(),
+            )
+            .unwrap();
+            assert!(
+                osc52.starts_with(prof.expect_osc52_prefix),
+                "OSC 52 prefix mismatch for {}: {osc52:?}",
+                prof.name
+            );
+        }
+    }
+
+    #[test]
+    fn resize_sweep_and_long_transcript_scroll_stay_fast_and_panic_free() {
+        let mut app = sample_app();
+        app.kitty_graphics_enabled = true;
+
+        // Sweep tiny -> huge dimensions across Welcome Card and every modal type.
+        let sizes = [(8, 4), (20, 8), (60, 20), (80, 24), (120, 40), (200, 50)];
+        for (w, h) in sizes {
+            let _ = render_to_string(&mut app, w, h);
+        }
+        app.open_diff_modal(vec!["--- a/x.rs".into(), "+++ b/x.rs".into(), "+ok".into()]);
+        for (w, h) in sizes {
+            let _ = render_to_string(&mut app, w, h);
+            assert!(app.active_kitty_slot.is_none());
+        }
+        app.handle_key(key(KeyCode::Esc));
+
+        app.open_model_picker(CatalogProvider::Mistral, "mistral-small-latest", &[]);
+        for (w, h) in sizes {
+            let _ = render_to_string(&mut app, w, h);
+            assert!(app.active_kitty_slot.is_none());
+        }
+        app.handle_key(key(KeyCode::Esc));
+
+        // Populate a 1,500-line transcript with markdown, code blocks, reasoning, and tool calls.
+        app.clear_transcript();
+        for i in 0..100 {
+            app.apply_agent_event(AgentEvent::TurnStarted {
+                input: format!("Step {i}: inspect module_{i}.rs"),
+            });
+            app.apply_agent_event(AgentEvent::ReasoningDelta {
+                text: format!("Analyzing dependencies for module_{i}\nChecking signatures."),
+            });
+            app.apply_agent_event(AgentEvent::ToolCallStarted {
+                id: format!("tc-{i}"),
+                name: "read_file".into(),
+                args_summary: format!("path=\"src/module_{i}.rs\""),
+            });
+            app.apply_agent_event(AgentEvent::ToolCallFinished {
+                id: format!("tc-{i}"),
+                name: "read_file".into(),
+                ok: true,
+                duration_ms: 12,
+                output_preview: format!("1:ab|pub fn work_{i}() -> usize {{ {i} }}\n2:cd|// ok"),
+            });
+            app.apply_agent_event(AgentEvent::AssistantMessage {
+                text: format!(
+                    "### Module {i}\n\nUpdated `module_{i}.rs`:\n```rust\npub fn work_{i}() -> usize {{\n    {i}\n}}\n```\n- Verified\n- Ready\n"
+                ),
+                interim: false,
+            });
+        }
+
+        // First render at bottom, verify total lines > 1000 and scrolling works cleanly.
+        let started = std::time::Instant::now();
+        let bottom = render_to_string(&mut app, 110, 32);
+        assert!(app.last_total_lines >= 1000, "got {} lines", app.last_total_lines);
+        assert!(bottom.contains("Module 99"), "{bottom}");
+
+        // Scroll up multiple pages, toggle tools/reasoning, then jump back to bottom.
+        for _ in 0..10 {
+            app.handle_key(key(KeyCode::PageUp));
+            let _ = render_to_string(&mut app, 110, 32);
+        }
+        assert!(!app.follow_bottom);
+        app.handle_key(ctrl('o'));
+        let _ = render_to_string(&mut app, 110, 32);
+        app.handle_key(ctrl('t'));
+        let _ = render_to_string(&mut app, 110, 32);
+        app.handle_key(key(KeyCode::Esc));
+        let back_bottom = render_to_string(&mut app, 110, 32);
+        assert!(app.follow_bottom);
+        assert!(back_bottom.contains("Module 99"));
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "15 renders of 1000+ line transcript took {:?}",
+            started.elapsed()
+        );
+    }
 }

@@ -532,6 +532,54 @@ esac
                     self.assertEqual(proc.returncode, 2, (flag, value, proc.stdout, proc.stderr))
                     self.assertIn(flag, proc.stderr)
 
+    def test_provider_model_task_filter_and_cost_tps_summary(self):
+        with tempfile.TemporaryDirectory(prefix="cricket-eval-provider-") as temp:
+            base = Path(temp)
+            repo, _, _ = self.make_repo(base)
+            agent = repo / "bench-agent"
+            write_executable(agent, """#!/usr/bin/env python3
+import json, sys
+argv = sys.argv[1:]
+assert '--provider' in argv and 'llamacpp' in argv, argv
+assert '--model' in argv and 'qwen3-8b' in argv, argv
+assert '--num-ctx' in argv and '32768' in argv, argv
+assert '--judge' in argv and 'shadow' in argv, argv
+assert '--strict-tools' in argv, argv
+print(json.dumps({
+    'status': 'verified', 'changes': [], 'checks': [], 'tool_calls': 1,
+    'prompt_tokens': 1000, 'completion_tokens': 200, 'cached_tokens': 500,
+    'tokens_per_sec': 62.5, 'estimated_cost_usd': 0.0012,
+    'duration_ms': 3200, 'verified': {'covered': 0, 'total': 0}
+}))
+""")
+            for tid in ("alpha_task", "beta_task"):
+                (repo / f"evals/tasks/{tid}.json").write_text(json.dumps({
+                    "id": tid, "prompt": f"run {tid}", "timeout_seconds": 10,
+                    "graders": [{"type": "shell", "cmd": "echo '{\"passed\": true}'"}],
+                }))
+            results, transcripts = base / "results", base / "transcripts"
+            proc = invoke(
+                repo, agent, results, transcripts,
+                extra_args=[
+                    "--provider", "llamacpp",
+                    "--model", "qwen3-8b",
+                    "--num-ctx", "32768",
+                    "--judge", "shadow",
+                    "--task", "alpha",
+                    "--", "--strict-tools",
+                ],
+            )
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            res = json.loads(next(results.glob("results_*.json")).read_text())
+            self.assertEqual([r["task"] for r in res], ["alpha_task"])
+            self.assertEqual(res[0]["receipt"]["tokens_per_sec"], 62.5)
+            self.assertEqual(res[0]["receipt"]["estimated_cost_usd"], 0.0012)
+            summary = json.loads(next(results.glob("summary_*.json")).read_text())
+            self.assertEqual(summary["mean_tokens_per_sec"], 62.5)
+            self.assertAlmostEqual(summary["total_estimated_cost_usd"], 0.0012, places=6)
+            self.assertIn("62.5 tok/s", proc.stderr)
+            self.assertIn("~$0.0012", proc.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()
