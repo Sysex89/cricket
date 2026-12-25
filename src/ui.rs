@@ -87,6 +87,12 @@ pub struct TelemetrySnapshot {
     pub completion_tokens: usize,
     pub cached_tokens: usize,
     pub cache_hit_rate: Option<f64>,
+    /// Most recent observed generation throughput in output tokens/second.
+    pub tokens_per_sec: Option<f64>,
+    /// Cumulative estimated session cost in USD (`Some(0.0)` for local models,
+    /// `None` for unknown hosted model pricing).
+    pub estimated_cost_usd: Option<f64>,
+    pub is_local: bool,
     pub plan_mode: bool,
     pub confined: bool,
     pub sandboxed: bool,
@@ -107,6 +113,9 @@ impl Default for TelemetrySnapshot {
             completion_tokens: 0,
             cached_tokens: 0,
             cache_hit_rate: None,
+            tokens_per_sec: None,
+            estimated_cost_usd: None,
+            is_local: false,
             plan_mode: false,
             confined: false,
             sandboxed: false,

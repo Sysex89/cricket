@@ -14,8 +14,8 @@ use ratatui::Frame;
 use crate::banner;
 use crate::receipt::ReceiptStatus;
 use crate::tui::app::{
-    ApprovalModal, FilePopup, NoticeKind, PickerModal, SlashPopup, ToolRunStatus,
-    TranscriptEntry, TuiApp,
+    ApprovalModal, FilePopup, NoticeKind, PickerKind, PickerModal, SlashPopup, ToolRunStatus,
+    TranscriptEntry, TuiApp, ViewerKind, ViewerModal,
 };
 use crate::tui::markdown::{render_markdown, style_diff_line};
 use crate::ui::VerifyGateStatus;
@@ -57,9 +57,12 @@ pub fn draw(frame: &mut Frame, app: &mut TuiApp) {
         render_file_popup(frame, chunks[1], popup);
     }
 
-    // Centered modals (approval has top priority)
+    // Centered modals (approval > diff/undo viewer > picker)
     if let Some(ref picker) = app.picker_modal {
         render_picker_modal(frame, area, picker);
+    }
+    if let Some(ref viewer) = app.viewer_modal {
+        render_viewer_modal(frame, area, viewer);
     }
     if let Some(ref modal) = app.approval_modal {
         render_approval_modal(frame, area, modal);
@@ -168,11 +171,11 @@ fn build_welcome_card(app: &TuiApp, inner_width: usize) -> Vec<Line<'static>> {
         Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
     )));
     let hints = [
-        ("/help, /model, /sessions, /local", "interactive commands & pickers"),
-        ("@<file>", "fuzzy-attach workspace file paths"),
-        ("! <cmd>", "run direct shell command in workspace"),
-        ("Ctrl-O / Ctrl-T", "toggle tool-call / reasoning blocks"),
-        ("Shift+Enter / Ctrl-J", "insert newline (bracketed paste supported)"),
+        ("/help, /model, /diff, /undo", "commands, diff viewer & undo preview"),
+        ("/sessions, /local, /copy", "manage sessions, local stack & copy"),
+        ("@<file>  ·  ! <cmd>", "fuzzy files & direct workspace shell"),
+        ("Ctrl-O / Ctrl-T / Ctrl-Y", "toggle tools / thinking / copy code"),
+        ("Shift+Enter / Ctrl-J", "insert newline (bracketed paste)"),
         ("PgUp / PgDn / Wheel", "scroll transcript"),
     ];
     for (key, desc) in hints {
@@ -427,7 +430,12 @@ fn render_composer(frame: &mut Frame, area: Rect, app: &TuiApp) {
     frame.render_widget(para, area);
 
     // Position terminal cursor inside the composer when no modal captures input.
-    if app.approval_modal.is_none() && app.picker_modal.is_none() && inner.width > 0 && inner.height > 0 {
+    if app.approval_modal.is_none()
+        && app.viewer_modal.is_none()
+        && app.picker_modal.is_none()
+        && inner.width > 0
+        && inner.height > 0
+    {
         let rel_row = cur_row.saturating_sub(v_scroll as usize);
         let cursor_x = inner.x + (cur_col as u16).min(inner.width.saturating_sub(1));
         let cursor_y = inner.y + (rel_row as u16).min(inner.height.saturating_sub(1));
@@ -513,6 +521,27 @@ fn render_footer(frame: &mut Frame, area: Rect, app: &TuiApp) {
     };
     telemetry_spans.push(Span::styled(cache_text, Style::default().fg(Color::Cyan)));
 
+    // Live generation throughput (tok/s)
+    if let Some(tps) = t.tokens_per_sec.filter(|v| v.is_finite() && *v > 0.0) {
+        telemetry_spans.push(Span::styled(" │ ", Style::default().fg(MUTED)));
+        telemetry_spans.push(Span::styled(
+            format!("{tps:.1} tok/s"),
+            Style::default().fg(Color::White),
+        ));
+    }
+
+    // Estimated session cost (or local indicator)
+    if t.is_local {
+        telemetry_spans.push(Span::styled(" │ ", Style::default().fg(MUTED)));
+        telemetry_spans.push(Span::styled("local", Style::default().fg(ACCENT)));
+    } else if let Some(cost) = t.estimated_cost_usd.filter(|v| v.is_finite() && *v > 0.0) {
+        telemetry_spans.push(Span::styled(" │ ", Style::default().fg(MUTED)));
+        telemetry_spans.push(Span::styled(
+            format!("~{}", crate::catalog::format_cost_usd(cost)),
+            Style::default().fg(Color::Yellow),
+        ));
+    }
+
     // Verification gate status
     let v_color = match &t.verify_status {
         VerifyGateStatus::Off | VerifyGateStatus::Idle => MUTED,
@@ -527,7 +556,7 @@ fn render_footer(frame: &mut Frame, area: Rect, app: &TuiApp) {
     let mut lines = vec![Line::from(telemetry_spans)];
     if area.height >= 2 {
         lines.push(Line::from(Span::styled(
-            " Ctrl-O tools · Ctrl-T thinking · PgUp/PgDn scroll · /model · /sessions · Ctrl-C cancel",
+            " Ctrl-O tools · Ctrl-T thinking · Ctrl-Y copy code · /diff · /undo · /sessions · Ctrl-C cancel",
             Style::default().fg(MUTED),
         )));
     }
@@ -763,14 +792,86 @@ fn render_approval_modal(frame: &mut Frame, area: Rect, modal: &ApprovalModal) {
     }
 }
 
+fn render_viewer_modal(frame: &mut Frame, area: Rect, viewer: &ViewerModal) {
+    let modal_area = centered_rect(86, 80, area);
+    frame.render_widget(Clear, modal_area);
+
+    let (border_color, title_prefix) = match &viewer.kind {
+        ViewerKind::Diff => (Color::Cyan, " ⇄ "),
+        ViewerKind::UndoConfirm { .. } => (Color::Yellow, " ↶ "),
+    };
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(border_color))
+        .title(Span::styled(
+            format!("{title_prefix}{} ", viewer.title),
+            Style::default()
+                .fg(border_color)
+                .add_modifier(Modifier::BOLD),
+        ));
+    let inner = block.inner(modal_area);
+    frame.render_widget(block, modal_area);
+
+    if inner.height < 4 || inner.width < 10 {
+        return;
+    }
+
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Min(1), Constraint::Length(2)])
+        .split(inner);
+
+    let total = viewer.lines.len();
+    let visible = rows[0].height.saturating_sub(2).max(1) as usize;
+    let first_shown = (viewer.scroll as usize).min(total.saturating_sub(1)) + 1;
+    let last_shown = (viewer.scroll as usize + visible).min(total);
+    let body_title = if total > visible {
+        format!(" Lines {first_shown}-{last_shown}/{total} · ↑/↓/PgUp/PgDn scroll ")
+    } else {
+        format!(" {total} line{} ", if total == 1 { "" } else { "s" })
+    };
+    let body_block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(MUTED))
+        .title(body_title);
+    let styled: Vec<Line<'static>> = viewer.lines.iter().map(|l| style_diff_line(l)).collect();
+    let body = Paragraph::new(styled)
+        .block(body_block)
+        .scroll((viewer.scroll, 0));
+    frame.render_widget(body, rows[0]);
+
+    let actions = match &viewer.kind {
+        ViewerKind::Diff => vec![
+            Span::styled("[y/c]", Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)),
+            Span::raw(" copy diff (OSC 52)   "),
+            Span::styled("[↑/↓/PgUp/PgDn]", Style::default().fg(Color::Cyan)),
+            Span::raw(" scroll   "),
+            Span::styled("[Esc/q]", Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)),
+            Span::raw(" close"),
+        ],
+        ViewerKind::UndoConfirm { .. } => vec![
+            Span::styled("[y/Enter]", Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)),
+            Span::raw(" confirm undo   "),
+            Span::styled("[n/Esc]", Style::default().fg(Color::Red).add_modifier(Modifier::BOLD)),
+            Span::raw(" cancel   "),
+            Span::styled("[↑/↓/PgUp/PgDn]", Style::default().fg(Color::Cyan)),
+            Span::raw(" scroll"),
+        ],
+    };
+    let bar = Paragraph::new(vec![Line::from(""), Line::from(actions)])
+        .alignment(Alignment::Center);
+    frame.render_widget(bar, rows[1]);
+}
+
 fn render_picker_modal(frame: &mut Frame, area: Rect, picker: &PickerModal) {
-    let modal_area = centered_rect(80, 72, area);
+    let modal_area = centered_rect(82, 74, area);
     frame.render_widget(Clear, modal_area);
 
     let accent = match picker.kind {
-        crate::tui::app::PickerKind::Model => Color::Cyan,
-        crate::tui::app::PickerKind::Sessions => ACCENT,
-        crate::tui::app::PickerKind::Local => Color::Yellow,
+        PickerKind::Model => Color::Cyan,
+        PickerKind::Sessions => ACCENT,
+        PickerKind::Local => Color::Yellow,
     };
     let block = Block::default()
         .borders(Borders::ALL)
@@ -789,9 +890,24 @@ fn render_picker_modal(frame: &mut Frame, area: Rect, picker: &PickerModal) {
         return;
     }
 
+    let footer_height = if picker.rename_mode.is_some() {
+        3
+    } else if picker.kind == PickerKind::Sessions
+        || picker.confirm_delete.is_some()
+        || picker.status_hint.is_some()
+    {
+        2
+    } else {
+        0
+    };
+
     let rows = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Length(3), Constraint::Min(1)])
+        .constraints([
+            Constraint::Length(3),
+            Constraint::Min(1),
+            Constraint::Length(footer_height),
+        ])
         .split(inner);
 
     // Filter bar
@@ -807,7 +923,11 @@ fn render_picker_modal(frame: &mut Frame, area: Rect, picker: &PickerModal) {
     };
     frame.render_widget(Paragraph::new(filter_text).block(filter_block), rows[0]);
 
-    if filter_inner.width > 0 && filter_inner.height > 0 {
+    if picker.rename_mode.is_none()
+        && picker.confirm_delete.is_none()
+        && filter_inner.width > 0
+        && filter_inner.height > 0
+    {
         let cx = filter_inner.x
             + (picker.filter.chars().count() as u16).min(filter_inner.width.saturating_sub(1));
         frame.set_cursor_position(Position::new(cx, filter_inner.y));
@@ -854,6 +974,67 @@ fn render_picker_modal(frame: &mut Frame, area: Rect, picker: &PickerModal) {
     }
 
     frame.render_widget(Paragraph::new(lines), rows[1]);
+
+    // Bottom bar for Sessions picker rename/delete/hints
+    if footer_height > 0 {
+        if let Some(ref ren) = picker.rename_mode {
+            let ren_block = Block::default()
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(Color::Cyan))
+                .title(format!(
+                    " Rename {} (Enter save · empty/'-' clears · Esc cancel) ",
+                    &ren.session_id[..ren.session_id.len().min(12)]
+                ));
+            let ren_inner = ren_block.inner(rows[2]);
+            frame.render_widget(Paragraph::new(ren.input.clone()).block(ren_block), rows[2]);
+            if ren_inner.width > 0 && ren_inner.height > 0 {
+                let cx = ren_inner.x
+                    + (ren.input.chars().count() as u16).min(ren_inner.width.saturating_sub(1));
+                frame.set_cursor_position(Position::new(cx, ren_inner.y));
+            }
+        } else if let Some((_, ref label)) = picker.confirm_delete {
+            let bar = Paragraph::new(vec![
+                Line::from(""),
+                Line::from(vec![
+                    Span::styled(
+                        format!("Delete session '{label}'?  "),
+                        Style::default()
+                            .fg(Color::Yellow)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled("[y/Enter]", Style::default().fg(Color::Red).add_modifier(Modifier::BOLD)),
+                    Span::raw(" delete   "),
+                    Span::styled("[n/Esc]", Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)),
+                    Span::raw(" cancel"),
+                ]),
+            ])
+            .alignment(Alignment::Center);
+            frame.render_widget(bar, rows[2]);
+        } else if let Some(ref hint) = picker.status_hint {
+            let bar = Paragraph::new(vec![
+                Line::from(""),
+                Line::from(Span::styled(hint.clone(), Style::default().fg(Color::Yellow))),
+            ])
+            .alignment(Alignment::Center);
+            frame.render_widget(bar, rows[2]);
+        } else if picker.kind == PickerKind::Sessions {
+            let bar = Paragraph::new(vec![
+                Line::from(""),
+                Line::from(vec![
+                    Span::styled("[Enter]", Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)),
+                    Span::raw(" resume   "),
+                    Span::styled("[Ctrl-R]", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
+                    Span::raw(" rename   "),
+                    Span::styled("[Ctrl-D]", Style::default().fg(Color::Red).add_modifier(Modifier::BOLD)),
+                    Span::raw(" delete   "),
+                    Span::styled("[Esc]", Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)),
+                    Span::raw(" close"),
+                ]),
+            ])
+            .alignment(Alignment::Center);
+            frame.render_widget(bar, rows[2]);
+        }
+    }
 }
 
 fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {

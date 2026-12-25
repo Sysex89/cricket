@@ -654,7 +654,9 @@ async fn main() -> Result<()> {
             for meta in sessions {
                 println!(
                     "  {}  ({} msgs)  {}",
-                    meta.id, meta.message_count, meta.preview
+                    meta.display_label(),
+                    meta.message_count,
+                    meta.preview
                 );
             }
         }
@@ -1095,17 +1097,65 @@ async fn handle_slash_command(
                 println!("  {}: {}", name, description);
             }
         }
-        SlashCommand::Sessions => match session::list_sessions() {
-            Ok(sessions) if sessions.is_empty() => println!("No saved sessions."),
-            Ok(sessions) => {
-                for meta in sessions {
-                    println!(
-                        "  {}  ({} msgs)  {}",
-                        meta.id, meta.message_count, meta.preview
-                    );
+        SlashCommand::Sessions(action) => match action {
+            commands::SessionsAction::List => match session::list_sessions() {
+                Ok(sessions) if sessions.is_empty() => println!("No saved sessions."),
+                Ok(sessions) => {
+                    for meta in sessions {
+                        println!(
+                            "  {}  ({} msgs)  {}",
+                            meta.display_label(),
+                            meta.message_count,
+                            meta.preview
+                        );
+                    }
+                }
+                Err(e) => error!("Could not list sessions: {}", e),
+            },
+            commands::SessionsAction::Search(query) => match session::list_sessions() {
+                Ok(sessions) => {
+                    let matched: Vec<_> = sessions
+                        .into_iter()
+                        .filter(|m| m.matches_query(&query))
+                        .collect();
+                    if matched.is_empty() {
+                        println!("No sessions matching '{}'.", query);
+                    } else {
+                        for meta in matched {
+                            println!(
+                                "  {}  ({} msgs)  {}",
+                                meta.display_label(),
+                                meta.message_count,
+                                meta.preview
+                            );
+                        }
+                    }
+                }
+                Err(e) => error!("Could not list sessions: {}", e),
+            },
+            commands::SessionsAction::Rename { target, title } => {
+                let res = if target.eq_ignore_ascii_case("current") || target == agent.session_id()
+                {
+                    agent.rename_current_session(title.as_deref())
+                } else {
+                    session::rename_session(&target, title.as_deref())
+                };
+                match res {
+                    Ok(Some(t)) => println!("Renamed session '{}' to '{}'.", target, t),
+                    Ok(None) => println!("Cleared title for session '{}'.", target),
+                    Err(e) => error!("Could not rename session '{}': {}", target, e),
                 }
             }
-            Err(e) => error!("Could not list sessions: {}", e),
+            commands::SessionsAction::Delete(id) => {
+                if id == agent.session_id() {
+                    println!("Cannot delete the active session (run /new or resume another first).");
+                } else {
+                    match session::delete_session(&id) {
+                        Ok(()) => println!("Deleted session {}.", id),
+                        Err(e) => error!("Could not delete session {}: {}", id, e),
+                    }
+                }
+            }
         },
         SlashCommand::Resume(target) => {
             let id = if target.eq_ignore_ascii_case("latest") {
@@ -1142,10 +1192,59 @@ async fn handle_slash_command(
             Ok(msg) => println!("{}", msg),
             Err(e) => error!("Could not compact conversation: {}", e),
         },
-        SlashCommand::Undo => match agent.undo_last_turn() {
-            Ok(msg) => println!("{}", msg),
-            Err(e) => error!("Could not undo: {}", e),
+        SlashCommand::Diff => match agent.workspace_diff() {
+            Ok(lines) if lines.is_empty() => {
+                println!("Working tree is clean — no changes to diff.");
+            }
+            Ok(lines) => {
+                for line in lines {
+                    println!("{line}");
+                }
+            }
+            Err(e) => error!("Could not compute diff: {}", e),
         },
+        SlashCommand::Copy(target) => {
+            let messages = agent.conversation_messages();
+            match tui::clipboard::resolve_messages_copy(&messages, target) {
+                Ok((text, label)) => match tui::clipboard::copy_via_osc52(&text) {
+                    Ok(()) => println!("Copied {label} to clipboard (OSC 52)."),
+                    Err(e) => println!("Clipboard copy failed: {e}"),
+                },
+                Err(e) => println!("{e}"),
+            }
+        }
+        SlashCommand::Undo { preview_only } => {
+            if preview_only {
+                match agent.preview_undo_last_turn() {
+                    Ok(Some(preview)) => {
+                        if !preview.restored.is_empty() {
+                            println!(
+                                "Will restore ({}): {}",
+                                preview.restored.len(),
+                                preview.restored.join(", ")
+                            );
+                        }
+                        if !preview.removed.is_empty() {
+                            println!(
+                                "Will remove ({}): {}",
+                                preview.removed.len(),
+                                preview.removed.join(", ")
+                            );
+                        }
+                        for line in preview.diff_lines {
+                            println!("{line}");
+                        }
+                    }
+                    Ok(None) => println!("Nothing to undo."),
+                    Err(e) => error!("Could not preview undo: {}", e),
+                }
+            } else {
+                match agent.undo_last_turn() {
+                    Ok(msg) => println!("{}", msg),
+                    Err(e) => error!("Could not undo: {}", e),
+                }
+            }
+        }
         SlashCommand::Cache => {
             println!("{}", agent.cache_report());
         }

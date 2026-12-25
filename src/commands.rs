@@ -74,8 +74,8 @@ pub const COMMAND_SPECS: &[CommandSpec] = &[
     CommandSpec {
         name: "/sessions",
         aliases: &[],
-        usage: "/sessions",
-        summary: "List saved sessions",
+        usage: "/sessions [search <q>|rename <id|current> <title>|delete <id>]",
+        summary: "List, search, rename, or delete saved sessions",
     },
     CommandSpec {
         name: "/resume",
@@ -102,10 +102,22 @@ pub const COMMAND_SPECS: &[CommandSpec] = &[
         summary: "Mask stale tool outputs and summarize older history now",
     },
     CommandSpec {
+        name: "/diff",
+        aliases: &[],
+        usage: "/diff",
+        summary: "View current workspace git diff",
+    },
+    CommandSpec {
+        name: "/copy",
+        aliases: &[],
+        usage: "/copy [<n>|reply]",
+        summary: "Copy latest/Nth code block (or last reply) via OSC 52 clipboard",
+    },
+    CommandSpec {
         name: "/undo",
         aliases: &[],
-        usage: "/undo",
-        summary: "Revert file edits made in the last turn",
+        usage: "/undo [preview]",
+        summary: "Preview or revert edits made in the last turn",
     },
     CommandSpec {
         name: "/cache",
@@ -188,6 +200,30 @@ pub enum SetupAction {
     Save,
 }
 
+/// Sub-action for `/sessions`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionsAction {
+    List,
+    Search(String),
+    Rename {
+        target: String,
+        /// `None` clears the custom title.
+        title: Option<String>,
+    },
+    Delete(String),
+}
+
+/// Target for `/copy`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CopyTarget {
+    /// Latest code block (falls back to last assistant reply if none).
+    LatestCodeOrReply,
+    /// 1-indexed from the most recent code block (`1` = latest, `2` = previous).
+    CodeBlockFromEnd(usize),
+    /// Full last assistant response text.
+    LastReply,
+}
+
 /// Parsed interactive `/` command.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SlashCommand {
@@ -199,12 +235,14 @@ pub enum SlashCommand {
     Setup(SetupAction),
     Plan(PlanAction),
     Tools,
-    Sessions,
+    Sessions(SessionsAction),
     Resume(String),
     New,
     Save,
     Compact,
-    Undo,
+    Diff,
+    Copy(CopyTarget),
+    Undo { preview_only: bool },
     Cache,
     Status,
     Permissions,
@@ -266,11 +304,13 @@ pub fn parse_repl_input(line: &str) -> ReplInput {
         "/help" => no_args("/help", raw_args, SlashCommand::Help),
         "/about" => no_args("/about", raw_args, SlashCommand::About),
         "/tools" => no_args("/tools", raw_args, SlashCommand::Tools),
-        "/sessions" => no_args("/sessions", raw_args, SlashCommand::Sessions),
+        "/sessions" => parse_sessions_args(raw_args),
         "/new" => no_args("/new", raw_args, SlashCommand::New),
         "/save" => no_args("/save", raw_args, SlashCommand::Save),
         "/compact" => no_args("/compact", raw_args, SlashCommand::Compact),
-        "/undo" => no_args("/undo", raw_args, SlashCommand::Undo),
+        "/diff" => no_args("/diff", raw_args, SlashCommand::Diff),
+        "/copy" => parse_copy_args(raw_args),
+        "/undo" => parse_undo_args(raw_args),
         "/cache" => no_args("/cache", raw_args, SlashCommand::Cache),
         "/status" => no_args("/status", raw_args, SlashCommand::Status),
         "/permissions" => no_args("/permissions", raw_args, SlashCommand::Permissions),
@@ -426,6 +466,108 @@ fn parse_setup_args(raw_args: &str) -> ReplInput {
         _ => ReplInput::InvalidUsage {
             command: "/setup",
             message: "Usage: /setup [status|save]".to_string(),
+        },
+    }
+}
+
+fn parse_sessions_args(raw_args: &str) -> ReplInput {
+    if raw_args.is_empty() {
+        return ReplInput::Command(SlashCommand::Sessions(SessionsAction::List));
+    }
+    let (sub, rest) = match raw_args.split_once(char::is_whitespace) {
+        Some((s, r)) => (s, r.trim()),
+        None => (raw_args, ""),
+    };
+    match sub.to_ascii_lowercase().as_str() {
+        "list" if rest.is_empty() => ReplInput::Command(SlashCommand::Sessions(SessionsAction::List)),
+        "search" | "find" => {
+            if rest.is_empty() {
+                ReplInput::InvalidUsage {
+                    command: "/sessions",
+                    message: "Usage: /sessions search <query>".to_string(),
+                }
+            } else {
+                ReplInput::Command(SlashCommand::Sessions(SessionsAction::Search(
+                    rest.to_string(),
+                )))
+            }
+        }
+        "rename" => {
+            let Some((target, raw_title)) = rest.split_once(char::is_whitespace) else {
+                return ReplInput::InvalidUsage {
+                    command: "/sessions",
+                    message: "Usage: /sessions rename <id|current> <new title> (use '-' to clear)"
+                        .to_string(),
+                };
+            };
+            let title_trimmed = raw_title.trim();
+            if title_trimmed.is_empty() {
+                return ReplInput::InvalidUsage {
+                    command: "/sessions",
+                    message: "Usage: /sessions rename <id|current> <new title> (use '-' to clear)"
+                        .to_string(),
+                };
+            }
+            let title = if title_trimmed == "-" {
+                None
+            } else {
+                Some(title_trimmed.to_string())
+            };
+            ReplInput::Command(SlashCommand::Sessions(SessionsAction::Rename {
+                target: target.to_string(),
+                title,
+            }))
+        }
+        "delete" | "rm" => {
+            if rest.is_empty() || rest.split_whitespace().count() > 1 {
+                ReplInput::InvalidUsage {
+                    command: "/sessions",
+                    message: "Usage: /sessions delete <id>".to_string(),
+                }
+            } else {
+                ReplInput::Command(SlashCommand::Sessions(SessionsAction::Delete(
+                    rest.to_string(),
+                )))
+            }
+        }
+        _ => ReplInput::InvalidUsage {
+            command: "/sessions",
+            message: "Usage: /sessions [search <query>|rename <id|current> <title>|delete <id>]"
+                .to_string(),
+        },
+    }
+}
+
+fn parse_copy_args(raw_args: &str) -> ReplInput {
+    if raw_args.is_empty() {
+        return ReplInput::Command(SlashCommand::Copy(CopyTarget::LatestCodeOrReply));
+    }
+    let lower = raw_args.to_ascii_lowercase();
+    if matches!(lower.as_str(), "reply" | "last" | "all" | "text") {
+        return ReplInput::Command(SlashCommand::Copy(CopyTarget::LastReply));
+    }
+    if let Ok(n) = raw_args.parse::<usize>() {
+        if n >= 1 {
+            return ReplInput::Command(SlashCommand::Copy(CopyTarget::CodeBlockFromEnd(n)));
+        }
+    }
+    ReplInput::InvalidUsage {
+        command: "/copy",
+        message: "Usage: /copy [<n>|reply] (1 = latest code block)".to_string(),
+    }
+}
+
+fn parse_undo_args(raw_args: &str) -> ReplInput {
+    match raw_args.to_ascii_lowercase().as_str() {
+        "" => ReplInput::Command(SlashCommand::Undo {
+            preview_only: false,
+        }),
+        "preview" | "--preview" | "diff" => ReplInput::Command(SlashCommand::Undo {
+            preview_only: true,
+        }),
+        _ => ReplInput::InvalidUsage {
+            command: "/undo",
+            message: "Usage: /undo [preview]".to_string(),
         },
     }
 }
@@ -845,11 +987,62 @@ mod tests {
         assert_eq!(parse_repl_input("/exit"), ReplInput::Command(SlashCommand::Quit));
         assert_eq!(parse_repl_input("/clear"), ReplInput::Command(SlashCommand::Clear));
         assert_eq!(parse_repl_input("/tools"), ReplInput::Command(SlashCommand::Tools));
-        assert_eq!(parse_repl_input("/sessions"), ReplInput::Command(SlashCommand::Sessions));
+        assert_eq!(
+            parse_repl_input("/sessions"),
+            ReplInput::Command(SlashCommand::Sessions(SessionsAction::List))
+        );
+        assert_eq!(
+            parse_repl_input("/sessions search parser"),
+            ReplInput::Command(SlashCommand::Sessions(SessionsAction::Search(
+                "parser".to_string()
+            )))
+        );
+        assert_eq!(
+            parse_repl_input("/sessions rename current Fix parser bug"),
+            ReplInput::Command(SlashCommand::Sessions(SessionsAction::Rename {
+                target: "current".to_string(),
+                title: Some("Fix parser bug".to_string()),
+            }))
+        );
+        assert_eq!(
+            parse_repl_input("/sessions rename abc123 -"),
+            ReplInput::Command(SlashCommand::Sessions(SessionsAction::Rename {
+                target: "abc123".to_string(),
+                title: None,
+            }))
+        );
+        assert_eq!(
+            parse_repl_input("/sessions delete abc123"),
+            ReplInput::Command(SlashCommand::Sessions(SessionsAction::Delete(
+                "abc123".to_string()
+            )))
+        );
         assert_eq!(parse_repl_input("/new"), ReplInput::Command(SlashCommand::New));
         assert_eq!(parse_repl_input("/save"), ReplInput::Command(SlashCommand::Save));
         assert_eq!(parse_repl_input("/compact"), ReplInput::Command(SlashCommand::Compact));
-        assert_eq!(parse_repl_input("/undo"), ReplInput::Command(SlashCommand::Undo));
+        assert_eq!(parse_repl_input("/diff"), ReplInput::Command(SlashCommand::Diff));
+        assert_eq!(
+            parse_repl_input("/copy"),
+            ReplInput::Command(SlashCommand::Copy(CopyTarget::LatestCodeOrReply))
+        );
+        assert_eq!(
+            parse_repl_input("/copy 2"),
+            ReplInput::Command(SlashCommand::Copy(CopyTarget::CodeBlockFromEnd(2)))
+        );
+        assert_eq!(
+            parse_repl_input("/copy reply"),
+            ReplInput::Command(SlashCommand::Copy(CopyTarget::LastReply))
+        );
+        assert_eq!(
+            parse_repl_input("/undo"),
+            ReplInput::Command(SlashCommand::Undo {
+                preview_only: false
+            })
+        );
+        assert_eq!(
+            parse_repl_input("/undo preview"),
+            ReplInput::Command(SlashCommand::Undo { preview_only: true })
+        );
         assert_eq!(parse_repl_input("/cache"), ReplInput::Command(SlashCommand::Cache));
         assert_eq!(parse_repl_input("/status"), ReplInput::Command(SlashCommand::Status));
         assert_eq!(

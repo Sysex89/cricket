@@ -10,6 +10,7 @@
 //! - Comprehensive headless [`ratatui::backend::TestBackend`] tests.
 
 pub mod app;
+pub mod clipboard;
 pub mod markdown;
 pub mod render;
 
@@ -33,7 +34,10 @@ use tokio::sync::mpsc;
 
 use crate::agent::Agent;
 use crate::catalog::{self, CatalogProvider};
-use crate::commands::{self, AuthAction, LocalTarget, ModelAction, PlanAction, SetupAction, SlashCommand};
+use crate::commands::{
+    self, AuthAction, LocalTarget, ModelAction, PlanAction, SessionsAction, SetupAction,
+    SlashCommand,
+};
 use crate::config;
 use crate::local;
 use crate::obs;
@@ -422,6 +426,136 @@ pub async fn run_tui(
                             }
                         }
                     }
+                    TuiAction::RenameSession {
+                        id,
+                        title,
+                        from_picker,
+                    } => {
+                        if let Some(agent_ref) = agent_slot.as_mut() {
+                            let res = if id == agent_ref.session_id() {
+                                agent_ref.rename_current_session(title.as_deref())
+                            } else {
+                                session::rename_session(&id, title.as_deref())
+                            };
+                            match res {
+                                Ok(saved_title) => {
+                                    let msg = match saved_title {
+                                        Some(t) => format!("Renamed session {id} to '{t}'."),
+                                        None => format!("Cleared title for session {id}."),
+                                    };
+                                    if from_picker {
+                                        let prev_filter = app
+                                            .picker_modal
+                                            .as_ref()
+                                            .map(|p| p.filter.clone())
+                                            .unwrap_or_default();
+                                        if let Ok(sessions) = session::list_sessions() {
+                                            app.open_sessions_picker_with_filter(
+                                                &sessions,
+                                                agent_ref.session_id(),
+                                                &prev_filter,
+                                            );
+                                            if let Some(picker) = app.picker_modal.as_mut() {
+                                                picker.status_hint = Some(msg);
+                                            }
+                                        }
+                                    } else {
+                                        app.push_notice(NoticeKind::Info, msg);
+                                    }
+                                }
+                                Err(e) => {
+                                    let msg = format!("Could not rename session {id}: {e:#}");
+                                    if from_picker {
+                                        if let Some(picker) = app.picker_modal.as_mut() {
+                                            picker.status_hint = Some(msg);
+                                            app.mark_dirty();
+                                        }
+                                    } else {
+                                        app.push_notice(NoticeKind::Error, msg);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    TuiAction::DeleteSession { id, from_picker } => {
+                        if let Some(agent_ref) = agent_slot.as_mut() {
+                            if id == agent_ref.session_id() {
+                                let msg = "Cannot delete the active session (run /new or resume another first).".to_string();
+                                if from_picker {
+                                    if let Some(picker) = app.picker_modal.as_mut() {
+                                        picker.status_hint = Some(msg);
+                                        app.mark_dirty();
+                                    }
+                                } else {
+                                    app.push_notice(NoticeKind::Warning, msg);
+                                }
+                            } else {
+                                match session::delete_session(&id) {
+                                    Ok(()) => {
+                                        let msg = format!("Deleted session {id}.");
+                                        if from_picker {
+                                            let prev_filter = app
+                                                .picker_modal
+                                                .as_ref()
+                                                .map(|p| p.filter.clone())
+                                                .unwrap_or_default();
+                                            if let Ok(sessions) = session::list_sessions() {
+                                                app.open_sessions_picker_with_filter(
+                                                    &sessions,
+                                                    agent_ref.session_id(),
+                                                    &prev_filter,
+                                                );
+                                                if let Some(picker) = app.picker_modal.as_mut() {
+                                                    picker.status_hint = Some(msg);
+                                                }
+                                            }
+                                        } else {
+                                            app.push_notice(NoticeKind::Info, msg);
+                                        }
+                                    }
+                                    Err(e) => {
+                                        let msg = format!("Could not delete session {id}: {e:#}");
+                                        if from_picker {
+                                            if let Some(picker) = app.picker_modal.as_mut() {
+                                                picker.status_hint = Some(msg);
+                                                app.mark_dirty();
+                                            }
+                                        } else {
+                                            app.push_notice(NoticeKind::Error, msg);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    TuiAction::ConfirmUndo => {
+                        if let Some(agent_ref) = agent_slot.as_mut() {
+                            match agent_ref.undo_last_turn() {
+                                Ok(msg) => {
+                                    app.telemetry = agent_ref.telemetry_snapshot();
+                                    app.refresh_git_branch();
+                                    app.invalidate_file_index();
+                                    app.push_notice(NoticeKind::Info, msg);
+                                }
+                                Err(e) => app.push_notice(
+                                    NoticeKind::Error,
+                                    format!("Could not undo: {e:#}"),
+                                ),
+                            }
+                        }
+                    }
+                    TuiAction::CopyToClipboard { text, label } => {
+                        match clipboard::copy_via_osc52(&text) {
+                            Ok(()) => app.push_notice(
+                                NoticeKind::Info,
+                                format!("Copied {label} to clipboard (OSC 52)."),
+                            ),
+                            Err(e) => app.push_notice(
+                                NoticeKind::Warning,
+                                format!("Clipboard copy failed: {e}"),
+                            ),
+                        }
+                    }
                     TuiAction::RunSlashCommand(cmd) => {
                         if app.busy {
                             app.push_notice(
@@ -660,6 +794,7 @@ async fn handle_tui_slash_command(
             text.push_str("\nTUI shortcuts:\n");
             text.push_str("  Ctrl-O                                         Toggle tool-call outputs\n");
             text.push_str("  Ctrl-T                                         Toggle reasoning/thinking blocks\n");
+            text.push_str("  Ctrl-Y                                         Copy latest code block (OSC 52)\n");
             text.push_str("  Shift+Enter / Alt+Enter / Ctrl-J               Insert newline in composer\n");
             text.push_str("  PageUp / PageDown / Mouse Wheel                Scroll transcript\n");
             text.push_str("  / and @                                        Open command / file fuzzy popups\n");
@@ -687,9 +822,61 @@ async fn handle_tui_slash_command(
             }
             app.push_notice(NoticeKind::Info, out.trim_end());
         }
-        SlashCommand::Sessions => match session::list_sessions() {
-            Ok(sessions) => app.open_sessions_picker(&sessions, agent.session_id()),
-            Err(e) => app.push_notice(NoticeKind::Error, format!("Could not list sessions: {e}")),
+        SlashCommand::Sessions(action) => match action {
+            SessionsAction::List => match session::list_sessions() {
+                Ok(sessions) => app.open_sessions_picker(&sessions, agent.session_id()),
+                Err(e) => {
+                    app.push_notice(NoticeKind::Error, format!("Could not list sessions: {e}"))
+                }
+            },
+            SessionsAction::Search(query) => match session::list_sessions() {
+                Ok(sessions) => {
+                    app.open_sessions_picker_with_filter(&sessions, agent.session_id(), &query)
+                }
+                Err(e) => {
+                    app.push_notice(NoticeKind::Error, format!("Could not list sessions: {e}"))
+                }
+            },
+            SessionsAction::Rename { target, title } => {
+                let res = if target.eq_ignore_ascii_case("current") || target == agent.session_id()
+                {
+                    agent.rename_current_session(title.as_deref())
+                } else {
+                    session::rename_session(&target, title.as_deref())
+                };
+                match res {
+                    Ok(Some(t)) => app.push_notice(
+                        NoticeKind::Info,
+                        format!("Renamed session '{}' to '{t}'.", target),
+                    ),
+                    Ok(None) => app.push_notice(
+                        NoticeKind::Info,
+                        format!("Cleared title for session '{}'.", target),
+                    ),
+                    Err(e) => app.push_notice(
+                        NoticeKind::Error,
+                        format!("Could not rename session '{}': {e:#}", target),
+                    ),
+                }
+            }
+            SessionsAction::Delete(id) => {
+                if id == agent.session_id() {
+                    app.push_notice(
+                        NoticeKind::Warning,
+                        "Cannot delete the active session (run /new or resume another first).",
+                    );
+                } else {
+                    match session::delete_session(&id) {
+                        Ok(()) => {
+                            app.push_notice(NoticeKind::Info, format!("Deleted session {id}."))
+                        }
+                        Err(e) => app.push_notice(
+                            NoticeKind::Error,
+                            format!("Could not delete session {id}: {e:#}"),
+                        ),
+                    }
+                }
+            }
         },
         SlashCommand::Resume(target) => {
             let id = if target.eq_ignore_ascii_case("latest") {
@@ -750,8 +937,27 @@ async fn handle_tui_slash_command(
             });
             return Ok(SlashDispatch::Spawned(handle));
         }
-        SlashCommand::Undo => match agent.undo_last_turn() {
-            Ok(msg) => app.push_notice(NoticeKind::Info, msg),
+        SlashCommand::Diff => match agent.workspace_diff() {
+            Ok(lines) => app.open_diff_modal(lines),
+            Err(e) => app.push_notice(NoticeKind::Error, format!("Could not compute diff: {e:#}")),
+        },
+        SlashCommand::Copy(target) => match clipboard::resolve_transcript_copy(&app.entries, target)
+        {
+            Ok((text, label)) => match clipboard::copy_via_osc52(&text) {
+                Ok(()) => app.push_notice(
+                    NoticeKind::Info,
+                    format!("Copied {label} to clipboard (OSC 52)."),
+                ),
+                Err(e) => app.push_notice(
+                    NoticeKind::Warning,
+                    format!("Clipboard copy failed: {e}"),
+                ),
+            },
+            Err(e) => app.push_notice(NoticeKind::Warning, format!("{e}")),
+        },
+        SlashCommand::Undo { .. } => match agent.preview_undo_last_turn() {
+            Ok(Some(preview)) => app.open_undo_preview_modal(preview),
+            Ok(None) => app.push_notice(NoticeKind::Info, "Nothing to undo."),
             Err(e) => app.push_notice(NoticeKind::Error, format!("Could not undo: {e:#}")),
         },
         SlashCommand::Cache => app.push_notice(NoticeKind::Info, agent.cache_report()),
@@ -1378,20 +1584,25 @@ mod tests {
         let sessions = vec![
             session::SessionMeta {
                 id: "sess-aaa".into(),
+                title: Some("Parser Work".into()),
+                model: "mistral-small-latest".into(),
                 updated_at: 200,
                 message_count: 8,
                 preview: "Fix parser bug".into(),
             },
             session::SessionMeta {
                 id: "sess-bbb".into(),
+                title: None,
+                model: "devstral-small-latest".into(),
                 updated_at: 100,
                 message_count: 3,
                 preview: "Add TUI modal".into(),
             },
         ];
         app.open_sessions_picker(&sessions, "sess-aaa");
-        let sview = render_to_string(&mut app, 100, 28);
-        assert!(sview.contains("Resume Session"), "{sview}");
+        let sview = render_to_string(&mut app, 110, 28);
+        assert!(sview.contains("Sessions"), "{sview}");
+        assert!(sview.contains("Parser Work"), "{sview}");
         assert!(sview.contains("Fix parser bug"), "{sview}");
         app.handle_key(key(KeyCode::Down));
         let action = app.handle_key(key(KeyCode::Enter));
@@ -1527,6 +1738,146 @@ mod tests {
                 assert_eq!(target.model, "qwen2.5-coder:7b");
             }
             other => panic!("expected SelectLocalTarget, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn diff_modal_and_undo_preview_modal_render_scroll_and_confirm() {
+        let mut app = sample_app();
+
+        // /diff viewer modal renders styled diff, copies on 'y', closes on Esc
+        let mut diff_lines = vec![
+            "--- a/src/main.rs".to_string(),
+            "+++ b/src/main.rs".to_string(),
+            "@@ -1,2 +1,2 @@".to_string(),
+            "-old line".to_string(),
+            "+new line".to_string(),
+        ];
+        for i in 0..25 {
+            diff_lines.push(format!("+extra line {i}"));
+        }
+        app.open_diff_modal(diff_lines);
+        let diff_view = render_to_string(&mut app, 100, 24);
+        assert!(diff_view.contains("Workspace Diff"), "{diff_view}");
+        assert!(diff_view.contains("+new line"), "{diff_view}");
+        app.handle_key(key(KeyCode::Down));
+        assert_eq!(app.viewer_modal.as_ref().unwrap().scroll, 1);
+        match app.handle_key(key(KeyCode::Char('y'))) {
+            TuiAction::CopyToClipboard { text, label } => {
+                assert!(text.contains("+new line"));
+                assert!(label.contains("workspace diff"));
+            }
+            other => panic!("expected CopyToClipboard, got {other:?}"),
+        }
+        app.handle_key(key(KeyCode::Esc));
+        assert!(app.viewer_modal.is_none());
+
+        // /undo preview modal shows restored/removed files, confirms on 'y', cancels on 'n'
+        let preview = crate::git_undo::UndoPreview {
+            restored: vec!["src/main.rs".into()],
+            removed: vec!["tmp_gen.rs".into()],
+            diff_lines: vec!["-bad".into(), "+good".into()],
+        };
+        app.open_undo_preview_modal(preview.clone());
+        let undo_view = render_to_string(&mut app, 100, 24);
+        assert!(undo_view.contains("Undo Preview"), "{undo_view}");
+        assert!(undo_view.contains("src/main.rs"), "{undo_view}");
+        assert!(undo_view.contains("tmp_gen.rs"), "{undo_view}");
+        assert_eq!(app.handle_key(key(KeyCode::Char('n'))), TuiAction::None);
+        assert!(app.viewer_modal.is_none());
+
+        app.open_undo_preview_modal(preview);
+        assert_eq!(app.handle_key(key(KeyCode::Char('y'))), TuiAction::ConfirmUndo);
+        assert!(app.viewer_modal.is_none());
+    }
+
+    #[test]
+    fn sessions_picker_supports_inline_rename_and_delete_confirmation() {
+        let mut app = sample_app();
+        let sessions = vec![
+            session::SessionMeta {
+                id: "sess-active".into(),
+                title: Some("Active Task".into()),
+                model: "mistral-small-latest".into(),
+                updated_at: 200,
+                message_count: 4,
+                preview: "Current".into(),
+            },
+            session::SessionMeta {
+                id: "sess-old".into(),
+                title: None,
+                model: "devstral-small-latest".into(),
+                updated_at: 100,
+                message_count: 2,
+                preview: "Earlier".into(),
+            },
+        ];
+        app.open_sessions_picker(&sessions, "sess-active");
+
+        // Trying to delete the active session is blocked with a clear hint
+        assert_eq!(app.handle_key(ctrl('d')), TuiAction::None);
+        let blocked_view = render_to_string(&mut app, 110, 26);
+        assert!(blocked_view.contains("Cannot delete the active session"), "{blocked_view}");
+
+        // Move to inactive session, trigger inline rename with Ctrl-R
+        app.handle_key(key(KeyCode::Down));
+        app.handle_key(ctrl('r'));
+        let ren_view = render_to_string(&mut app, 110, 26);
+        assert!(ren_view.contains("Rename sess-old"), "{ren_view}");
+        for c in "Refactor TUI".chars() {
+            app.handle_key(key(KeyCode::Char(c)));
+        }
+        assert_eq!(
+            app.handle_key(key(KeyCode::Enter)),
+            TuiAction::RenameSession {
+                id: "sess-old".to_string(),
+                title: Some("Refactor TUI".to_string()),
+                from_picker: true,
+            }
+        );
+
+        // Trigger delete confirmation with Ctrl-D, confirm with 'y'
+        app.handle_key(ctrl('d'));
+        let del_view = render_to_string(&mut app, 110, 26);
+        assert!(del_view.contains("Delete session"), "{del_view}");
+        assert_eq!(
+            app.handle_key(key(KeyCode::Char('y'))),
+            TuiAction::DeleteSession {
+                id: "sess-old".to_string(),
+                from_picker: true,
+            }
+        );
+    }
+
+    #[test]
+    fn ctrl_y_copies_latest_code_block_and_footer_shows_tps_and_cost() {
+        let mut app = sample_app();
+        app.telemetry.tokens_per_sec = Some(54.2);
+        app.telemetry.estimated_cost_usd = Some(0.0038);
+        app.telemetry.is_local = false;
+
+        let screen = render_to_string(&mut app, 130, 24);
+        assert!(screen.contains("54.2 tok/s"), "{screen}");
+        assert!(screen.contains("~$0.0038"), "{screen}");
+
+        // Switch to local model telemetry -> displays `local` instead of cost
+        app.telemetry.is_local = true;
+        app.telemetry.estimated_cost_usd = Some(0.0);
+        let local_screen = render_to_string(&mut app, 130, 24);
+        assert!(local_screen.contains("local"), "{local_screen}");
+        assert!(!local_screen.contains("~$0.0038"), "{local_screen}");
+
+        // Ctrl-Y copies latest fenced code block from transcript
+        app.apply_agent_event(AgentEvent::AssistantMessage {
+            text: "Try:\n```rust\nprintln!(\"hi\");\n```\n".into(),
+            interim: false,
+        });
+        match app.handle_key(ctrl('y')) {
+            TuiAction::CopyToClipboard { text, label } => {
+                assert_eq!(text, "println!(\"hi\");");
+                assert!(label.contains("latest rust code block"), "{label}");
+            }
+            other => panic!("expected CopyToClipboard, got {other:?}"),
         }
     }
 }

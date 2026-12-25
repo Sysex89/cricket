@@ -137,6 +137,12 @@ pub struct Receipt {
     /// KV-cache prefix bust reasons observed during this turn, if any.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cache_busts: Vec<String>,
+    /// Output generation throughput in tokens/second across LLM calls in this turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tokens_per_sec: Option<f64>,
+    /// Estimated USD cost of this turn when model pricing is known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub estimated_cost_usd: Option<f64>,
     pub duration_ms: u64,
 }
 
@@ -163,6 +169,8 @@ impl Receipt {
             cached_tokens: 0,
             reasoning_tokens: 0,
             cache_busts: Vec::new(),
+            tokens_per_sec: None,
+            estimated_cost_usd: None,
             duration_ms: 0,
         }
     }
@@ -412,13 +420,19 @@ impl Receipt {
             rows.push(if color { row.bold().to_string() } else { row });
         }
 
-        let row = format!(
+        let mut row = format!(
             "  {}{} · {} · {}",
             pad("tokens", LABEL_WIDTH),
             self.usage_summary(),
             self.model,
             format_duration(self.duration_ms)
         );
+        if let Some(tps) = self.tokens_per_sec.filter(|v| v.is_finite() && *v > 0.0) {
+            row.push_str(&format!(" · {:.1} tok/s", tps));
+        }
+        if let Some(cost) = self.estimated_cost_usd.filter(|v| v.is_finite() && *v > 0.0) {
+            row.push_str(&format!(" · ~{}", crate::catalog::format_cost_usd(cost)));
+        }
         rows.push(row);
 
         if !self.cache_busts.is_empty() {
@@ -463,12 +477,18 @@ impl Receipt {
     fn render_compact(&self, color: bool, failed: bool) -> String {
         let state = if failed { "turn failed" } else { "no changes" };
         let tool_calls = plural(self.tool_calls, "tool call", "tool calls");
-        let body = format!(
+        let mut body = format!(
             "{state} · {tool_calls} · {} / {} out · {}",
             self.prompt_summary(),
             thousands(self.completion_tokens),
             format_duration(self.duration_ms)
         );
+        if let Some(tps) = self.tokens_per_sec.filter(|v| v.is_finite() && *v > 0.0) {
+            body.push_str(&format!(" · {:.1} tok/s", tps));
+        }
+        if let Some(cost) = self.estimated_cost_usd.filter(|v| v.is_finite() && *v > 0.0) {
+            body.push_str(&format!(" · ~{}", crate::catalog::format_cost_usd(cost)));
+        }
         if !color {
             return format!("── receipt · {body} ──");
         }
@@ -1030,5 +1050,32 @@ mod tests {
         let multi = format!("{}\nsecond line", "y".repeat(59));
         assert!(truncate_one_line(&multi, MAX_REASON_CHARS).chars().count() <= MAX_REASON_CHARS);
         assert_eq!(truncate_one_line("short\nmore", MAX_REASON_CHARS), "short …");
+    }
+
+    #[test]
+    fn tokens_per_sec_and_estimated_cost_render_when_present_and_omit_when_none() {
+        let mut r = Receipt::new("mistral-small-latest");
+        r.add_usage_details(10_000, 500, 0, 0);
+        r.finish(vec![], false, 2_000);
+        assert!(r.to_json().get("tokens_per_sec").is_none());
+        assert!(r.to_json().get("estimated_cost_usd").is_none());
+        assert!(!r.render_text(false).contains("tok/s"));
+
+        r.tokens_per_sec = Some(48.5);
+        r.estimated_cost_usd = Some(0.0042);
+        let compact = r.render_text(false);
+        assert!(compact.contains("48.5 tok/s"), "{compact}");
+        assert!(compact.contains("~$0.0042"), "{compact}");
+        let json = r.to_json();
+        assert_eq!(json["tokens_per_sec"], 48.5);
+        assert_eq!(json["estimated_cost_usd"], 0.0042);
+
+        // Full receipt block also renders tok/s and cost on the tokens row
+        r.record_change(change("src/main.rs", ChangeKind::Edited, Some(2), Some(1)));
+        r.finish(vec![], false, 2_000);
+        let full = r.render_text(false);
+        let tok_row = row(&full, "tokens", "mistral-small-latest");
+        assert!(tok_row.contains("48.5 tok/s"), "{tok_row}");
+        assert!(tok_row.contains("~$0.0042"), "{tok_row}");
     }
 }

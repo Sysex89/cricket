@@ -34,9 +34,9 @@ only — `src/main.rs` is the entrypoint. Rust 1.89+ is required.
   turn cancellation, and interactive TUI (`tui/`) or `--no-tui` REPL.
 - `commands.rs` — strict `/` command router (`/help`, `/about`, `/model`,
   `/auth`, `/local`, `/setup`, `/plan`, `/tools`, `/sessions`, `/resume`,
-  `/new`, `/save`, `/compact`, `/undo`, `/cache`, `/status`, `/permissions`,
-  `/clear`, `/quit`/`/exit`; zero bare-word interception; nearest-command
-  suggestions) and `! <cmd>` direct shell parser.
+  `/new`, `/save`, `/compact`, `/diff`, `/copy`, `/undo`, `/cache`, `/status`,
+  `/permissions`, `/clear`, `/quit`/`/exit`; zero bare-word interception;
+  nearest-command suggestions) and `! <cmd>` direct shell parser.
 - `agent.rs` — async `AgentEvent`-driven loop, parallel read-only tool batching
   (max 4), read-hash edit guard, oneshot approvals, interleaved reasoning
   retention, two-stage compaction (Stage 1 batched observation + older-reasoning masking
@@ -49,7 +49,8 @@ only — `src/main.rs` is the entrypoint. Rust 1.89+ is required.
 - `ui.rs` & `tui/` — typed async `AgentEvent` stream + oneshot approval
   protocol; `PlainFrontend` (for `-c`, non-TTY pipes, `--no-tui`, `--receipt json`,
   evals) and full-screen alternate-buffer `ratatui` + `crossterm` TUI (`mod.rs`,
-  `app.rs`, `markdown.rs`, `render.rs`) tested headlessly with `TestBackend`.
+  `app.rs`, `clipboard.rs`, `markdown.rs`, `render.rs`) tested headlessly with
+  `TestBackend`.
 - `config.rs`, `catalog.rs`, `auth.rs`, `local.rs`, `banner.rs` — `Config` +
   `~/.cricket/config.toml` (CLI > env > `config.toml` > defaults), curated model
   presets & live `/v1/models` + `/api/tags` discovery, atomic `0o600`

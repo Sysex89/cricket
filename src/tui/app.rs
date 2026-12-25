@@ -10,10 +10,12 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKi
 use tokio::sync::oneshot;
 
 use crate::catalog::{self, CatalogProvider, ModelTarget};
-use crate::commands::{self, CommandSpec, ReplInput, SlashCommand, COMMAND_SPECS};
+use crate::commands::{self, CommandSpec, CopyTarget, ReplInput, SlashCommand, COMMAND_SPECS};
+use crate::git_undo::UndoPreview;
 use crate::llm::Message;
 use crate::receipt::Receipt;
 use crate::session::SessionMeta;
+use crate::tui::clipboard;
 use crate::ui::{AgentEvent, ApprovalDecision, TelemetrySnapshot};
 
 /// Maximum number of workspace files indexed for `@`-file fuzzy completion.
@@ -33,6 +35,20 @@ pub enum TuiAction {
     SelectModel(String),
     SelectLocalTarget(ModelTarget),
     ResumeSession(String),
+    RenameSession {
+        id: String,
+        title: Option<String>,
+        from_picker: bool,
+    },
+    DeleteSession {
+        id: String,
+        from_picker: bool,
+    },
+    ConfirmUndo,
+    CopyToClipboard {
+        text: String,
+        label: String,
+    },
     CancelTurn,
     Quit,
 }
@@ -442,6 +458,34 @@ impl ApprovalModal {
     }
 }
 
+/// Kind of scrollable diff/undo viewer modal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ViewerKind {
+    /// Read-only `/diff` workspace diff viewer.
+    Diff,
+    /// Interactive `/undo` preview confirmation modal.
+    UndoConfirm {
+        restored: Vec<String>,
+        removed: Vec<String>,
+    },
+}
+
+/// Scrollable diff viewer or `/undo` preview confirmation modal.
+#[derive(Debug, Clone)]
+pub struct ViewerModal {
+    pub kind: ViewerKind,
+    pub title: String,
+    pub lines: Vec<String>,
+    pub scroll: u16,
+}
+
+/// Inline rename state inside the `/sessions` picker modal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionRenameState {
+    pub session_id: String,
+    pub input: String,
+}
+
 /// Kind of interactive modal picker (`/model`, `/sessions`, `/local`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PickerKind {
@@ -464,6 +508,8 @@ pub struct PickerItem {
     pub title: String,
     pub subtitle: String,
     pub active: bool,
+    /// Raw user-assigned session title (for pre-filling inline rename).
+    pub raw_title: Option<String>,
     pub payload: PickerPayload,
 }
 
@@ -475,6 +521,12 @@ pub struct PickerModal {
     pub filter: String,
     pub items: Vec<PickerItem>,
     pub selected: usize,
+    /// Active inline rename prompt (for [`PickerKind::Sessions`]).
+    pub rename_mode: Option<SessionRenameState>,
+    /// Active inline delete confirmation `(session_id, display_label)`.
+    pub confirm_delete: Option<(String, String)>,
+    /// Transient inline hint/warning inside the picker modal.
+    pub status_hint: Option<String>,
 }
 
 impl PickerModal {
@@ -536,6 +588,7 @@ pub struct TuiApp {
     pub slash_popup: Option<SlashPopup>,
     pub file_popup: Option<FilePopup>,
     pub approval_modal: Option<ApprovalModal>,
+    pub viewer_modal: Option<ViewerModal>,
     pub picker_modal: Option<PickerModal>,
     /// Lazily populated workspace file list for `@`-file completion.
     workspace_files: Option<Vec<String>>,
@@ -572,6 +625,7 @@ impl TuiApp {
             slash_popup: None,
             file_popup: None,
             approval_modal: None,
+            viewer_modal: None,
             picker_modal: None,
             workspace_files: None,
             popup_dismissed: false,
@@ -780,6 +834,7 @@ impl TuiApp {
                     p.notes
                 ),
                 active: p.id == active_model,
+                raw_title: None,
                 payload: PickerPayload::ModelSpec(format!("{}:{}", p.provider.as_str(), p.id)),
             });
         }
@@ -796,6 +851,7 @@ impl TuiApp {
                     title: m.id.clone(),
                     subtitle: format!("{} (discovered){ctx}", active_provider.display_name()),
                     active: m.id == active_model,
+                    raw_title: None,
                     payload: PickerPayload::ModelSpec(key),
                 });
             }
@@ -823,6 +879,7 @@ impl TuiApp {
                             p.notes
                         ),
                         active: false,
+                        raw_title: None,
                         payload: PickerPayload::ModelSpec(key),
                     });
                 }
@@ -836,6 +893,9 @@ impl TuiApp {
             filter: String::new(),
             items,
             selected: initial_sel,
+            rename_mode: None,
+            confirm_delete: None,
+            status_hint: None,
         });
         self.slash_popup = None;
         self.file_popup = None;
@@ -844,6 +904,17 @@ impl TuiApp {
 
     /// Open the interactive `/sessions` picker modal.
     pub fn open_sessions_picker(&mut self, sessions: &[SessionMeta], active_session_id: &str) {
+        self.open_sessions_picker_with_filter(sessions, active_session_id, "");
+    }
+
+    /// Open the interactive `/sessions` picker modal with an optional initial
+    /// search filter (used by `/sessions search <query>` and live refresh).
+    pub fn open_sessions_picker_with_filter(
+        &mut self,
+        sessions: &[SessionMeta],
+        active_session_id: &str,
+        initial_filter: &str,
+    ) {
         let items: Vec<PickerItem> = sessions
             .iter()
             .map(|meta| {
@@ -852,26 +923,96 @@ impl TuiApp {
                 } else {
                     meta.preview.clone()
                 };
+                let model_part = if meta.model.trim().is_empty() {
+                    String::new()
+                } else {
+                    format!(" · {}", meta.model)
+                };
                 PickerItem {
-                    title: meta.id.clone(),
-                    subtitle: format!("{} msgs · {}", meta.message_count, preview),
+                    title: meta.display_label(),
+                    subtitle: format!("{} msgs{model_part} · {preview}", meta.message_count),
                     active: meta.id == active_session_id,
+                    raw_title: meta.title.clone(),
                     payload: PickerPayload::SessionId(meta.id.clone()),
                 }
             })
             .collect();
 
         if items.is_empty() {
+            self.picker_modal = None;
             self.push_notice(NoticeKind::Info, "No saved sessions.");
             return;
         }
         let initial_sel = items.iter().position(|i| i.active).unwrap_or(0);
-        self.picker_modal = Some(PickerModal {
+        let mut picker = PickerModal {
             kind: PickerKind::Sessions,
-            title: "Resume Session (type to filter, Enter to resume, Esc to close)".to_string(),
-            filter: String::new(),
+            title: "Sessions (type to search · Enter resume · Ctrl-R rename · Ctrl-D delete)"
+                .to_string(),
+            filter: initial_filter.to_string(),
             items,
             selected: initial_sel,
+            rename_mode: None,
+            confirm_delete: None,
+            status_hint: None,
+        };
+        picker.clamp_selection();
+        self.picker_modal = Some(picker);
+        self.slash_popup = None;
+        self.file_popup = None;
+        self.mark_dirty();
+    }
+
+    /// Open the scrollable `/diff` workspace diff viewer modal.
+    pub fn open_diff_modal(&mut self, diff_lines: Vec<String>) {
+        if diff_lines.is_empty() {
+            self.push_notice(NoticeKind::Info, "Working tree is clean — no changes to diff.");
+            return;
+        }
+        self.viewer_modal = Some(ViewerModal {
+            kind: ViewerKind::Diff,
+            title: format!("Workspace Diff ({} lines)", diff_lines.len()),
+            lines: diff_lines,
+            scroll: 0,
+        });
+        self.slash_popup = None;
+        self.file_popup = None;
+        self.mark_dirty();
+    }
+
+    /// Open the interactive `/undo` preview confirmation modal.
+    pub fn open_undo_preview_modal(&mut self, preview: UndoPreview) {
+        let mut lines = Vec::new();
+        if !preview.restored.is_empty() {
+            lines.push(format!(
+                "Will restore ({}): {}",
+                preview.restored.len(),
+                preview.restored.join(", ")
+            ));
+        }
+        if !preview.removed.is_empty() {
+            lines.push(format!(
+                "Will remove ({}): {}",
+                preview.removed.len(),
+                preview.removed.join(", ")
+            ));
+        }
+        if !preview.diff_lines.is_empty() {
+            if !lines.is_empty() {
+                lines.push(String::new());
+            }
+            lines.extend(preview.diff_lines);
+        }
+        if lines.is_empty() {
+            lines.push("(No file differences in snapshot)".to_string());
+        }
+        self.viewer_modal = Some(ViewerModal {
+            kind: ViewerKind::UndoConfirm {
+                restored: preview.restored,
+                removed: preview.removed,
+            },
+            title: "Undo Preview — confirm reverting last turn".to_string(),
+            lines,
+            scroll: 0,
         });
         self.slash_popup = None;
         self.file_popup = None;
@@ -901,6 +1042,7 @@ impl TuiApp {
                     title: format!("{}:{}", c.catalog_provider.as_str(), c.model),
                     subtitle: format!("{}{warn_note}", c.summary_line),
                     active,
+                    raw_title: None,
                     payload: PickerPayload::LocalTarget(target),
                 }
             })
@@ -911,6 +1053,9 @@ impl TuiApp {
             filter: String::new(),
             items,
             selected: 0,
+            rename_mode: None,
+            confirm_delete: None,
+            status_hint: None,
         });
         self.slash_popup = None;
         self.file_popup = None;
@@ -1144,8 +1289,12 @@ impl TuiApp {
         }
         if let Some(picker) = self.picker_modal.as_mut() {
             let clean = text.replace(['\r', '\n'], " ");
-            picker.filter.push_str(&clean);
-            picker.clamp_selection();
+            if let Some(ref mut ren) = picker.rename_mode {
+                ren.input.push_str(&clean);
+            } else if picker.confirm_delete.is_none() {
+                picker.filter.push_str(&clean);
+                picker.clamp_selection();
+            }
             self.mark_dirty();
             return;
         }
@@ -1155,12 +1304,15 @@ impl TuiApp {
         self.mark_dirty();
     }
 
-    /// Handle mouse wheel scrolling inside the approval modal or transcript.
+    /// Handle mouse wheel scrolling inside modals or the transcript.
     pub fn handle_mouse(&mut self, mouse: MouseEvent) {
         match mouse.kind {
             MouseEventKind::ScrollUp => {
                 if let Some(modal) = self.approval_modal.as_mut() {
                     modal.scroll = modal.scroll.saturating_sub(3);
+                    self.mark_dirty();
+                } else if let Some(viewer) = self.viewer_modal.as_mut() {
+                    viewer.scroll = viewer.scroll.saturating_sub(3);
                     self.mark_dirty();
                 } else {
                     self.scroll_up(3);
@@ -1170,6 +1322,10 @@ impl TuiApp {
                 if let Some(modal) = self.approval_modal.as_mut() {
                     let max_s = modal.preview_lines.len().saturating_sub(1) as u16;
                     modal.scroll = modal.scroll.saturating_add(3).min(max_s);
+                    self.mark_dirty();
+                } else if let Some(viewer) = self.viewer_modal.as_mut() {
+                    let max_s = viewer.lines.len().saturating_sub(1) as u16;
+                    viewer.scroll = viewer.scroll.saturating_add(3).min(max_s);
                     self.mark_dirty();
                 } else {
                     self.scroll_down(3);
@@ -1187,12 +1343,17 @@ impl TuiApp {
             return self.handle_approval_key(key);
         }
 
-        // 2. Interactive picker modal (`/model`, `/sessions`, `/local`).
+        // 2. Scrollable `/diff` viewer or `/undo` preview confirmation modal.
+        if self.viewer_modal.is_some() {
+            return self.handle_viewer_key(key);
+        }
+
+        // 3. Interactive picker modal (`/model`, `/sessions`, `/local`).
         if self.picker_modal.is_some() {
             return self.handle_picker_key(key);
         }
 
-        // 3. Global shortcuts available even while a turn is running.
+        // 4. Global shortcuts available even while a turn is running.
         if key.modifiers.contains(KeyModifiers::CONTROL) {
             match key.code {
                 KeyCode::Char('c') => {
@@ -1227,7 +1388,21 @@ impl TuiApp {
                     self.toggle_reasoning_blocks();
                     return TuiAction::None;
                 }
-                KeyCode::Char('b') | KeyCode::Char('y') => {
+                KeyCode::Char('y') => {
+                    match clipboard::resolve_transcript_copy(
+                        &self.entries,
+                        CopyTarget::LatestCodeOrReply,
+                    ) {
+                        Ok((text, label)) => {
+                            return TuiAction::CopyToClipboard { text, label };
+                        }
+                        Err(e) => {
+                            self.push_notice(NoticeKind::Warning, format!("{e}"));
+                            return TuiAction::None;
+                        }
+                    }
+                }
+                KeyCode::Char('b') => {
                     // Page up transcript
                     let step = self.last_viewport_height.saturating_sub(2).max(4);
                     self.scroll_up(step);
@@ -1364,6 +1539,74 @@ impl TuiApp {
         TuiAction::None
     }
 
+    fn handle_viewer_key(&mut self, key: KeyEvent) -> TuiAction {
+        let Some(viewer) = self.viewer_modal.as_mut() else {
+            return TuiAction::None;
+        };
+        let max_scroll = viewer.lines.len().saturating_sub(1) as u16;
+        let is_undo = matches!(viewer.kind, ViewerKind::UndoConfirm { .. });
+
+        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+            self.viewer_modal = None;
+            if is_undo {
+                self.push_notice(NoticeKind::Info, "Undo cancelled.");
+            }
+            self.mark_dirty();
+            return TuiAction::None;
+        }
+
+        match key.code {
+            KeyCode::Up | KeyCode::Char('k') => {
+                viewer.scroll = viewer.scroll.saturating_sub(1);
+                self.mark_dirty();
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                viewer.scroll = viewer.scroll.saturating_add(1).min(max_scroll);
+                self.mark_dirty();
+            }
+            KeyCode::PageUp => {
+                viewer.scroll = viewer.scroll.saturating_sub(12);
+                self.mark_dirty();
+            }
+            KeyCode::PageDown => {
+                viewer.scroll = viewer.scroll.saturating_add(12).min(max_scroll);
+                self.mark_dirty();
+            }
+            KeyCode::Home => {
+                viewer.scroll = 0;
+                self.mark_dirty();
+            }
+            KeyCode::End => {
+                viewer.scroll = max_scroll;
+                self.mark_dirty();
+            }
+            KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter if is_undo => {
+                self.viewer_modal = None;
+                self.mark_dirty();
+                return TuiAction::ConfirmUndo;
+            }
+            KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc | KeyCode::Char('q') if is_undo => {
+                self.viewer_modal = None;
+                self.push_notice(NoticeKind::Info, "Undo cancelled.");
+                self.mark_dirty();
+            }
+            KeyCode::Char('y') | KeyCode::Char('c') if !is_undo => {
+                let text = viewer.lines.join("\n");
+                let count = viewer.lines.len();
+                return TuiAction::CopyToClipboard {
+                    text,
+                    label: format!("workspace diff ({count} lines)"),
+                };
+            }
+            KeyCode::Esc | KeyCode::Char('q') | KeyCode::Enter if !is_undo => {
+                self.viewer_modal = None;
+                self.mark_dirty();
+            }
+            _ => {}
+        }
+        TuiAction::None
+    }
+
     fn handle_picker_key(&mut self, key: KeyEvent) -> TuiAction {
         let Some(picker) = self.picker_modal.as_mut() else {
             return TuiAction::None;
@@ -1373,6 +1616,100 @@ impl TuiApp {
             self.picker_modal = None;
             self.mark_dirty();
             return TuiAction::None;
+        }
+
+        // Inline session rename mode (`Ctrl-R` in `/sessions`).
+        if let Some(ref mut ren) = picker.rename_mode {
+            match key.code {
+                KeyCode::Esc => {
+                    picker.rename_mode = None;
+                    picker.status_hint = None;
+                    self.mark_dirty();
+                }
+                KeyCode::Backspace => {
+                    ren.input.pop();
+                    self.mark_dirty();
+                }
+                KeyCode::Enter => {
+                    let id = ren.session_id.clone();
+                    let raw = ren.input.trim().to_string();
+                    let title = if raw.is_empty() || raw == "-" {
+                        None
+                    } else {
+                        Some(raw)
+                    };
+                    picker.rename_mode = None;
+                    self.mark_dirty();
+                    return TuiAction::RenameSession {
+                        id,
+                        title,
+                        from_picker: true,
+                    };
+                }
+                KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    ren.input.push(c);
+                    self.mark_dirty();
+                }
+                _ => {}
+            }
+            return TuiAction::None;
+        }
+
+        // Inline session delete confirmation (`Ctrl-D` in `/sessions`).
+        if let Some((del_id, _)) = picker.confirm_delete.clone() {
+            match key.code {
+                KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
+                    picker.confirm_delete = None;
+                    self.mark_dirty();
+                    return TuiAction::DeleteSession {
+                        id: del_id,
+                        from_picker: true,
+                    };
+                }
+                KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
+                    picker.confirm_delete = None;
+                    picker.status_hint = None;
+                    self.mark_dirty();
+                }
+                _ => {}
+            }
+            return TuiAction::None;
+        }
+
+        // Session-picker management shortcuts (`Ctrl-R` rename, `Ctrl-D` / `Delete` delete).
+        if picker.kind == PickerKind::Sessions {
+            if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('r') {
+                if let Some(item) = picker.selected_item() {
+                    if let PickerPayload::SessionId(ref id) = item.payload {
+                        picker.rename_mode = Some(SessionRenameState {
+                            session_id: id.clone(),
+                            input: item.raw_title.clone().unwrap_or_default(),
+                        });
+                        picker.status_hint = None;
+                        self.mark_dirty();
+                    }
+                }
+                return TuiAction::None;
+            }
+            let trigger_delete = (key.modifiers.contains(KeyModifiers::CONTROL)
+                && key.code == KeyCode::Char('d'))
+                || (key.code == KeyCode::Delete && picker.filter.is_empty());
+            if trigger_delete {
+                if let Some(item) = picker.selected_item() {
+                    if item.active {
+                        picker.status_hint = Some(
+                            "Cannot delete the active session (run /new or resume another first)."
+                                .to_string(),
+                        );
+                        self.mark_dirty();
+                    } else if let PickerPayload::SessionId(ref id) = item.payload {
+                        picker.confirm_delete = Some((id.clone(), item.title.clone()));
+                        picker.status_hint = None;
+                        self.mark_dirty();
+                    }
+                }
+                return TuiAction::None;
+            }
         }
 
         let count = picker.filtered_indices().len();
@@ -1385,6 +1722,7 @@ impl TuiApp {
             KeyCode::Up => {
                 if count > 0 {
                     picker.selected = picker.selected.saturating_sub(1);
+                    picker.status_hint = None;
                     self.mark_dirty();
                 }
                 TuiAction::None
@@ -1392,6 +1730,7 @@ impl TuiApp {
             KeyCode::Down => {
                 if count > 0 {
                     picker.selected = (picker.selected + 1).min(count - 1);
+                    picker.status_hint = None;
                     self.mark_dirty();
                 }
                 TuiAction::None
@@ -1432,6 +1771,7 @@ impl TuiApp {
             KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
                 picker.filter.push(c);
                 picker.selected = 0;
+                picker.status_hint = None;
                 picker.clamp_selection();
                 self.mark_dirty();
                 TuiAction::None

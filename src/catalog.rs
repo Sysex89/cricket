@@ -145,6 +145,106 @@ pub fn has_fixed_temperature(model: &str) -> bool {
     preset_id(model) == "mistral-5-nano"
 }
 
+/// Approximate published per-million-token USD pricing for a hosted model.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ModelPricing {
+    pub input_per_million_usd: f64,
+    pub output_per_million_usd: f64,
+    pub cached_input_per_million_usd: Option<f64>,
+}
+
+/// Look up approximate USD pricing for a known hosted model.
+///
+/// Returns `None` for unknown custom models so the UI never displays fabricated
+/// numbers. Local providers (`Ollama`, `Llamacpp`) are handled directly by
+/// [`estimate_cost_usd`] as `$0.00`.
+pub fn pricing_for_model(provider: CatalogProvider, model: &str) -> Option<ModelPricing> {
+    if matches!(provider, CatalogProvider::Ollama | CatalogProvider::Llamacpp) {
+        return Some(ModelPricing {
+            input_per_million_usd: 0.0,
+            output_per_million_usd: 0.0,
+            cached_input_per_million_usd: Some(0.0),
+        });
+    }
+    let normalized = preset_id(model.trim()).to_ascii_lowercase();
+    let p = |input: f64, output: f64, cached: Option<f64>| ModelPricing {
+        input_per_million_usd: input,
+        output_per_million_usd: output,
+        cached_input_per_million_usd: cached,
+    };
+    match normalized.as_str() {
+        // Mistral API & OpenRouter Mistral models
+        "mistral-small-latest" | "mistral-small-2503" | "mistralai/mistral-small" => {
+            Some(p(0.10, 0.30, None))
+        }
+        "devstral-small-latest" | "devstral-small-2505" | "mistralai/devstral-small" => {
+            Some(p(0.10, 0.30, None))
+        }
+        "codestral-latest" | "mistralai/codestral-2501" => Some(p(0.30, 0.90, None)),
+        "mistral-medium-latest" | "mistral-medium-2505" => Some(p(0.40, 2.00, None)),
+        "mistral-large-latest" => Some(p(2.00, 6.00, None)),
+        "ministral-8b-2512" | "mistralai/ministral-8b" => Some(p(0.10, 0.10, None)),
+        "ministral-3b-2512" | "mistralai/ministral-3b" => Some(p(0.04, 0.04, None)),
+        "mistral-5-nano" => Some(p(0.05, 0.20, Some(0.01))),
+        "mistral-5-flash" => Some(p(0.15, 0.60, Some(0.03))),
+        // OpenRouter & OpenAI popular coding models
+        "qwen/qwen3-coder" | "qwen/qwen3-coder-30b-a3b-instruct" => Some(p(0.20, 0.80, None)),
+        "deepseek/deepseek-chat-v3-0324" | "deepseek/deepseek-chat" => {
+            Some(p(0.27, 1.10, Some(0.07)))
+        }
+        "deepseek/deepseek-r1" => Some(p(0.55, 2.19, Some(0.14))),
+        "openai/gpt-4o-mini" | "gpt-4o-mini" => Some(p(0.15, 0.60, Some(0.075))),
+        "openai/gpt-4o" | "gpt-4o" => Some(p(2.50, 10.00, Some(1.25))),
+        "openai/gpt-4.1-mini" | "gpt-4.1-mini" => Some(p(0.40, 1.60, Some(0.10))),
+        "openai/gpt-4.1-nano" | "gpt-4.1-nano" => Some(p(0.10, 0.40, Some(0.025))),
+        "openai/gpt-4.1" | "gpt-4.1" => Some(p(2.00, 8.00, Some(0.50))),
+        _ => None,
+    }
+}
+
+/// Estimate USD cost for a single call or cumulative token counts.
+///
+/// Returns `Some(0.0)` for local providers (`Ollama`, `Llamacpp`), `Some(usd)`
+/// when the model is in [`pricing_for_model`], and `None` for unknown hosted
+/// models.
+pub fn estimate_cost_usd(
+    provider: CatalogProvider,
+    model: &str,
+    prompt_tokens: usize,
+    cached_tokens: usize,
+    completion_tokens: usize,
+) -> Option<f64> {
+    if matches!(provider, CatalogProvider::Ollama | CatalogProvider::Llamacpp) {
+        return Some(0.0);
+    }
+    let pricing = pricing_for_model(provider, model)?;
+    let cached = cached_tokens.min(prompt_tokens);
+    let uncached = prompt_tokens.saturating_sub(cached);
+    let cached_rate = pricing
+        .cached_input_per_million_usd
+        .unwrap_or(pricing.input_per_million_usd);
+    let usd = (uncached as f64 * pricing.input_per_million_usd
+        + cached as f64 * cached_rate
+        + completion_tokens as f64 * pricing.output_per_million_usd)
+        / 1_000_000.0;
+    Some(usd)
+}
+
+/// Format an estimated USD cost compactly for the TUI footer and receipts.
+pub fn format_cost_usd(usd: f64) -> String {
+    if usd <= 0.0 {
+        "$0.00".to_string()
+    } else if usd < 0.0001 {
+        "<$0.0001".to_string()
+    } else if usd < 0.01 {
+        format!("${usd:.4}")
+    } else if usd < 1.0 {
+        format!("${usd:.3}")
+    } else {
+        format!("${usd:.2}")
+    }
+}
+
 /// Curated catalog of recommended small and coding models across Mistral,
 /// OpenRouter, Ollama, and `llama.cpp`.
 pub const PRESETS: &[ModelPreset] = &[
@@ -1014,5 +1114,53 @@ mod tests {
         assert_eq!(ollama_models.len(), 1);
         assert_eq!(ollama_models[0].id, "qwen2.5-coder:7b");
         assert_eq!(ollama_models[0].size_bytes, Some(4_700_000_000));
+    }
+
+    #[test]
+    fn estimate_cost_usd_handles_hosted_cached_local_and_unknown_models() {
+        // Mistral Small: $0.10 / 1M in, $0.30 / 1M out
+        let cost = estimate_cost_usd(
+            CatalogProvider::Mistral,
+            "mistral-small-latest",
+            1_000_000,
+            0,
+            1_000_000,
+        )
+        .unwrap();
+        assert!((cost - 0.40).abs() < 1e-9, "got {cost}");
+
+        // Cached input discount on mistral-5-nano ($0.05 in, $0.01 cached, $0.20 out)
+        let cached_cost = estimate_cost_usd(
+            CatalogProvider::Mistral,
+            "mistral-5-0-nano",
+            1_000_000,
+            800_000,
+            500_000,
+        )
+        .unwrap();
+        // 0.2M * 0.05 + 0.8M * 0.01 + 0.5M * 0.20 = 0.01 + 0.008 + 0.10 = 0.118
+        assert!((cached_cost - 0.118).abs() < 1e-9, "got {cached_cost}");
+
+        // Local models always cost $0.00
+        assert_eq!(
+            estimate_cost_usd(CatalogProvider::Ollama, "any-local", 50_000, 0, 5_000),
+            Some(0.0)
+        );
+        assert_eq!(
+            estimate_cost_usd(CatalogProvider::Llamacpp, "custom.gguf", 50_000, 0, 5_000),
+            Some(0.0)
+        );
+
+        // Unknown hosted models return None (no fabricated pricing)
+        assert_eq!(
+            estimate_cost_usd(CatalogProvider::Openai, "mystery-model-9000", 10_000, 0, 1_000),
+            None
+        );
+
+        assert_eq!(format_cost_usd(0.0), "$0.00");
+        assert_eq!(format_cost_usd(0.00001), "<$0.0001");
+        assert_eq!(format_cost_usd(0.0042), "$0.0042");
+        assert_eq!(format_cost_usd(0.125), "$0.125");
+        assert_eq!(format_cost_usd(2.5), "$2.50");
     }
 }

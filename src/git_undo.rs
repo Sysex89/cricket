@@ -20,6 +20,17 @@ pub struct RestoreSummary {
     pub removed: Vec<String>,
 }
 
+/// Preview of what `/undo` will revert, including affected paths and unified
+/// diff lines (capped and secret-redacted).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UndoPreview {
+    pub restored: Vec<String>,
+    pub removed: Vec<String>,
+    pub diff_lines: Vec<String>,
+}
+
+const MAX_DIFF_PREVIEW_LINES: usize = 600;
+
 fn git_cmd(repo_root: &Path) -> Command {
     let mut cmd = Command::new("git");
     cmd.arg("-C").arg(repo_root);
@@ -289,6 +300,219 @@ pub fn restore_tree(repo_root: &Path, entry: &GitUndoEntry) -> Result<RestoreSum
     })
 }
 
+/// Filter a unified git diff to redact any secret-named file sections and
+/// apply runtime secret redaction, capping output at [`MAX_DIFF_PREVIEW_LINES`].
+fn sanitize_unified_diff(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut skip_secret_section = false;
+    let mut truncated = false;
+
+    for line in raw.lines() {
+        if let Some(rest) = line.strip_prefix("diff --git ") {
+            skip_secret_section = rest
+                .split_whitespace()
+                .any(|tok| {
+                    let trimmed = tok.strip_prefix("a/").or_else(|| tok.strip_prefix("b/")).unwrap_or(tok);
+                    crate::security::is_secret_path(Path::new(trimmed))
+                });
+            if skip_secret_section {
+                out.push("[secret file diff redacted]".to_string());
+                continue;
+            }
+        }
+        if skip_secret_section {
+            continue;
+        }
+        if out.len() >= MAX_DIFF_PREVIEW_LINES {
+            truncated = true;
+            break;
+        }
+        out.push(crate::security::redact(line, None));
+    }
+
+    if truncated {
+        out.push(format!(
+            "… (truncated at {MAX_DIFF_PREVIEW_LINES} lines)"
+        ));
+    }
+    out
+}
+
+/// Preview what restoring `entry` would revert without modifying the workspace.
+pub fn preview_restore(repo_root: &Path, entry: &GitUndoEntry) -> Result<UndoPreview> {
+    if !is_valid_git_sha(&entry.before_tree) || !is_valid_git_sha(&entry.after_tree) {
+        bail!("Invalid git tree SHA in undo entry");
+    }
+
+    let kind_out = git_cmd(repo_root)
+        .args(["cat-file", "-t", &entry.before_tree])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .context("Failed to inspect saved git undo tree")?;
+    if !kind_out.status.success()
+        || String::from_utf8_lossy(&kind_out.stdout).trim() != "tree"
+    {
+        bail!(
+            "Cannot undo: saved git snapshot '{}' is no longer available in this repository.",
+            &entry.before_tree[..entry.before_tree.len().min(12)]
+        );
+    }
+
+    let current_tree = capture_tree(repo_root)?;
+    if current_tree != entry.after_tree {
+        bail!("Cannot undo: workspace was modified externally since the last turn.");
+    }
+
+    let name_out = git_cmd(repo_root)
+        .args([
+            "diff-tree",
+            "-r",
+            "-z",
+            "--name-status",
+            "--no-renames",
+            &entry.before_tree,
+            &entry.after_tree,
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .context("Failed to diff git undo snapshots")?;
+    if !name_out.status.success() {
+        let stderr = String::from_utf8_lossy(&name_out.stderr);
+        bail!("git diff-tree failed: {}", stderr.trim());
+    }
+
+    let mut fields = name_out
+        .stdout
+        .split(|&b| b == 0)
+        .filter(|s| !s.is_empty());
+    let mut restored = Vec::new();
+    let mut removed = Vec::new();
+    while let Some(status_bytes) = fields.next() {
+        let Some(path_bytes) = fields.next() else {
+            break;
+        };
+        let status = std::str::from_utf8(status_bytes)
+            .context("Non-UTF-8 status in git diff-tree")?;
+        let rel = std::str::from_utf8(path_bytes)
+            .context("Non-UTF-8 path in git diff-tree")?;
+        let _ = validate_rel_path(rel)?;
+        match status.chars().next() {
+            Some('A') => removed.push(rel.to_string()),
+            _ => restored.push(rel.to_string()),
+        }
+    }
+    restored.sort();
+    removed.sort();
+
+    // Reverse patch (`after_tree -> before_tree`) shows exactly what undo applies.
+    let patch_out = git_cmd(repo_root)
+        .args([
+            "diff-tree",
+            "-p",
+            "--no-renames",
+            &entry.after_tree,
+            &entry.before_tree,
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .context("Failed to render git undo preview diff")?;
+    let diff_lines = if patch_out.status.success() {
+        sanitize_unified_diff(&String::from_utf8_lossy(&patch_out.stdout))
+    } else {
+        Vec::new()
+    };
+
+    Ok(UndoPreview {
+        restored,
+        removed,
+        diff_lines,
+    })
+}
+
+/// Produce a secret-redacted workspace git diff (`HEAD` vs working tree, plus
+/// untracked non-ignored files excluding `.cricket/`).
+pub fn workspace_diff(repo_root: &Path) -> Result<Vec<String>> {
+    let has_head = git_cmd(repo_root)
+        .args(["rev-parse", "--verify", "HEAD"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+
+    let mut lines = Vec::new();
+    if has_head {
+        let out = git_cmd(repo_root)
+            .args(["diff", "HEAD", "--", ".", ":(exclude).cricket"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .context("Failed to run git diff HEAD")?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            bail!("git diff HEAD failed: {}", stderr.trim());
+        }
+        lines.extend(sanitize_unified_diff(&String::from_utf8_lossy(&out.stdout)));
+    } else {
+        // Unborn branch: combine staged and unstaged diffs.
+        for args in [
+            &["diff", "--cached", "--", ".", ":(exclude).cricket"][..],
+            &["diff", "--", ".", ":(exclude).cricket"][..],
+        ] {
+            let out = git_cmd(repo_root)
+                .args(args)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .output()
+                .context("Failed to run git diff")?;
+            if out.status.success() {
+                lines.extend(sanitize_unified_diff(&String::from_utf8_lossy(&out.stdout)));
+            }
+        }
+    }
+
+    // List untracked non-ignored files (excluding .cricket/ and secrets).
+    let status_out = git_cmd(repo_root)
+        .args([
+            "ls-files",
+            "--others",
+            "--exclude-standard",
+            "-z",
+            "--",
+            ".",
+            ":(exclude).cricket",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .context("Failed to list untracked files")?;
+    if status_out.status.success() {
+        let mut untracked: Vec<String> = status_out
+            .stdout
+            .split(|&b| b == 0)
+            .filter(|s| !s.is_empty())
+            .filter_map(|b| std::str::from_utf8(b).ok())
+            .filter(|p| !crate::security::is_secret_path(Path::new(p)))
+            .map(str::to_string)
+            .collect();
+        untracked.sort();
+        if !untracked.is_empty() {
+            if !lines.is_empty() {
+                lines.push(String::new());
+            }
+            lines.push(format!("Untracked files ({}):", untracked.len()));
+            for rel in untracked {
+                lines.push(format!("+ {rel}  (new file)"));
+            }
+        }
+    }
+
+    Ok(lines)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -389,5 +613,58 @@ mod tests {
         let sub = repo.path().join("sub");
         std::fs::create_dir_all(&sub).unwrap();
         assert!(git_repo_root(&sub).is_none());
+    }
+
+    #[test]
+    fn preview_restore_and_workspace_diff_show_changes_and_redact_secrets() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        init_repo(&root);
+
+        std::fs::write(root.join("app.rs"), "fn main() { println!(\"v0\"); }\n").unwrap();
+        Command::new("git")
+            .arg("-C")
+            .arg(&root)
+            .args(["add", "app.rs"])
+            .output()
+            .unwrap();
+        Command::new("git")
+            .arg("-C")
+            .arg(&root)
+            .args(["commit", "-q", "-m", "init"])
+            .output()
+            .unwrap();
+
+        let before_tree = capture_tree(&root).unwrap();
+        std::fs::write(root.join("app.rs"), "fn main() { println!(\"v1\"); }\n").unwrap();
+        std::fs::write(root.join("extra.txt"), "new file\n").unwrap();
+        std::fs::write(root.join(".env"), "TOP_SECRET=do-not-leak\n").unwrap();
+        let after_tree = capture_tree(&root).unwrap();
+
+        let diff = workspace_diff(&root).unwrap().join("\n");
+        assert!(diff.contains("-fn main() { println!(\"v0\"); }"), "{diff}");
+        assert!(diff.contains("+fn main() { println!(\"v1\"); }"), "{diff}");
+        assert!(diff.contains("extra.txt"), "{diff}");
+        assert!(!diff.contains("TOP_SECRET"), "secret file must not leak: {diff}");
+
+        let entry = GitUndoEntry {
+            before_tree,
+            after_tree,
+        };
+        let preview = preview_restore(&root, &entry).unwrap();
+        assert_eq!(preview.restored, vec!["app.rs"]);
+        assert!(preview.removed.contains(&"extra.txt".to_string()));
+        let preview_text = preview.diff_lines.join("\n");
+        assert!(preview_text.contains("-fn main() { println!(\"v1\"); }"), "{preview_text}");
+        assert!(preview_text.contains("+fn main() { println!(\"v0\"); }"), "{preview_text}");
+        assert!(
+            !preview_text.contains("TOP_SECRET"),
+            "secret content must be redacted in undo preview: {preview_text}"
+        );
+        // Preview must not have modified disk.
+        assert_eq!(
+            std::fs::read_to_string(root.join("app.rs")).unwrap(),
+            "fn main() { println!(\"v1\"); }\n"
+        );
     }
 }

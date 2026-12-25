@@ -319,12 +319,14 @@ cancel cleanly, or `Ctrl-D` to exit.
 | `/setup [save]` | Inspect active configuration or persist defaults to `config.toml` (`0o600`) |
 | `/plan [on\|off\|status]` | Enter/leave read-only plan mode (offers execution after producing a plan) |
 | `/tools` | List available tools |
-| `/sessions` | List saved sessions |
+| `/sessions [search\|rename\|delete]` | List, search, rename, or delete saved sessions (interactive picker in TUI with `Ctrl-R` / `Ctrl-D`) |
 | `/resume <id\|latest>` | Resume a saved session by id (or `latest`) |
 | `/new` | Start a fresh session (preserves pending workspace verification) |
 | `/save` | Save the current session to disk |
 | `/compact` | Mask stale tool outputs and summarize older history now |
-| `/undo` | Revert workspace mutations from the last turn (off-index git tree in git repos, surviving `--resume`, or file-tool snapshots outside git) |
+| `/diff` | Open scrollable workspace git diff viewer (secret-redacted) |
+| `/copy [<n>\|reply]` | Copy latest/Nth code block (or last reply) to clipboard via OSC 52 (`Ctrl-Y` in TUI) |
+| `/undo [preview]` | Preview and confirm reverting the last turn (off-index git tree in git repos, surviving `--resume`, or file-tool snapshots outside git) |
 | `/cache` | Show KV-cache prefix hashes, bust reasons, and hit rate |
 | `/status` | Show session, model, context usage, sandbox, and verification status |
 | `/permissions` | Show active allow/deny rules and isolation flags |
@@ -525,7 +527,7 @@ cricket/
     ├── test_suite.rs         # Finds the project's test command & judges its output
     ├── ui.rs                 # Typed async AgentEvent stream & PlainFrontend
     ├── worktree.rs           # Automatic isolated git worktree sessions
-    ├── tui/                  # Full-screen ratatui + crossterm TUI (mod/app/markdown/render)
+    ├── tui/                  # Full-screen ratatui + crossterm TUI (mod/app/clipboard/markdown/render)
     ├── obs/
     │   └── mod.rs            # CRICKET_OBS JSONL span & trace logging
     ├── llm/

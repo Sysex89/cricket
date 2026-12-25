@@ -178,6 +178,9 @@ pub fn is_valid_git_sha(sha: &str) -> bool {
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Session {
     pub id: String,
+    /// Optional user-assigned session title (`/sessions rename`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
     pub created_at: u64,
     pub updated_at: u64,
     #[serde(default)]
@@ -292,6 +295,7 @@ impl Session {
         let now = now_secs();
         Ok(Session {
             id: random.iter().map(|byte| format!("{:02x}", byte)).collect(),
+            title: None,
             created_at: now,
             updated_at: now,
             model: model.to_string(),
@@ -367,12 +371,95 @@ impl Session {
     }
 }
 
+/// Normalize an optional user-provided session title (trim whitespace, collapse
+/// newlines, cap length, treat empty as `None`).
+pub fn normalize_title(raw: Option<&str>) -> Option<String> {
+    let cleaned: String = raw?
+        .replace(['\r', '\n'], " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if cleaned.is_empty() {
+        None
+    } else {
+        Some(cleaned.chars().take(80).collect())
+    }
+}
+
+/// Rename a saved session atomically while holding its exclusive lock.
+pub fn rename_session(id: &str, title: Option<&str>) -> Result<Option<String>> {
+    rename_session_in(&sessions_dir(), id, title)
+}
+
+pub(crate) fn rename_session_in(
+    dir: &Path,
+    id: &str,
+    title: Option<&str>,
+) -> Result<Option<String>> {
+    let mut session = Session::load_in(dir, id)?;
+    let normalized = normalize_title(title);
+    session.title = normalized.clone();
+    session.updated_at = now_secs();
+    session.save_in(dir)?;
+    Ok(normalized)
+}
+
+/// Delete a saved session while holding its exclusive lock (refuses symlinks
+/// and active sessions locked by another writer).
+pub fn delete_session(id: &str) -> Result<()> {
+    delete_session_in(&sessions_dir(), id)
+}
+
+pub(crate) fn delete_session_in(dir: &Path, id: &str) -> Result<()> {
+    validate_id(id)?;
+    let path = dir.join(format!("{}.json", id));
+    anyhow::ensure!(path.try_exists()?, "Session '{}' not found", id);
+    anyhow::ensure!(!path.is_symlink(), "Session file must not be a symlink");
+    let storage = SessionStorage::acquire(dir, id)?;
+    fs::remove_file(&path)
+        .with_context(|| format!("Failed to delete session: {}", path.display()))?;
+    drop(storage);
+    let lock_path = dir.join(format!("{}.lock", id));
+    if !lock_path.is_symlink() {
+        let _ = fs::remove_file(&lock_path);
+    }
+    Ok(())
+}
+
 /// Summary metadata for listing sessions without loading everything.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionMeta {
     pub id: String,
+    pub title: Option<String>,
+    pub model: String,
     pub updated_at: u64,
     pub message_count: usize,
     pub preview: String,
+}
+
+impl SessionMeta {
+    /// Display title if set, otherwise the session ID.
+    pub fn display_label(&self) -> String {
+        match self.title.as_deref().filter(|t| !t.trim().is_empty()) {
+            Some(t) => format!("{t} ({})", &self.id[..self.id.len().min(8)]),
+            None => self.id.clone(),
+        }
+    }
+
+    /// Case-insensitive substring match across title, id, model, and preview.
+    pub fn matches_query(&self, query: &str) -> bool {
+        let q = query.trim().to_ascii_lowercase();
+        if q.is_empty() {
+            return true;
+        }
+        self.id.to_ascii_lowercase().contains(&q)
+            || self
+                .title
+                .as_deref()
+                .is_some_and(|t| t.to_ascii_lowercase().contains(&q))
+            || self.model.to_ascii_lowercase().contains(&q)
+            || self.preview.to_ascii_lowercase().contains(&q)
+    }
 }
 
 /// List saved sessions, most recently updated first.
@@ -419,6 +506,8 @@ fn list_sessions_in(dir: &Path) -> Result<Vec<SessionMeta>> {
             modified,
             SessionMeta {
                 id: session.id,
+                title: session.title,
+                model: session.model,
                 updated_at: session.updated_at,
                 message_count: session.messages.len(),
                 preview,
@@ -939,5 +1028,46 @@ mod tests {
                 .unwrap();
         }
         assert_eq!(list_sessions_in(dir.path()).unwrap()[0].id, second.id);
+    }
+
+    #[test]
+    fn rename_search_and_delete_sessions_work_and_respect_locks() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s1 = Session::new("mistral-small-latest").unwrap();
+        s1.messages.push(Message::new("user", "Fix parser bug"));
+        s1.save_in(dir.path()).unwrap();
+        let id1 = s1.id.clone();
+
+        let mut s2 = Session::new("devstral-small-latest").unwrap();
+        s2.messages.push(Message::new("user", "Add TUI diff modal"));
+        s2.save_in(dir.path()).unwrap();
+        let id2 = s2.id.clone();
+        drop(s2);
+
+        // Locked session s1 cannot be deleted externally while held open.
+        assert!(delete_session_in(dir.path(), &id1).is_err());
+
+        // Rename unlocked session s2 and verify title persists and is searchable.
+        let saved_title = rename_session_in(dir.path(), &id2, Some("  TUI   Polish \n")).unwrap();
+        assert_eq!(saved_title.as_deref(), Some("TUI Polish"));
+        let listed = list_sessions_in(dir.path()).unwrap();
+        let meta2 = listed.iter().find(|m| m.id == id2).unwrap();
+        assert_eq!(meta2.title.as_deref(), Some("TUI Polish"));
+        assert!(meta2.display_label().starts_with("TUI Polish ("));
+        assert!(meta2.matches_query("polish"));
+        assert!(meta2.matches_query("devstral"));
+        assert!(!meta2.matches_query("unrelated-xyz"));
+
+        // Clearing title via None removes the custom title.
+        assert_eq!(rename_session_in(dir.path(), &id2, None).unwrap(), None);
+        let listed = list_sessions_in(dir.path()).unwrap();
+        let meta2 = listed.iter().find(|m| m.id == id2).unwrap();
+        assert!(meta2.title.is_none());
+
+        // Delete unlocked session s2 removes its JSON and lock file.
+        delete_session_in(dir.path(), &id2).unwrap();
+        assert!(!dir.path().join(format!("{id2}.json")).exists());
+        assert_eq!(list_sessions_in(dir.path()).unwrap().len(), 1);
+        drop(s1);
     }
 }
