@@ -400,7 +400,7 @@ pass a check, in two rounds:
 |-------|--------------|-------|
 | Rust | `cargo test --quiet` | root `Cargo.toml` |
 | Go | `go test ./...` | `go.mod` and a `_test.go` file |
-| Python | `python3 -B -m pytest -q`, or `unittest discover` without pytest | a `test_*.py` or `*_test.py` file; uses `.venv` or `venv` if present |
+| Python | `python3 -B -m pytest -q`, or `unittest discover` without pytest | a `test_*.py` or `*_test.py` file; like the per-file run, uses `.venv` or `venv` if present |
 | JS/TS | `npm`, `pnpm`, `yarn` or `bun` `test` | a `test` script in `package.json` |
 | C/C++ | `make test` | a `test` target in the `Makefile` |
 

@@ -18,6 +18,16 @@ pub const TIMEOUT_SECS: u64 = 300;
 /// Source files by path relative to the project root, as the harness tracks them.
 pub type Sources = BTreeMap<PathBuf, String>;
 
+/// The Python to run the project at `root` with, relative to it. A virtual
+/// environment holds the project's packages, which the system Python cannot
+/// import. `exists` follows links, so one whose Python is gone is passed over.
+pub fn python_interpreter(root: &Path) -> &'static str {
+    [".venv/bin/python", "venv/bin/python"]
+        .into_iter()
+        .find(|venv| root.join(venv).exists())
+        .unwrap_or("python3")
+}
+
 /// A kind of test suite Cricket can find and run unaided.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum TestSuite {
@@ -74,10 +84,7 @@ impl TestSuite {
             TestSuite::Go => vec!["go test ./...".to_string()],
             TestSuite::Make => vec!["make test".to_string()],
             TestSuite::Python => {
-                let python = [".venv/bin/python", "venv/bin/python"]
-                    .into_iter()
-                    .find(|venv| root.join(venv).exists())
-                    .unwrap_or("python3");
+                let python = python_interpreter(root);
                 // -B: Python reuses cached bytecode when size and modification
                 // second both match, so a quick `-` to `+` fix would be tested
                 // against the old code. It also keeps __pycache__ out of the project.

@@ -2914,7 +2914,7 @@ impl Agent {
             .iter()
             .rev()
             .filter(|p| p.is_file())
-            .find_map(|p| per_file_verifier(p))?;
+            .find_map(|p| per_file_verifier(&root, p))?;
         let check = match kind {
             VerifyKind::Run => CheckKind::Run,
             VerifyKind::Check => CheckKind::Syntax,
@@ -6341,6 +6341,94 @@ mod tests {
         assert!(receipt.checks.iter().all(|c| c.passed), "{receipt:?}");
     }
 
+    /// Put a real virtual environment at `dir/.venv` holding `module`, which
+    /// the system interpreter cannot import. False if it cannot be created.
+    fn venv_with_module(dir: &std::path::Path, module: &str) -> bool {
+        let venv = std::process::Command::new("python3")
+            .args(["-m", "venv", "--without-pip", ".venv"])
+            .current_dir(dir)
+            .output();
+        if !venv.is_ok_and(|o| o.status.success()) {
+            return false;
+        }
+        let site = std::process::Command::new(dir.join(".venv/bin/python"))
+            .args(["-c", "import sysconfig; print(sysconfig.get_paths()['purelib'])"])
+            .output()
+            .unwrap();
+        let site = std::path::PathBuf::from(String::from_utf8(site.stdout).unwrap().trim());
+        std::fs::write(site.join(format!("{module}.py")), "").unwrap();
+        true
+    }
+
+    #[tokio::test]
+    async fn python_files_run_with_the_projects_venv() {
+        if !python3_available() {
+            eprintln!("skipping python_files_run_with_the_projects_venv: no python3");
+            return;
+        }
+        let dir = fresh_temp_dir("gate-venv");
+        if !venv_with_module(&dir, "only_in_the_venv") {
+            eprintln!("skipping python_files_run_with_the_projects_venv: cannot create a venv");
+            return;
+        }
+        let mut agent = scripted_agent(dir, vec![
+            response("", vec![write_call("1", "app.py", "import only_in_the_venv\n")]),
+            response("Done.", vec![]),
+        ]);
+        assert_eq!(agent.run_turn("write app").await.unwrap(), "Done.");
+        assert_eq!(verify_messages(&agent), 0);
+        let receipt = agent.take_receipt().unwrap();
+        assert_eq!(receipt.status, ReceiptStatus::Verified, "{receipt:?}");
+        assert_eq!(receipt.checks[0].command, ".venv/bin/python 'app.py'");
+    }
+
+    #[tokio::test]
+    async fn import_missing_from_the_venv_too_still_fails() {
+        if !python3_available() {
+            eprintln!("skipping import_missing_from_the_venv_too_still_fails: no python3");
+            return;
+        }
+        let dir = fresh_temp_dir("gate-venv-missing");
+        if !venv_with_module(&dir, "only_in_the_venv") {
+            eprintln!("skipping import_missing_from_the_venv_too_still_fails: cannot create a venv");
+            return;
+        }
+        let mut agent = scripted_agent(dir, vec![
+            response("", vec![write_call("1", "app.py", "import installed_nowhere\n")]),
+            response("Done.", vec![]),
+            response("", vec![write_call("2", "app.py", "import only_in_the_venv\n")]),
+            response("Fixed.", vec![]),
+        ]);
+        assert_eq!(agent.run_turn("write app").await.unwrap(), "Fixed.");
+        assert_eq!(verify_messages(&agent), 1);
+        assert!(
+            agent.conversation.get_messages().iter()
+                .any(|m| m.content.starts_with("[verify]") && m.content.contains("installed_nowhere")),
+            "the import error should have been fed back"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn choose_verifier_picks_the_python_interpreter() {
+        let dir = fresh_temp_dir("interpreter");
+        let script = dir.join("app.py");
+        std::fs::write(&script, "").unwrap();
+        let agent = agent_rooted_at(dir.clone(), false);
+        let command = || agent.choose_verifier(std::slice::from_ref(&script)).unwrap().0;
+        let run_with = |python: &str| format!("{python} '{}'", script.display());
+        assert_eq!(command(), run_with("python3"));
+
+        // Left behind when the system Python it pointed at is upgraded away.
+        std::fs::create_dir_all(dir.join(".venv/bin")).unwrap();
+        std::os::unix::fs::symlink(dir.join("gone"), dir.join(".venv/bin/python")).unwrap();
+        assert_eq!(command(), run_with("python3"));
+
+        std::fs::create_dir_all(dir.join("venv/bin")).unwrap();
+        std::fs::write(dir.join("venv/bin/python"), "").unwrap();
+        assert_eq!(command(), run_with("venv/bin/python"));
+    }
+
     #[tokio::test]
     async fn tests_catch_a_deleted_module_no_checker_covers() {
         if !python3_available() {
@@ -8655,9 +8743,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(&ts_dir);
 
         // Per-file Ruby and PHP syntax checkers.
-        let rb = per_file_verifier(Path::new("/tmp/app.rb"));
+        let rb = per_file_verifier(Path::new("/tmp"), Path::new("/tmp/app.rb"));
         assert_eq!(rb, Some(("ruby -c '/tmp/app.rb'".to_string(), 10, VerifyKind::Check)));
-        let php = per_file_verifier(Path::new("/tmp/my site/index.php"));
+        let php = per_file_verifier(Path::new("/tmp"), Path::new("/tmp/my site/index.php"));
         assert_eq!(
             php,
             Some(("php -l '/tmp/my site/index.php'".to_string(), 10, VerifyKind::Check))
@@ -10670,10 +10758,10 @@ fn is_verifiable_path(path: &std::path::Path) -> bool {
 /// A file-level checker for a single source file, or `None` if its language has
 /// no per-file rung. `.py` is *run* (it executes the program); the others are
 /// syntax checks that must terminate.
-fn per_file_verifier(p: &std::path::Path) -> Option<(String, u64, VerifyKind)> {
+fn per_file_verifier(root: &std::path::Path, p: &std::path::Path) -> Option<(String, u64, VerifyKind)> {
     let q = shell_quote(&p.to_string_lossy());
     match ext_of(p).as_deref()? {
-        "py" => Some((format!("python3 {}", q), 10, VerifyKind::Run)),
+        "py" => Some((format!("{} {}", test_suite::python_interpreter(root), q), 10, VerifyKind::Run)),
         "sh" => Some((format!("sh -n {}", q), 10, VerifyKind::Check)),
         "js" | "mjs" | "cjs" => Some((format!("node --check {}", q), 10, VerifyKind::Check)),
         "rb" => Some((format!("ruby -c {}", q), 10, VerifyKind::Check)),
