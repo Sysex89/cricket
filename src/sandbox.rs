@@ -807,7 +807,7 @@ mod tests {
 
         let outside_file = outside.join("escaped.txt");
         let script = format!(
-            "printf inside > created.txt && cat visible.txt && printf '|env=' && cat .env && printf '|' && if touch '{}' 2>/dev/null; then echo WROTE_OUTSIDE; else echo BLOCKED_OUTSIDE; fi",
+            "printf inside > created.txt && cat visible.txt && printf '|env=' && {{ cat .env 2>/dev/null; printf '|'; }} && if touch '{}' 2>/dev/null; then echo WROTE_OUTSIDE; else echo BLOCKED_OUTSIDE; fi",
             outside_file.display()
         );
         let output = sandboxed_command(&cfg, &root, "sh", &["-c", &script])
@@ -822,9 +822,11 @@ mod tests {
         );
         let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(stdout.contains("hello-root"), "got: {stdout}");
+        // Depending on the system, reading the mask gives nothing or is refused.
+        // Either way none of the file's contents may come through.
         assert!(
             stdout.contains("|env=|"),
-            ".env should be masked to /dev/null, got: {stdout}"
+            "nothing should be readable from the masked .env, got: {stdout}"
         );
         assert!(stdout.contains("BLOCKED_OUTSIDE"), "got: {stdout}");
         assert_eq!(std::fs::read_to_string(root.join("created.txt")).unwrap(), "inside");
