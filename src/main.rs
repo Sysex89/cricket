@@ -474,20 +474,40 @@ fn should_use_tui(
         && receipt_format != ReceiptFormat::Json
 }
 
+/// Keeps log lines off the terminal while the TUI is drawing on it, where they
+/// would overwrite the interface. With stderr sent to a file they are kept.
+struct ScreenAwareLogger {
+    inner: env_logger::Logger,
+    shares_screen: bool,
+}
+
+impl log::Log for ScreenAwareLogger {
+    fn enabled(&self, metadata: &log::Metadata) -> bool {
+        !(self.shares_screen && tui::on_screen()) && self.inner.enabled(metadata)
+    }
+
+    fn log(&self, record: &log::Record) {
+        if self.enabled(record.metadata()) {
+            self.inner.log(record);
+        }
+    }
+
+    fn flush(&self) {
+        self.inner.flush();
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = Args::parse();
 
     // Initialize logging
-    if args.verbose {
-        env_logger::Builder::new()
-            .filter_level(log::LevelFilter::Debug)
-            .init();
-    } else {
-        env_logger::Builder::new()
-            .filter_level(log::LevelFilter::Info)
-            .init();
-    }
+    let level = if args.verbose { log::LevelFilter::Debug } else { log::LevelFilter::Info };
+    log::set_boxed_logger(Box::new(ScreenAwareLogger {
+        inner: env_logger::Builder::new().filter_level(level).build(),
+        shares_screen: std::io::stderr().is_terminal(),
+    }))?;
+    log::set_max_level(level);
 
     // Load optional persistent defaults from $CRICKET_HOME/config.toml (rejecting symlinks).
     let user_cfg = config::load_user_config().context("Failed to load config.toml")?;

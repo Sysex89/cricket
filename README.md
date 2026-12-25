@@ -222,7 +222,8 @@ Options:
       --deny <RULE>                 Always deny matching tool calls (repeatable,
                                     overrides --allow and -y)
       --list-tools                  List available tools and exit
-  -v, --verbose                     Enable verbose logging
+  -v, --verbose                     Enable verbose logging (the TUI hides logs; add 2>FILE to
+                                    keep them)
   -i, --interactive                 Start in interactive mode (default)
   -c, --command <COMMAND>           Execute a single command and exit
   -h, --help                        Print help

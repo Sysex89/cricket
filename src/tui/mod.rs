@@ -44,6 +44,13 @@ use crate::ui;
 
 static PANIC_HOOK_INSTALLED: Once = Once::new();
 
+/// Whether the TUI has the terminal, so that nothing else may print to it.
+static ON_SCREEN: AtomicBool = AtomicBool::new(false);
+
+pub fn on_screen() -> bool {
+    ON_SCREEN.load(Ordering::Relaxed)
+}
+
 /// Unconditionally restore terminal state (idempotent; safe in `Drop` and panic
 /// hooks).
 pub fn restore_terminal_state() {
@@ -57,6 +64,7 @@ pub fn restore_terminal_state() {
     let _ = disable_raw_mode();
     let _ = execute!(out, crossterm::cursor::Show);
     let _ = out.flush();
+    ON_SCREEN.store(false, Ordering::Relaxed);
 }
 
 /// Panic-safe RAII guard managing raw mode, alternate screen, bracketed paste,
@@ -90,6 +98,7 @@ impl TerminalGuard {
             return Err(e).context("Failed to enter alternate screen");
         }
 
+        ON_SCREEN.store(true, Ordering::Relaxed);
         let backend = CrosstermBackend::new(stdout);
         let mut terminal = match Terminal::new(backend) {
             Ok(t) => t,
@@ -136,6 +145,7 @@ impl TerminalGuard {
             EnableMouseCapture
         )
         .context("Failed to re-enter alternate screen")?;
+        ON_SCREEN.store(true, Ordering::Relaxed);
         self.terminal.clear()?;
         self.active = true;
         Ok(())
@@ -1021,6 +1031,58 @@ mod tests {
             telemetry,
             Some("cricket/phase4".to_string()),
         )
+    }
+
+    /// The transcript rows, without the frame around them.
+    fn transcript_rows(app: &mut TuiApp, width: u16, height: u16) -> Vec<String> {
+        render_to_string(app, width, height).lines()
+            .skip(1)
+            .take_while(|row| !row.starts_with('╰'))
+            .map(|row| row.trim_matches(|c| "│║█".contains(c)).trim_end().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn wrapped_lines_stay_inside_their_block() {
+        let mut app = sample_app();
+        app.apply_agent_event(AgentEvent::TextDelta {
+            text: "Now the script prints a message:\n\n```text\nThis game needs a display to run\n```\n\n- a bullet that is too long\n12. a step that is too long".to_string(),
+        });
+        let rows = transcript_rows(&mut app, 30, 30);
+        let end = rows.iter().rposition(|row| !row.is_empty()).unwrap();
+        assert_eq!(rows[1..=end], [
+            "   Now the script prints a",
+            "   message:",
+            "",
+            "   ┌─ text",
+            "   │ This game needs a",
+            "   │ display to run",
+            "   └─",
+            "",
+            "   • a bullet that is too",
+            "     long",
+            "   12. a step that is too",
+            "       long",
+        ]);
+    }
+
+    #[test]
+    fn following_the_transcript_shows_its_last_line() {
+        // Word wrapping needs more rows than the text's width divided by the screen's.
+        let mut app = sample_app();
+        let long = "extraordinarily longwinded paragraphs ".repeat(12);
+        app.apply_agent_event(AgentEvent::TextDelta { text: format!("{long}\n\n{long}\n\nThe end.") });
+        let rows = transcript_rows(&mut app, 40, 20);
+        assert!(rows.iter().any(|row| row.trim() == "The end."), "{rows:#?}");
+    }
+
+    #[test]
+    fn control_characters_never_reach_the_terminal() {
+        let mut app = sample_app();
+        app.apply_agent_event(AgentEvent::TextDelta { text: "```make\nall:\n\tcc \u{1b}[31mred\u{1b}[0m\r\n```".to_string() });
+        let screen = render_to_string(&mut app, 60, 20);
+        assert!(!screen.contains(|c: char| c.is_control() && c != '\n'), "{screen:?}");
+        assert!(screen.contains("│     cc red"), "{screen}");
     }
 
     #[test]

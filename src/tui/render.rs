@@ -7,7 +7,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{
     Block, BorderType, Borders, Clear, Padding, Paragraph, Scrollbar, ScrollbarOrientation,
-    ScrollbarState, Wrap,
+    ScrollbarState,
 };
 use ratatui::Frame;
 
@@ -67,7 +67,8 @@ pub fn draw(frame: &mut Frame, app: &mut TuiApp) {
 }
 
 fn render_transcript(frame: &mut Frame, area: Rect, app: &mut TuiApp) {
-    let inner_width = area.width.saturating_sub(3) as usize;
+    // Inside the borders and the padding.
+    let inner_width = area.width.saturating_sub(4).max(1) as usize;
     let mut lines: Vec<Line<'static>> = Vec::new();
 
     if app.entries.is_empty() {
@@ -79,8 +80,10 @@ fn render_transcript(frame: &mut Frame, area: Rect, app: &mut TuiApp) {
         }
     }
 
+    let lines: Vec<Line<'static>> = lines.into_iter().flat_map(|line| wrap_line(line, inner_width)).collect();
+
     let viewport_height = area.height.saturating_sub(2);
-    let total_lines = estimate_wrapped_lines(&lines, inner_width.max(1));
+    let total_lines = lines.len().min(u16::MAX as usize) as u16;
     app.last_viewport_height = viewport_height;
     app.last_total_lines = total_lines;
 
@@ -114,7 +117,6 @@ fn render_transcript(frame: &mut Frame, area: Rect, app: &mut TuiApp) {
 
     let paragraph = Paragraph::new(lines)
         .block(block)
-        .wrap(Wrap { trim: false })
         .scroll((app.scroll_offset, 0));
 
     frame.render_widget(paragraph, area);
@@ -240,7 +242,7 @@ fn append_entry_lines(
                         .add_modifier(Modifier::BOLD),
                 ),
                 Span::styled(
-                    format!("({line_count} lines · Ctrl-T)"),
+                    format!("({line_count} line{} · Ctrl-T)", if line_count == 1 { "" } else { "s" }),
                     Style::default().fg(MUTED),
                 ),
             ]));
@@ -874,12 +876,128 @@ fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {
         .split(popup_v[1])[1]
 }
 
-fn estimate_wrapped_lines(lines: &[Line<'_>], width: usize) -> u16 {
-    let w = width.max(1);
-    let mut total = 0usize;
-    for line in lines {
-        let line_w: usize = line.spans.iter().map(|s| s.content.chars().count()).sum();
-        total += line_w.max(1).div_ceil(w);
+/// One character as it appears on screen, with its width in columns.
+#[derive(Clone, Copy)]
+struct Cell<'a> {
+    symbol: &'a str,
+    style: Style,
+    width: usize,
+}
+
+/// Break a line at word boundaries to fit `width` columns. Continuation rows
+/// line up with the text of the first one, and the bar of a code block or quote
+/// runs on beside them. Tabs become spaces, and other control characters are
+/// dropped: printed as they are, they would move the terminal's cursor.
+fn wrap_line(line: Line<'static>, width: usize) -> Vec<Line<'static>> {
+    let printable = !line.spans.iter().any(|span| span.content.contains(char::is_control));
+    if printable && line.width() <= width {
+        return vec![line];
     }
-    total.min(u16::MAX as usize) as u16
+    let line = if printable { line } else { without_escapes(&line) };
+    let mut cells = Vec::new();
+    for grapheme in line.styled_graphemes(Style::default()) {
+        let (symbol, style) = (grapheme.symbol, grapheme.style);
+        if symbol == "\t" {
+            cells.extend([Cell { symbol: " ", style, width: 1 }; 4]);
+        } else if !symbol.contains(char::is_control) {
+            let width = if symbol.len() == 1 { 1 } else { Span::raw(symbol).width() };
+            cells.push(Cell { symbol, style, width });
+        }
+    }
+
+    let mut indent = hanging_indent(&cells);
+    if indent.len() > width / 2 {
+        indent.truncate(width / 2);
+    }
+    let mut rows = Vec::new();
+    let mut start = 0;
+    loop {
+        let margin: &[Cell<'_>] = if rows.is_empty() { &[] } else { &indent };
+        let mut room = width - margin.len();
+        // The first cell always goes in, or a wide one could stall the loop.
+        let fits = cells[start..].iter().enumerate()
+            .take_while(|(i, cell)| {
+                let ok = *i == 0 || cell.width <= room;
+                room = room.saturating_sub(cell.width);
+                ok
+            })
+            .count();
+        let mut end = start + fits;
+        let mut next = end;
+        if end < cells.len() {
+            // Not inside the first row's own indent, which would leave it empty.
+            let text_start = if rows.is_empty() { indent.len() } else { start };
+            if let Some(space) = (text_start + 1..=end).rev().find(|&i| cells[i].symbol == " ") {
+                end = space;
+                next = space;
+            }
+            while cells.get(next).is_some_and(|cell| cell.symbol == " ") {
+                next += 1;
+            }
+        }
+        rows.push(to_line(margin.iter().chain(&cells[start..end])));
+        if next >= cells.len() {
+            return rows;
+        }
+        start = next;
+    }
+}
+
+/// The margin for a line's continuation rows: its leading spaces and markers
+/// (`• `, `12. `, `▸ ✓ `), blanked except for a bar, which continues.
+fn hanging_indent<'a>(cells: &[Cell<'a>]) -> Vec<Cell<'a>> {
+    let symbol = |i: usize| cells.get(i).map(|cell| cell.symbol);
+    let mut end = 0;
+    loop {
+        while symbol(end) == Some(" ") {
+            end += 1;
+        }
+        let digits = (end..cells.len()).take_while(|&i| cells[i].symbol.chars().all(|c| c.is_ascii_digit())).count();
+        let marker = if digits > 0 && symbol(end + digits) == Some(".") {
+            digits + 1
+        } else if symbol(end).is_some_and(|s| !s.contains(char::is_alphanumeric)) {
+            1
+        } else {
+            break;
+        };
+        if symbol(end + marker) != Some(" ") {
+            break;
+        }
+        end += marker;
+    }
+    cells[..end].iter()
+        .flat_map(|cell| {
+            let symbol = if matches!(cell.symbol, "│" | "▎") { cell.symbol } else { " " };
+            std::iter::repeat_n(Cell { symbol, style: cell.style, width: 1 }, cell.width)
+        })
+        .collect()
+}
+
+fn to_line<'a>(cells: impl Iterator<Item = &'a Cell<'a>>) -> Line<'static> {
+    let mut spans: Vec<Span<'static>> = Vec::new();
+    for cell in cells {
+        match spans.last_mut() {
+            Some(span) if span.style == cell.style => span.content.to_mut().push_str(cell.symbol),
+            _ => spans.push(Span::styled(cell.symbol.to_string(), cell.style)),
+        }
+    }
+    Line::from(spans)
+}
+
+/// Remove terminal escape sequences such as colours (`ESC [ 31 m`).
+fn without_escapes(line: &Line<'_>) -> Line<'static> {
+    let strip = |text: &str| {
+        let mut out = String::with_capacity(text.len());
+        let mut chars = text.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c == '\u{1b}' && chars.next_if_eq(&'[').is_some() {
+                while chars.next().is_some_and(|c| !('@'..='~').contains(&c)) {}
+            } else {
+                out.push(c);
+            }
+        }
+        out
+    };
+    let spans: Vec<_> = line.spans.iter().map(|span| Span::styled(strip(&span.content), span.style)).collect();
+    Line::from(spans).style(line.style)
 }
