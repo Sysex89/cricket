@@ -108,7 +108,7 @@ struct Args {
     #[arg(short, long, value_name = "COMMAND")]
     command: Option<String>,
 
-    /// Maximum LLM<->tool round trips per user turn [default: 10]
+    /// Maximum LLM<->tool round trips per user turn [default: 50]
     #[arg(long)]
     max_iterations: Option<usize>,
 
@@ -417,7 +417,10 @@ fn resolve_effective_settings(args: &Args, user_cfg: &UserConfig) -> Result<Effe
         max_tokens: args.max_tokens.or(user_cfg.max_tokens).unwrap_or(4096),
         temperature: args.temperature.or(user_cfg.temperature).unwrap_or(0.2),
         timeout: args.timeout.or(user_cfg.timeout).unwrap_or(30),
-        max_iterations: args.max_iterations.or(user_cfg.max_iterations).unwrap_or(10),
+        max_iterations: args
+            .max_iterations
+            .or(user_cfg.max_iterations)
+            .unwrap_or(agent::DEFAULT_MAX_ITERATIONS),
         stream: if args.no_stream {
             false
         } else {

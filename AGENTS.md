@@ -40,8 +40,10 @@ only — `src/main.rs` is the entrypoint. Rust 1.89+ is required.
 - `agent.rs` — async `AgentEvent`-driven loop, parallel read-only tool batching
   (max 4), read-hash edit guard, oneshot approvals, interleaved reasoning
   retention, two-stage compaction (Stage 1 observation + older-reasoning masking
-  + Stage 2 summarization with pinned task & active `PlanChecklist`), loop-guarded
-  plan step budget, depth-1 read-only `explore` subagent, git-tree/file `/undo`,
+  + Stage 2 summarization with pinned task, current request & active
+  `PlanChecklist`), step limit (50, doubled under an active plan) and loop guard
+  (`repeats_earlier_step`: nudge after 3 repeated steps, stop after 6), both
+  ending in a tool-free progress report, depth-1 read-only `explore` subagent, git-tree/file `/undo`,
   scoped instructions, verify-before-done gate.
 - `ui.rs` & `tui/` — typed async `AgentEvent` stream + oneshot approval
   protocol; `PlainFrontend` (for `-c`, non-TTY pipes, `--no-tui`, `--receipt json`,

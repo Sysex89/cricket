@@ -82,13 +82,21 @@ Do not speculate about unread files, and stop as soon as you have enough evidenc
 /// unfinished items and forward progress is being made.
 const PLAN_STEP_BUDGET_MULTIPLIER: usize = 2;
 
-/// Number of identical consecutive tool-call/result iterations that triggers
-/// early termination while executing an active plan.
-const PLAN_LOOP_REPEAT_LIMIT: usize = 3;
+/// Default for `--max-iterations`. High enough for real tasks; the loop guard
+/// is what stops a stuck model early.
+pub const DEFAULT_MAX_ITERATIONS: usize = 50;
 
-/// Number of identical consecutive tool-call/result iterations that triggers
-/// early termination when no active plan is present.
-const DEFAULT_LOOP_REPEAT_LIMIT: usize = 4;
+/// Most messages kept in the conversation. Compaction is what bounds its size,
+/// by tokens; this only backstops it when compaction is off or keeps failing.
+const MAX_HISTORY_MESSAGES: usize = 1_000;
+
+/// Steps in a row that only repeat earlier ones before the model is told so,
+/// and before the turn is stopped. See [`repeats_earlier_step`].
+const LOOP_NUDGE_AFTER: usize = 3;
+const LOOP_STOP_AFTER: usize = 6;
+
+/// Marks the loop guard's note at the end of a tool result.
+const LOOP_NUDGE_MARK: &str = "\n\n[loop] ";
 
 /// System prompt for the optional reprompt step. Deliberately *scope-preserving*:
 /// it sharpens a terse request without inflating it into a bigger project (which,
@@ -257,6 +265,8 @@ pub struct Agent {
     tool_registry: ToolRegistry,
     llm_provider: Arc<dyn LLMProvider + Send + Sync>,
     conversation: Conversation,
+    /// What the user last asked for, kept verbatim through compaction.
+    current_request: Option<String>,
     /// Max LLM<->tool round trips per user turn before giving up
     max_iterations: usize,
     /// Skip the approval prompt for destructive tools (non-interactive use)
@@ -426,8 +436,9 @@ impl Agent {
             config: config.clone(),
             tool_registry,
             llm_provider,
-            conversation: Conversation::new(200),
-            max_iterations: 10,
+            conversation: Conversation::new(MAX_HISTORY_MESSAGES),
+            current_request: None,
+            max_iterations: DEFAULT_MAX_ITERATIONS,
             auto_approve: false,
             stream: false,
             total_usage: Usage::default(),
@@ -1741,6 +1752,7 @@ impl Agent {
         let reason = match (&self.gate_note, &self.gate_failure) {
             (Some(note), _) => self.receipt_text(unverified_reason(note)),
             (None, Some(failure)) => self.receipt_text(&format!("the last check failed ({})", failure)),
+            (None, None) if failed => "the turn ended before this was checked".to_string(),
             (None, None) => "no check covered this file".to_string(),
         };
         let state = self.session.verification.as_ref().expect("agent verification initialized");
@@ -1899,6 +1911,7 @@ impl Agent {
         let input = input_owned.as_str();
 
         self.conversation.add_user_message(input);
+        self.current_request = Some(input.to_string());
         self.tokens_added_since_usage = self
             .tokens_added_since_usage
             .saturating_add(crate::llm::estimate_tokens(&[Message::new("user", input)]));
@@ -1934,17 +1947,16 @@ impl Agent {
 
         // Loop-guarded step budget: when an active PlanChecklist has unfinished
         // items and the model is making forward progress, extend the step cap
-        // up to `max_plan_budget`, while breaking early if identical tool
-        // calls + results repeat consecutively without progress.
+        // up to `max_plan_budget`. A run of steps that only repeat earlier ones
+        // first earns the model a nudge, then ends the turn.
         let base_budget = self.max_iterations;
         let max_plan_budget = base_budget
             .saturating_mul(PLAN_STEP_BUDGET_MULTIPLIER)
             .max(base_budget.saturating_add(4));
-        let mut last_step_sig: Option<String> = None;
-        let mut consecutive_repeats: usize = 0;
+        let mut repeated_steps: usize = 0;
         let mut executed_iterations: usize = 0;
 
-        loop {
+        let stop_reason = loop {
             let has_unfinished_plan = self
                 .plan_checklist
                 .as_ref()
@@ -1955,7 +1967,10 @@ impl Agent {
                 base_budget
             };
             if executed_iterations >= effective_limit {
-                break;
+                break format!(
+                    "Stopped after {} tool iterations without a final answer.",
+                    executed_iterations
+                );
             }
             let iteration = executed_iterations;
             executed_iterations += 1;
@@ -2233,38 +2248,95 @@ impl Agent {
                 i += 1;
             }
 
-            // Deterministic loop guard: fingerprint this iteration's tool calls
-            // and tool results; break early if identical steps repeat without progress.
-            let msgs = self.conversation.get_messages();
-            let tail_start = msgs.len().saturating_sub(tool_calls.len());
-            let step_sig = compute_step_signature(&tool_calls, &msgs[tail_start..]);
-            if last_step_sig.as_deref() == Some(step_sig.as_str()) {
-                consecutive_repeats += 1;
+            if repeats_earlier_step(&self.conversation.get_messages()) {
+                repeated_steps += 1;
             } else {
-                last_step_sig = Some(step_sig);
-                consecutive_repeats = 1;
+                repeated_steps = 0;
             }
-            let plan_still_active = self
-                .plan_checklist
-                .as_ref()
-                .is_some_and(PlanChecklist::has_unfinished);
-            let repeat_limit = if plan_still_active {
-                PLAN_LOOP_REPEAT_LIMIT
-            } else {
-                DEFAULT_LOOP_REPEAT_LIMIT
-            };
-            if consecutive_repeats >= repeat_limit {
-                return Err(anyhow::anyhow!(
-                    "Stopped early: detected repeated tool loop without progress ({} identical iterations).",
-                    consecutive_repeats
+            if repeated_steps >= LOOP_STOP_AFTER {
+                break format!(
+                    "Stopped early: detected repeated tool loop without progress \
+                     (the last {} steps only repeated earlier ones).",
+                    repeated_steps
+                );
+            }
+            if repeated_steps == LOOP_NUDGE_AFTER {
+                info!("loop-guard: {} repeated steps, asking for a different approach", repeated_steps);
+                self.emit_event(AgentEvent::Warning {
+                    message: "Going in circles; asked the model to try something else.".to_string(),
+                });
+                // Part of the tool result, because some providers reject a user
+                // message between a tool result and the model's reply.
+                self.conversation.append_to_last(&format!(
+                    "{LOOP_NUDGE_MARK}Your last {repeated_steps} steps repeated earlier calls and got \
+                     exactly the same results. Repeating them again will not tell you anything new. \
+                     Do something different: look somewhere else, change the code, or give your final \
+                     answer and say what is blocking you."
                 ));
             }
+        };
+
+        self.report_unfinished(&system_prompt, &stop_reason).await?;
+        Err(anyhow::anyhow!("{}", stop_reason))
+    }
+
+    /// Have the model say where it got to when a turn is cut off, so the user
+    /// and the next turn can pick the work up. Fails only when cancelled.
+    async fn report_unfinished(&mut self, system_prompt: &str, stop_reason: &str) -> Result<()> {
+        self.maybe_mask_observations();
+        let cancel = self.cancel_token.clone();
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(cancelled_error()),
+            _ = self.maybe_compact() => {}
         }
 
-        Err(anyhow::anyhow!(
-            "Stopped after {} tool iterations without a final answer.",
-            executed_iterations
-        ))
+        // Sent with this request but not kept: in later turns the model would
+        // still read that it has no tools.
+        let mut messages = self.conversation.get_messages();
+        if let Some(last) = messages.last_mut() {
+            last.content.push_str(&format!(
+                "\n\n[stopped] {stop_reason} No more tools can run in this turn. Write a short progress \
+                 report for the user: what is done (name the files), what is not done or not checked, \
+                 and the next step. Do not say something works unless a check above shows it."
+            ));
+        }
+        // The tools stay in the request so the provider's cached prefix still matches.
+        let request = RequestBuilder::new()
+            .with_model(self.router.model_for(TaskKind::Reasoning))
+            .with_max_tokens(self.config.max_tokens)
+            .with_temperature(self.config.temperature)
+            .with_stream(false)
+            .with_tool_choice(ToolChoice::None)
+            .with_strict_tools(self.config.strict_tools)
+            .with_prompt_cache_key(self.config.prompt_cache_key.clone())
+            .add_system_message(system_prompt)
+            .with_messages(messages)
+            .with_tools(self.tool_registry.tool_specs(&self.advertised_tools()))
+            .build();
+        let response = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(cancelled_error()),
+            res = self.llm_provider.chat(request) => res,
+        };
+        let report = match response {
+            Ok(response) => {
+                self.record_usage(&response.usage);
+                response.content.trim().to_string()
+            }
+            Err(e) => {
+                log::warn!("No progress report: {:#}", e);
+                String::new()
+            }
+        };
+
+        let note = format!("{stop_reason}\n\n{report}");
+        self.push_message(Message::new("assistant", note.trim_end()));
+        if !report.is_empty() {
+            // Interim, because the turn itself still ends in an error.
+            self.emit_event(AgentEvent::AssistantMessage { text: report, interim: true });
+        }
+        Ok(())
     }
 
     /// Pre-validate, execute concurrently (bounded by `MAX_PARALLEL_READ_TOOLS`),
@@ -4118,7 +4190,7 @@ impl Agent {
         };
 
         let mut rebuilt = split.system;
-        let summary_text = match self.plan_checklist.as_ref().filter(|p| !p.is_empty()) {
+        let mut summary_text = match self.plan_checklist.as_ref().filter(|p| !p.is_empty()) {
             Some(plan) => format!(
                 "{}\n\n[Summary of earlier conversation]\n{}",
                 plan.render(),
@@ -4126,6 +4198,15 @@ impl Agent {
             ),
             None => format!("[Summary of earlier conversation]\n{}", summary),
         };
+        // The pinned task is the session's first request. When a later one is
+        // what the model is working on, that has to survive word for word too.
+        if let Some(request) = self.current_request.as_deref() {
+            let still_there = split.pinned_task.iter().chain(&split.recent)
+                .any(|m| m.role == "user" && m.content.contains(request));
+            if !still_there {
+                summary_text.push_str(&format!("\n\n[Current request, word for word]\n{}", request));
+            }
+        }
         let recent_starts_with_user = split.recent.first().map(|m| m.role == "user").unwrap_or(false);
         if let Some(task) = split.pinned_task {
             rebuilt.push(task);
@@ -4695,6 +4776,168 @@ mod tests {
 
         let result = agent.run_turn("loop forever").await.unwrap_err().to_string();
         assert!(result.contains("Stopped after 3 tool iterations"));
+    }
+
+    fn read_call(path: &str) -> ToolCall {
+        ToolCall {
+            id: "read".to_string(),
+            name: "read_file".to_string(),
+            arguments: json!({ "path": path }),
+            parse_error: None,
+        }
+    }
+
+    fn tool_results(agent: &Agent) -> Vec<Message> {
+        agent.conversation.get_messages().into_iter().filter(|m| m.role == "tool").collect()
+    }
+
+    fn nudges(agent: &Agent) -> usize {
+        tool_results(agent).iter().filter(|m| m.content.contains("[loop]")).count()
+    }
+
+    #[tokio::test]
+    async fn alternating_calls_are_nudged_then_stopped() {
+        let dir = fresh_temp_dir("loop-abab");
+        std::fs::write(dir.join("a.txt"), "alpha\n").unwrap();
+        std::fs::write(dir.join("b.txt"), "beta\n").unwrap();
+        let steps = (0..20).map(|n| response("", vec![read_call(["a.txt", "b.txt"][n % 2])])).collect();
+        let mut agent = scripted_agent(dir, steps);
+        agent.set_max_iterations(18);
+        let error = agent.run_turn("go").await.unwrap_err().to_string();
+        assert!(error.contains("repeated tool loop without progress"), "{error}");
+        assert_eq!(nudges(&agent), 1);
+        // Two new steps, three repeats up to the nudge, three more up to the stop.
+        assert_eq!(tool_results(&agent).len(), 8);
+        assert!(tool_results(&agent)[4].content.contains("[loop]"));
+    }
+
+    #[tokio::test]
+    async fn identical_outputs_too_large_to_show_count_as_repeats() {
+        let dir = fresh_temp_dir("loop-spilled");
+        std::fs::write(dir.join("big.txt"), "a line of text\n".repeat(4_000)).unwrap();
+        let steps = (0..20).map(|_| response("", vec![read_call("big.txt")])).collect();
+        let mut agent = scripted_agent(dir, steps);
+        agent.set_max_iterations(18);
+        let error = agent.run_turn("go").await.unwrap_err().to_string();
+        assert!(tool_results(&agent)[0].content.contains(".cricket/scratch/"), "output was not spilled");
+        assert!(error.contains("repeated tool loop without progress"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn model_that_changes_course_after_the_nudge_finishes_normally() {
+        let dir = fresh_temp_dir("loop-recovers");
+        std::fs::write(dir.join("a.txt"), "alpha\n").unwrap();
+        let mut steps: Vec<_> = (0..5).map(|_| response("", vec![read_call("a.txt")])).collect();
+        steps.push(response("It says alpha.", vec![]));
+        let mut agent = scripted_agent(dir, steps);
+        assert_eq!(agent.run_turn("what does a.txt say?").await.unwrap(), "It says alpha.");
+        assert_eq!(nudges(&agent), 1);
+    }
+
+    #[tokio::test]
+    async fn same_check_after_each_edit_is_not_a_loop() {
+        let dir = fresh_temp_dir("loop-edit-check");
+        std::fs::write(dir.join("a.txt"), "alpha\n").unwrap();
+        let mut steps = Vec::new();
+        for n in 0..8 {
+            steps.push(response("", vec![write_call("w", "notes.txt", &format!("try {n}\n"))]));
+            steps.push(response("", vec![read_call("a.txt")]));
+        }
+        steps.push(response("Done.", vec![]));
+        let mut agent = scripted_agent(dir, steps);
+        agent.set_max_iterations(20);
+        assert_eq!(agent.run_turn("go").await.unwrap(), "Done.");
+        assert_eq!(nudges(&agent), 0);
+    }
+
+    #[tokio::test]
+    async fn rereading_files_whose_output_was_masked_is_not_a_loop() {
+        let dir = fresh_temp_dir("loop-masked");
+        for n in 0..8 {
+            std::fs::write(dir.join(format!("f{n}.txt")), format!("file {n}\n").repeat(200)).unwrap();
+        }
+        // Two passes over eight files: by the second, the first is masked.
+        let mut steps: Vec<_> =
+            (0..16).map(|n| response("", vec![read_call(&format!("f{}.txt", n % 8))])).collect();
+        steps.push(response("Done.", vec![]));
+        let mut agent = scripted_agent(dir, steps);
+        agent.set_max_iterations(20);
+        agent.set_compact_threshold(6_000);
+        // Any summary request would take a scripted reply; masking alone keeps this under it.
+        assert_eq!(agent.run_turn("go").await.unwrap(), "Done.");
+        assert!(tool_results(&agent)[0].content.starts_with("[observation masked:"));
+        assert_eq!(nudges(&agent), 0);
+    }
+
+    #[tokio::test]
+    async fn turn_cut_off_at_the_cap_ends_with_a_report() {
+        let dir = fresh_temp_dir("cap-report");
+        std::fs::write(dir.join("a.txt"), "alpha\n").unwrap();
+        let mock = Arc::new(MockProvider {
+            responses: Mutex::new(VecDeque::from(vec![
+                response("", vec![write_call("1", "calc.py", "x = 1\n")]),
+                response("", vec![read_call("a.txt")]),
+                response("Wrote calc.py. The tests are still to do.", vec![]),
+            ])),
+            seen: Mutex::new(Vec::new()),
+        });
+        let config = Config { codebase_path: dir, ..Config::default() };
+        let mut agent = Agent::new(config, mock.clone()).unwrap();
+        agent.set_auto_approve(true);
+        agent.set_auto_save(false);
+        agent.set_max_iterations(2);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        agent.set_event_sender(Some(tx));
+
+        // Still an error: scripts must not take an unfinished task for a success.
+        let error = agent.run_turn("write calc.py and its tests").await.unwrap_err().to_string();
+        assert!(error.contains("Stopped after 2 tool iterations"), "{error}");
+        let mut shown = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            if let crate::ui::AgentEvent::AssistantMessage { text, .. } = event {
+                shown.push(text);
+            }
+        }
+        assert_eq!(shown, ["Wrote calc.py. The tests are still to do."]);
+        let receipt = agent.take_receipt().unwrap();
+        assert_eq!(receipt.status, ReceiptStatus::Failed);
+        assert_eq!(receipt.unverified[0].reason, "the turn ended before this was checked");
+
+        // The next turn sees the report, but not the order to stop using tools.
+        let asked = mock.seen.lock().unwrap().last().unwrap().last().unwrap().content.clone();
+        assert!(asked.contains("[stopped]"), "{asked}");
+        let kept = agent.conversation.get_messages();
+        assert!(kept.iter().all(|m| !m.content.contains("[stopped]")), "{kept:?}");
+        assert_eq!(kept.last().unwrap().role, "assistant");
+        assert!(kept.last().unwrap().content.contains("The tests are still to do."));
+    }
+
+    #[tokio::test]
+    async fn follow_up_request_survives_compaction() {
+        let dir = fresh_temp_dir("compact-follow-up");
+        std::fs::write(dir.join("a.txt"), "alpha\n").unwrap();
+        let mut steps = vec![response("Parser fixed.", vec![])];
+        for n in 0..6 {
+            steps.push(response("", vec![write_call("w", "notes.txt", &format!("{n}\n"))]));
+        }
+        steps.push(response("Renamed.", vec![]));
+        steps.push(response("They worked on some files.", vec![]));
+        steps.push(response("They worked on more files.", vec![]));
+        let mut agent = scripted_agent(dir, steps);
+        agent.run_turn("fix the parser").await.unwrap();
+        agent.run_turn("rename foo to bar").await.unwrap();
+        // Twice, since a long turn can be compacted more than once.
+        for round in 1..=2 {
+            agent.compact_now().await.unwrap();
+            let kept = agent.conversation.get_messages();
+            assert_eq!(kept[0].content, "fix the parser", "round {round}");
+            let copies = kept.iter().filter(|m| m.content.contains("rename foo to bar")).count();
+            assert_eq!(copies, 1, "round {round}: {kept:?}");
+            for n in 0..4 {
+                agent.conversation.add_message("assistant", &format!("note {n}"));
+                agent.conversation.add_message("user", &format!("reply {n}"));
+            }
+        }
     }
 
     #[tokio::test]
@@ -10877,22 +11120,35 @@ fn is_file_path_tool(name: &str) -> bool {
     )
 }
 
-/// Deterministic fingerprint of one iteration's tool calls and resulting tool
-/// observations, used to detect stuck loops without progress.
-fn compute_step_signature(calls: &[ToolCall], result_msgs: &[Message]) -> String {
-    use sha2::{Digest, Sha256};
-    let mut hasher = Sha256::new();
-    for (idx, call) in calls.iter().enumerate() {
-        hasher.update(call.name.as_bytes());
-        hasher.update(b"\x1f");
-        hasher.update(call.arguments.to_string().as_bytes());
-        hasher.update(b"\x1f");
-        if let Some(res) = result_msgs.get(idx) {
-            hasher.update(res.content.as_bytes());
+/// Whether the newest step only made calls whose exact results the model can
+/// already see, so it learned nothing. Catches alternating calls as well as one
+/// repeated call. A result that was masked since is not visible: the mask tells
+/// the model to run the tool again. Looks back as far as the last user message.
+fn repeats_earlier_step(messages: &[Message]) -> bool {
+    /// A result without the parts that differ between identical calls.
+    fn comparable(result: &Message) -> String {
+        let text = result.content.split(LOOP_NUDGE_MARK).next().unwrap_or_default();
+        match extract_scratch_path(text) {
+            Some(path) => text.replace(path, ""),
+            None => text.to_string(),
         }
-        hasher.update(b"\x1e");
     }
-    format!("{:x}", hasher.finalize())
+    /// The calls made by the message at `index`, each with its result.
+    fn calls_at(messages: &[Message], index: usize) -> impl Iterator<Item = (&ToolCall, &Message)> {
+        let results = messages[index + 1..].iter().take_while(|m| m.role == "tool");
+        messages[index].tool_calls.iter().zip(results)
+    }
+
+    let Some(step) = messages.iter().rposition(|m| !m.tool_calls.is_empty()) else { return false };
+    let start = messages[..step].iter().rposition(|m| m.role == "user").map_or(0, |i| i + 1);
+    calls_at(messages, step).all(|(call, result)| {
+        let result = comparable(result);
+        (start..step).flat_map(|i| calls_at(messages, i)).any(|(earlier, earlier_result)| {
+            earlier.name == call.name
+                && earlier.arguments == call.arguments
+                && comparable(earlier_result) == result
+        })
+    })
 }
 
 /// Tools whose changes are found by snapshot diffing rather than by path.

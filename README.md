@@ -22,8 +22,8 @@ strong harness guarantees.
 - **Agentic tool-calling loop**: parallel batching for contiguous read-only
   calls, scoped `Ctrl-C` turn cancellation, interleaved `reasoning_content` /
   `thinking` preservation across active tool loops, a bounded depth-1 read-only
-  `explore` subagent, and a persisted `update_plan` checklist with loop-guarded
-  step budgets.
+  `explore` subagent, a persisted `update_plan` checklist, a loop guard that
+  nudges before it stops, and a progress report when a turn is cut off.
 - **Native function calling + text fallback**: supports Mistral, OpenAI-compatible
   endpoints (including OpenRouter OAuth 2.0 PKCE login), Ollama (explicit
   `options.num_ctx` and `/api/show` capability checks), and dedicated
@@ -119,8 +119,20 @@ cricket -c "repo_map(path='src', max_files=10)"
 When you type a request, Cricket sends it to the model along with a lean set of
 tool definitions. The model either answers directly or requests tool calls;
 Cricket executes them (running contiguous read-only calls concurrently up to 4
-at a time), feeds the results back, and loops (up to `--max-iterations`, default
-10) until the model produces a verified final answer.
+at a time), feeds the results back, and loops until the model produces a verified
+final answer.
+
+Two things can end a turn early:
+
+- **Going in circles.** After 3 steps in a row that only repeat earlier calls with
+  the same results (one call over and over, or a few in rotation), Cricket tells
+  the model to try something else. After 6 it stops the turn.
+- **The step limit**, `--max-iterations` (default 50, doubled while an
+  `update_plan` checklist has unfinished items).
+
+Either way the model gets one last request, without tools, to report what is done
+and what is left. The turn still counts as failed (`-c` exits with an error), and
+the report stays in the conversation, so you can reply "continue".
 
 You can also call any registered tool directly with `tool(arg='value')` syntax,
 bypassing the LLM while still flowing through policy, approval, verification,
@@ -171,7 +183,7 @@ Options:
       --max-tokens <N>              Max tokens in a response [default: 4096]
       --temperature <T>             Sampling temperature [default: 0.2]
       --timeout <SECS>              Timeout for LLM API requests in seconds [default: 30]
-      --max-iterations <N>          Max model<->tool round trips per turn [default: 10]
+      --max-iterations <N>          Max model<->tool round trips per turn [default: 50]
   -y, --yes                         Auto-approve destructive tool calls
       --plan                        Start in read-only plan mode
       --no-tui                      Use the plain line-oriented REPL instead of the full-screen TUI

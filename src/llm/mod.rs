@@ -271,7 +271,9 @@ impl Conversation {
         self.trim();
     }
 
-    /// Trim history if it exceeds max, keeping system messages.
+    /// Trim history if it exceeds max, keeping system messages and the opening
+    /// user message: it holds the task, and without it the model is left with
+    /// half-finished work and no goal.
     ///
     /// Care is taken not to orphan a "tool" result from the assistant
     /// tool-call message that introduced it: if the oldest kept message is a
@@ -295,7 +297,10 @@ impl Conversation {
             .cloned()
             .collect();
 
-        let to_keep = self.max_history.saturating_sub(system_messages.len());
+        // Two places are reserved: the task, and the reply that may follow it.
+        let task = non_system.first().filter(|m| m.role == "user").cloned();
+        let reserved = system_messages.len() + if task.is_some() { 2 } else { 0 };
+        let to_keep = self.max_history.saturating_sub(reserved);
         let mut recent: Vec<_> = non_system.into_iter().rev().take(to_keep).rev().collect();
 
         // Avoid leading orphaned tool results.
@@ -304,7 +309,21 @@ impl Conversation {
         }
 
         self.messages = system_messages;
+        if let Some(task) = task {
+            self.messages.push(task);
+            // Providers reject two user messages in a row.
+            if recent.first().is_some_and(|m| m.role == "user") {
+                self.messages.push(Message::new("assistant", "Understood. Continuing the task."));
+            }
+        }
         self.messages.extend(recent);
+    }
+
+    /// Add text to the end of the newest message.
+    pub fn append_to_last(&mut self, text: &str) {
+        if let Some(last) = self.messages.last_mut() {
+            last.content.push_str(text);
+        }
     }
 
     pub fn get_messages(&self) -> Vec<Message> {
@@ -453,7 +472,34 @@ impl Default for RequestBuilder {
 
 #[cfg(test)]
 mod tests {
-    use super::{Message, RequestBuilder};
+    use super::{Conversation, Message, RequestBuilder};
+
+    #[test]
+    fn trimming_keeps_the_task_and_a_valid_message_order() {
+        let step = |conv: &mut Conversation, n: usize| {
+            conv.push(Message::new("assistant", &format!("step {n}")));
+            conv.push(Message::tool_result(&format!("c{n}"), "read_file", "ok"));
+        };
+        // With and without a later user message, which can end up first in the tail.
+        for interrupt in [None, Some(5), Some(8)] {
+            let mut conv = Conversation::new(8);
+            conv.add_user_message("fix the parser");
+            for n in 0..10 {
+                if interrupt == Some(n) {
+                    conv.push(Message::new("assistant", "done"));
+                    conv.push(Message::new("user", "[verify] it fails"));
+                }
+                step(&mut conv, n);
+                let kept = conv.get_messages();
+                assert!(kept.len() <= 8, "{kept:?}");
+                assert_eq!(kept[0].content, "fix the parser", "step {n}");
+                for pair in kept.windows(2) {
+                    assert!(!(pair[0].role == "user" && pair[1].role != "assistant"), "{kept:?}");
+                }
+            }
+            assert_eq!(conv.get_messages().last().unwrap().role, "tool");
+        }
+    }
 
     #[test]
     fn request_builder_preserves_system_message_before_conversation_messages() {
