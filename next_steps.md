@@ -2,7 +2,7 @@
 
 Updated 2026-12-25. Phases 1–5 of the UX, onboarding, local-stack, full-screen
 `ratatui` TUI, and vanguard small-LLM core roadmap are implemented on `main`
-(567 Rust unit tests + 14 offline eval-runner tests passing with
+(568 Rust unit tests + 14 offline eval-runner tests passing with
 `RUSTFLAGS="-D warnings"`). See [README.md](README.md) and [AGENTS.md](AGENTS.md)
 for the current architecture and feature reference.
 

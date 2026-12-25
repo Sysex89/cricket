@@ -90,7 +90,8 @@ enum ShellOutcome {
 }
 
 struct TimedOutput {
-    status: std::process::ExitStatus,
+    /// `None` if it ran out of time; the output is what it had printed by then.
+    status: Option<std::process::ExitStatus>,
     stdout: Vec<u8>,
     stderr: Vec<u8>,
 }
@@ -166,6 +167,14 @@ pub(crate) async fn kill_process_group(
     }
 }
 
+/// Read everything into `buf`, which keeps what was read if this is dropped.
+async fn drain<R: tokio::io::AsyncRead + Unpin>(reader: Option<&mut R>, buf: &mut Vec<u8>) -> std::io::Result<()> {
+    if let Some(reader) = reader {
+        while reader.read_buf(buf).await? > 0 {}
+    }
+    Ok(())
+}
+
 /// How long a command that ran out of time gets to exit before it is killed.
 #[cfg(unix)]
 const TERMINATE_GRACE: Duration = Duration::from_millis(300);
@@ -175,7 +184,7 @@ async fn run_with_timeout(
     timeout: u64,
     cwd: Option<&str>,
     sandbox: Option<&OsSandboxConfig>,
-) -> Result<Option<TimedOutput>> {
+) -> Result<TimedOutput> {
     let mut cmd = if let Some(cfg) = sandbox {
         let cwd_path = std::path::Path::new(cwd.unwrap_or("."));
         if cfg!(windows) {
@@ -225,28 +234,13 @@ async fn run_with_timeout(
     // Drain stdout and stderr concurrently to avoid pipe-buffer deadlocks, and
     // reap `child` only after both reach EOF so `pgid` stays pinned until we
     // either finish normally or kill the process group on timeout/cancellation.
+    let (mut stdout_bytes, mut stderr_bytes) = (Vec::new(), Vec::new());
     let wait_result = tokio::time::timeout(Duration::from_secs(timeout), async {
-        let stdout_fut = async {
-            let mut buf = Vec::new();
-            if let Some(ref mut out) = stdout {
-                out.read_to_end(&mut buf).await?;
-            }
-            Ok::<_, std::io::Error>(buf)
-        };
-        let stderr_fut = async {
-            let mut buf = Vec::new();
-            if let Some(ref mut err) = stderr {
-                err.read_to_end(&mut buf).await?;
-            }
-            Ok::<_, std::io::Error>(buf)
-        };
-        let (stdout_bytes, stderr_bytes) = tokio::try_join!(stdout_fut, stderr_fut)?;
-        let status = child.wait().await?;
-        Ok::<_, std::io::Error>(TimedOutput {
-            status,
-            stdout: stdout_bytes,
-            stderr: stderr_bytes,
-        })
+        tokio::try_join!(
+            drain(stdout.as_mut(), &mut stdout_bytes),
+            drain(stderr.as_mut(), &mut stderr_bytes),
+        )?;
+        child.wait().await
     })
     .await;
 
@@ -261,9 +255,9 @@ async fn run_with_timeout(
                 #[cfg(not(unix))]
                 kill_process_group(&mut child).await;
             }
-            let output = result
+            let status = result
                 .with_context(|| format!("Failed to run command: {}", redact(command, None)))?;
-            Ok(Some(output))
+            Ok(TimedOutput { status: Some(status), stdout: stdout_bytes, stderr: stderr_bytes })
         }
         Err(_elapsed) => {
             #[cfg(unix)]
@@ -274,7 +268,7 @@ async fn run_with_timeout(
             }
             #[cfg(not(unix))]
             kill_process_group(&mut child).await;
-            Ok(None)
+            Ok(TimedOutput { status: None, stdout: stdout_bytes, stderr: stderr_bytes })
         }
     }
 }
@@ -287,7 +281,8 @@ async fn run_command(
 ) -> Result<ShellOutcome> {
     let timeout = timeout.clamp(1, MAX_TIMEOUT_SECS);
 
-    let Some(output) = run_with_timeout(command, timeout, cwd, sandbox).await? else {
+    let output = run_with_timeout(command, timeout, cwd, sandbox).await?;
+    let Some(status) = output.status else {
         return Ok(ShellOutcome::Failed(format!(
             "Command timed out after {}s and was killed: {}\n\
              (Increase the timeout, or run long-lived processes in the background.)",
@@ -297,7 +292,7 @@ async fn run_command(
 
     let stdout_str = String::from_utf8_lossy(&output.stdout).to_string();
     let stderr_str = String::from_utf8_lossy(&output.stderr).to_string();
-    let exit_code = output.status.code().unwrap_or(-1);
+    let exit_code = status.code().unwrap_or(-1);
 
     let mut combined = String::new();
     if !stdout_str.is_empty() {
@@ -363,8 +358,8 @@ pub async fn execute_user_shell(
 ) -> Result<(i32, String)> {
     let timeout = timeout.clamp(1, MAX_TIMEOUT_SECS);
     let cwd_str = cwd.to_string_lossy();
-    let Some(output) = run_with_timeout(command, timeout, Some(cwd_str.as_ref()), sandbox).await?
-    else {
+    let output = run_with_timeout(command, timeout, Some(cwd_str.as_ref()), sandbox).await?;
+    let Some(status) = output.status else {
         anyhow::bail!(
             "Command timed out after {}s and was killed: {}",
             timeout,
@@ -384,7 +379,7 @@ pub async fn execute_user_shell(
         }
         combined.push_str(&stderr_str);
     }
-    let exit_code = output.status.code().unwrap_or(-1);
+    let exit_code = status.code().unwrap_or(-1);
     Ok((exit_code, redact(&combined, explicit_key)))
 }
 
@@ -423,7 +418,7 @@ impl Tool for SmokeRunTool {
         "Smoke-run a program to catch runtime errors that compiling misses. Runs \
          the command briefly: a non-zero exit is a FAILURE (the crash output is \
          returned); exiting 0, or still running after the timeout (a GUI or server \
-         that started without crashing), is a PASS. A program that needs a \
+         that started without errors), is a PASS. A program that needs a \
          display gets a virtual one. Use after writing or editing runnable code."
     }
 
@@ -486,6 +481,14 @@ fn lacks_display(output: &str) -> bool {
     COMPLAINTS.iter().any(|complaint| output.contains(complaint))
 }
 
+/// Whether a program that is still running printed an error nobody handled. GUI
+/// toolkits and threads carry on after one, so the program need not have exited.
+fn reports_an_error(output: &str) -> bool {
+    ["Traceback (most recent call last)", "Exception in thread", "panicked at"]
+        .iter()
+        .any(|sign| output.contains(sign))
+}
+
 async fn run_smoke(
     command: &str,
     timeout: u64,
@@ -539,16 +542,7 @@ async fn launch(
     let timeout = timeout.clamp(1, MAX_TIMEOUT_SECS);
     let start = if command.contains("xvfb-run") { XVFB_RUN_START_SECS } else { 0 };
 
-    let Some(output) = run_with_timeout(command, start + timeout, cwd, sandbox).await? else {
-        // Still running when the grace period elapsed: it started without
-        // crashing. The process group was killed and the shell reaped.
-        let outcome = ShellOutcome::Ok(redact(&format!(
-            "SMOKE OK: `{} was still running after {}s with no early crash, \
-             and was then stopped.",
-            label, timeout
-        ), None));
-        return Ok(Launched { outcome, exit_code: None, lacks_display: false });
-    };
+    let output = run_with_timeout(command, start + timeout, cwd, sandbox).await?;
 
     let stdout_str = String::from_utf8_lossy(&output.stdout);
     let stderr_str = String::from_utf8_lossy(&output.stderr);
@@ -563,8 +557,25 @@ async fn launch(
         combined.push_str(&stderr_str);
     }
     let combined = redact(&combined, None);
+    let failed_inside = reports_an_error(&combined);
     let combined = truncate_or_offload("smoke_run", &combined, MAX_SHELL_OUTPUT_CHARS);
-    let exit_code = output.status.code().unwrap_or(-1);
+
+    let Some(status) = output.status else {
+        // Still running when its time was up, and stopped since. That is how a
+        // GUI or a server starts cleanly, unless it reported an error.
+        let outcome = if failed_inside {
+            ShellOutcome::Failed(redact(&format!(
+                "SMOKE FAILED: `{label} kept running but hit an error (seen within {timeout}s). Output:\n{combined}"
+            ), None))
+        } else {
+            ShellOutcome::Ok(redact(&format!(
+                "SMOKE OK: `{label} was still running after {timeout}s with no early crash, \
+                 and was then stopped.\n{combined}"
+            ), None))
+        };
+        return Ok(Launched { outcome, exit_code: None, lacks_display: false });
+    };
+    let exit_code = status.code().unwrap_or(-1);
 
     let outcome = if exit_code == 0 {
         ShellOutcome::Ok(redact(&format!("SMOKE OK: `{} exited 0.\n{}", label, combined), None))
@@ -781,6 +792,18 @@ mod tests {
             assert!(out.starts_with(verdict), "{then}: {out}");
             assert!(out.contains("virtual display") && !out.contains("no display name and no $DISPLAY environment variable\n"), "{out}");
         }
+    }
+
+    #[tokio::test]
+    async fn still_running_after_an_error_is_not_a_pass() {
+        // Tkinter reports an error in a callback and keeps the window open.
+        let broken = "echo 'Exception in Tkinter callback' >&2; echo 'Traceback (most recent call last):' >&2; \
+                      echo \"NameError: name 'dt' is not defined\" >&2; sleep 30";
+        let result = smoke_run(broken, 1, None).await.unwrap();
+        assert!(result.starts_with("SMOKE FAILED") && result.trim_end().ends_with("NameError: name 'dt' is not defined"), "got: {result}");
+
+        let result = smoke_run("echo listening on port 8080; sleep 30", 1, None).await.unwrap();
+        assert!(result.starts_with("SMOKE OK") && result.contains("\nlistening on port 8080"), "got: {result}");
     }
 
     #[cfg(unix)]
