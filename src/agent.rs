@@ -86,6 +86,9 @@ const PLAN_STEP_BUDGET_MULTIPLIER: usize = 2;
 /// is what stops a stuck model early.
 pub const DEFAULT_MAX_ITERATIONS: usize = 50;
 
+/// Longest wait for a provider to report a model's context size.
+const CONTEXT_LOOKUP_SECS: u64 = 3;
+
 /// Most messages kept in the conversation. Compaction is what bounds its size,
 /// by tokens; this only backstops it when compaction is off or keeps failing.
 const MAX_HISTORY_MESSAGES: usize = 1_000;
@@ -289,6 +292,8 @@ pub struct Agent {
     compact_threshold: usize,
     /// True when the user explicitly pinned `--compact-threshold` or `config.toml`
     compact_threshold_pinned: bool,
+    /// The hosted model's context size is unknown; ask before the next request.
+    context_size_unknown: bool,
     /// Number of most-recent messages kept verbatim during compaction
     keep_recent: usize,
     /// Read-only planning mode: destructive tools are blocked
@@ -449,6 +454,7 @@ impl Agent {
             compact_enabled: true,
             compact_threshold: 6000,
             compact_threshold_pinned: false,
+            context_size_unknown: false,
             keep_recent: 8,
             plan_mode: false,
             force_first_tool: true,
@@ -630,6 +636,40 @@ impl Agent {
     pub fn apply_default_compact_threshold(&mut self, tokens: usize) {
         if !self.compact_threshold_pinned {
             self.compact_threshold = tokens.max(1000);
+        }
+    }
+
+    /// For a hosted model without a preset: size the compaction threshold from
+    /// what the provider reports. Waits for the first request, so that commands
+    /// which never reach a model stay offline.
+    pub fn set_context_size_unknown(&mut self) {
+        self.context_size_unknown = true;
+    }
+
+    /// Best effort: without an answer the current threshold stays.
+    async fn look_up_context_size(&mut self) {
+        if !std::mem::take(&mut self.context_size_unknown) || self.compact_threshold_pinned {
+            return;
+        }
+        let config = Config { timeout: CONTEXT_LOOKUP_SECS, ..self.config.clone() };
+        let cancel = self.cancel_token.clone();
+        let listed = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return,
+            listed = crate::catalog::discover_models(&config) => listed,
+        };
+        let size = match listed {
+            Ok(models) => models.iter()
+                .find(|m| m.id.eq_ignore_ascii_case(&config.model))
+                .and_then(|m| m.context_window),
+            Err(e) => {
+                debug!("Context size lookup failed: {:#}", e);
+                None
+            }
+        };
+        if let Some(size) = size {
+            self.apply_default_compact_threshold(crate::catalog::auto_compact_threshold(size));
+            info!("{} has a {} token context; compacting at {}", config.model, size, self.compact_threshold);
         }
     }
 
@@ -847,7 +887,10 @@ impl Agent {
                     Vec::new()
                 }
             }
-            crate::Provider::Mistral | crate::Provider::Openai => Vec::new(),
+            crate::Provider::Mistral | crate::Provider::Openai => {
+                self.context_size_unknown = target.compact_threshold.is_none();
+                Vec::new()
+            }
         };
 
         self.session.model = self.config.model.clone();
@@ -1614,6 +1657,7 @@ impl Agent {
 
     /// Run one user turn and persist the session afterward.
     pub async fn run_turn(&mut self, input: &str) -> Result<String> {
+        self.look_up_context_size().await;
         self.start_receipt();
         self.refresh_verification();
         self.emit_event(AgentEvent::TurnStarted {
@@ -10266,6 +10310,53 @@ for line in sys.stdin:
         assert!(perms.contains("bash(cargo test:*)"));
         assert!(perms.contains("bash(rm -rf*)"));
         assert!(perms.contains("on (--confine)"));
+    }
+
+    #[tokio::test]
+    async fn unknown_hosted_model_gets_its_threshold_from_the_provider() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        // (what the provider says, pinned by the user, threshold afterwards)
+        let listed = |ctx: serde_json::Value| json!({ "data": [
+            { "id": "other", "max_context_length": 8_000 },
+            { "id": "brand-new", "max_context_length": ctx },
+        ]});
+        for (listing, pinned, expected) in [
+            (Some(listed(json!(64_000))), None, 16_000),
+            (Some(listed(json!(64_000))), Some(9_000), 9_000),
+            (Some(listed(serde_json::Value::Null)), None, 6_000),
+            (None, None, 6_000),
+        ] {
+            let server = MockServer::start().await;
+            let reply = match &listing {
+                Some(body) => ResponseTemplate::new(200).set_body_json(body),
+                None => ResponseTemplate::new(500),
+            };
+            // Asked once at most, and only when there is something to decide.
+            let lookups = if pinned.is_some() { 0 } else { 1 };
+            Mock::given(method("GET")).and(path("/v1/models")).respond_with(reply)
+                .expect(lookups).mount(&server).await;
+            Mock::given(method("POST"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "choices": [{ "message": { "role": "assistant", "content": "hi" } }]
+                })))
+                .mount(&server).await;
+
+            let mut agent = scripted_agent(fresh_temp_dir("hosted-ctx"), vec![]);
+            agent.set_stream(false);
+            if let Some(tokens) = pinned {
+                agent.set_compact_threshold(tokens);
+            }
+            let url = format!("{}/v1/chat/completions", server.uri());
+            let target =
+                crate::catalog::resolve_model_target("brand-new", crate::Provider::Openai, Some(&url)).unwrap();
+            agent.switch_model(target, std::path::Path::new("."), Some("test-key")).await.unwrap();
+            for _ in 0..2 {
+                agent.run_turn("hello").await.unwrap();
+            }
+            assert_eq!(agent.compact_threshold(), expected, "{listing:?} {pinned:?}");
+        }
     }
 
     #[tokio::test]

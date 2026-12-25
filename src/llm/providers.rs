@@ -4,7 +4,8 @@ use futures_util::StreamExt;
 use log::{debug, error, warn};
 use reqwest::Client;
 use serde_json::{json, Value};
-use std::sync::Arc;
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::time::sleep;
 
@@ -1137,6 +1138,89 @@ impl LLMProvider for LlamacppProvider {
     }
 }
 
+/// Leaves the temperature out of requests to models that refuse to have it set.
+/// Hosted reasoning models often fix it and answer HTTP 400 to anything else, so
+/// such a refusal is retried without one and remembered for that model.
+struct OptionalTemperature<P> {
+    inner: P,
+    refused_by: Mutex<HashSet<String>>,
+}
+
+impl<P: LLMProvider> OptionalTemperature<P> {
+    fn new(inner: P) -> Self {
+        Self { inner, refused_by: Mutex::new(HashSet::new()) }
+    }
+
+    fn prepare(&self, mut request: LLMRequest) -> LLMRequest {
+        if crate::catalog::has_fixed_temperature(&request.model)
+            || self.refused_by.lock().unwrap().contains(&request.model)
+        {
+            request.temperature = None;
+        }
+        request
+    }
+
+    /// The request to send instead, if `error` is a refusal of its temperature.
+    fn without_temperature(&self, mut request: LLMRequest, error: &anyhow::Error) -> Option<LLMRequest> {
+        let refused = matches!(
+            error.downcast_ref::<ProviderFailure>(),
+            Some(ProviderFailure::Http { status, message, .. })
+                if matches!(status.as_u16(), 400 | 422) && message.to_ascii_lowercase().contains("temperature")
+        );
+        let temperature = request.temperature.take()?;
+        refused.then(|| {
+            warn!("{} refused temperature {}; trying again without one", request.model, temperature);
+            request
+        })
+    }
+
+    /// Only a retry that worked shows that the temperature was the problem.
+    fn remember_if_ok(&self, model: String, result: Result<LLMResponse>) -> Result<LLMResponse> {
+        if result.is_ok() {
+            self.refused_by.lock().unwrap().insert(model);
+        }
+        result
+    }
+}
+
+#[async_trait]
+impl<P: LLMProvider> LLMProvider for OptionalTemperature<P> {
+    async fn chat(&self, request: LLMRequest) -> Result<LLMResponse> {
+        let request = self.prepare(request);
+        let error = match self.inner.chat(request.clone()).await {
+            Ok(response) => return Ok(response),
+            Err(error) => error,
+        };
+        let Some(retry) = self.without_temperature(request, &error) else { return Err(error) };
+        let model = retry.model.clone();
+        self.remember_if_ok(model, self.inner.chat(retry).await)
+    }
+
+    /// A refusal comes before the stream starts, so nothing has reached `sink`.
+    async fn chat_stream(
+        &self,
+        request: LLMRequest,
+        sink: &mut (dyn TokenSink + Send),
+    ) -> Result<LLMResponse> {
+        let request = self.prepare(request);
+        let error = match self.inner.chat_stream(request.clone(), &mut *sink).await {
+            Ok(response) => return Ok(response),
+            Err(error) => error,
+        };
+        let Some(retry) = self.without_temperature(request, &error) else { return Err(error) };
+        let model = retry.model.clone();
+        self.remember_if_ok(model, self.inner.chat_stream(retry, sink).await)
+    }
+
+    fn name(&self) -> &str {
+        self.inner.name()
+    }
+
+    async fn is_available(&self) -> bool {
+        self.inner.is_available().await
+    }
+}
+
 /// Create a provider based on configuration
 pub async fn create_provider(config: &Config) -> Result<Arc<dyn LLMProvider>> {
     // Bound only connection setup globally; per-request timeouts cap the
@@ -1152,14 +1236,14 @@ pub async fn create_provider(config: &Config) -> Result<Arc<dyn LLMProvider>> {
                 client: client.clone(),
                 config: config.clone(),
             };
-            Arc::new(p) as Arc<dyn LLMProvider>
+            Arc::new(OptionalTemperature::new(p)) as Arc<dyn LLMProvider>
         }
         Provider::Openai => {
             let p = OpenAIProvider {
                 client: client.clone(),
                 config: config.clone(),
             };
-            Arc::new(p) as Arc<dyn LLMProvider>
+            Arc::new(OptionalTemperature::new(p)) as Arc<dyn LLMProvider>
         }
         Provider::Ollama => {
             let p = OllamaProvider {
@@ -1598,9 +1682,11 @@ fn build_openai_payload(request: &LLMRequest, stream: bool, force_token: &str) -
         "model": request.model,
         "messages": messages_to_openai_json(&request.messages),
         "max_tokens": request.max_tokens,
-        "temperature": request.temperature,
         "stream": stream,
     });
+    if let Some(temperature) = request.temperature {
+        payload["temperature"] = json!(temperature);
+    }
     if !request.tools.is_empty() {
         payload["tools"] = tools_to_openai_json(&request.tools, request.strict_tools);
         payload["tool_choice"] = match &request.tool_choice {
@@ -1647,12 +1733,14 @@ fn build_ollama_payload(request: &LLMRequest, config: &Config, stream: bool) -> 
         "model": request.model,
         "messages": messages_to_ollama_json(&request.messages),
         "options": {
-            "temperature": request.temperature,
             "num_predict": request.max_tokens,
             "num_ctx": num_ctx
         },
         "stream": stream
     });
+    if let Some(temperature) = request.temperature {
+        payload["options"]["temperature"] = json!(temperature);
+    }
 
     if !request.tools.is_empty() {
         match &request.tool_choice {
@@ -4498,5 +4586,121 @@ mod tests {
         assert!(
             crate::llm::estimate_tokens(&with_r) >= crate::llm::estimate_tokens(&without_r) + 90
         );
+    }
+
+    /// Models that insist on their own temperature.
+    mod fixed_temperature {
+        use super::*;
+        use crate::config::Config;
+        use crate::llm::BufferSink;
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, Request, ResponseTemplate};
+
+        fn sets_temperature(request: &Request) -> bool {
+            serde_json::from_slice::<Value>(&request.body).unwrap().get("temperature").is_some()
+        }
+
+        /// A server whose model answers 400 whenever a request sets a temperature.
+        async fn strict_server(refusal: Value) -> MockServer {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(sets_temperature)
+                .respond_with(ResponseTemplate::new(400).set_body_json(refusal))
+                .mount(&server)
+                .await;
+            Mock::given(method("POST"))
+                .respond_with(|request: &Request| {
+                    let body: Value = serde_json::from_slice(&request.body).unwrap();
+                    if body["stream"] == true {
+                        return ResponseTemplate::new(200).set_body_string(
+                            "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\ndata: [DONE]\n\n",
+                        );
+                    }
+                    ResponseTemplate::new(200).set_body_json(json!({
+                        "choices": [{ "message": { "role": "assistant", "content": "hi" } }]
+                    }))
+                })
+                .mount(&server)
+                .await;
+            server
+        }
+
+        fn mistral_refusal() -> Value {
+            json!({ "object": "error", "code": "3051", "message":
+                "temperature is controlled by reasoning_effort for this model; omit it or use 1.0." })
+        }
+
+        async fn provider_for(server: &MockServer, provider: Provider) -> Arc<dyn LLMProvider> {
+            let config = Config {
+                provider,
+                api_url: Some(format!("{}/v1/chat/completions", server.uri())),
+                api_key: Some("test-key".to_string()),
+                ..Config::default()
+            };
+            create_provider(&config).await.unwrap()
+        }
+
+        fn request(model: &str) -> LLMRequest {
+            crate::llm::RequestBuilder::new()
+                .with_model(model)
+                .with_temperature(0.2)
+                .add_user_message("hello")
+                .build()
+        }
+
+        /// Whether each request the server saw set a temperature.
+        async fn attempts(server: &MockServer) -> Vec<bool> {
+            server.received_requests().await.unwrap().iter().map(sets_temperature).collect()
+        }
+
+        #[tokio::test]
+        async fn refused_temperature_is_dropped_and_remembered() {
+            let openai_refusal = json!({ "error": { "message":
+                "Unsupported value: 'temperature' does not support 0.2 with this model." } });
+            for (provider, refusal) in
+                [(Provider::Mistral, mistral_refusal()), (Provider::Openai, openai_refusal)]
+            {
+                let server = strict_server(refusal).await;
+                let llm = provider_for(&server, provider).await;
+                assert_eq!(llm.chat(request("new-model")).await.unwrap().content, "hi");
+                assert_eq!(attempts(&server).await, [true, false]);
+                // The second request already knows, streamed or not.
+                llm.chat(request("new-model")).await.unwrap();
+                llm.chat_stream(request("new-model"), &mut BufferSink::default()).await.unwrap();
+                assert_eq!(attempts(&server).await, [true, false, false, false]);
+                // Another model may well accept one.
+                llm.chat(request("other-model")).await.unwrap();
+                assert_eq!(attempts(&server).await[4..], [true, false]);
+            }
+        }
+
+        #[tokio::test]
+        async fn refused_temperature_is_dropped_when_streaming() {
+            let server = strict_server(mistral_refusal()).await;
+            let llm = provider_for(&server, Provider::Mistral).await;
+            let mut sink = BufferSink::default();
+            let response = llm.chat_stream(request("new-model"), &mut sink).await.unwrap();
+            assert_eq!(response.content, "hi");
+            assert_eq!(attempts(&server).await, [true, false]);
+        }
+
+        #[tokio::test]
+        async fn mistral_5_nano_is_never_sent_a_temperature() {
+            let server = strict_server(mistral_refusal()).await;
+            let llm = provider_for(&server, Provider::Mistral).await;
+            for model in ["mistral-5-nano", "mistral-5-0-nano"] {
+                llm.chat(request(model)).await.unwrap();
+            }
+            assert_eq!(attempts(&server).await, [false, false]);
+        }
+
+        #[tokio::test]
+        async fn other_bad_requests_are_not_repeated() {
+            let server = strict_server(json!({ "message": "max_tokens is too large" })).await;
+            let llm = provider_for(&server, Provider::Mistral).await;
+            let error = llm.chat(request("new-model")).await.unwrap_err().to_string();
+            assert!(error.contains("max_tokens is too large"), "{error}");
+            assert_eq!(attempts(&server).await, [true]);
+        }
     }
 }

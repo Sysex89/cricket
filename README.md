@@ -181,7 +181,8 @@ Options:
   -a, --api-key <API_KEY>           API key for the provider (overrides env & auth.json)
       --api-url <API_URL>           Override the provider endpoint [env: LLM_API_URL]
       --max-tokens <N>              Max tokens in a response [default: 4096]
-      --temperature <T>             Sampling temperature [default: 0.2]
+      --temperature <T>             Sampling temperature [default: 0.2]; left out for models
+                                    that only accept their own
       --timeout <SECS>              Timeout for LLM API requests in seconds [default: 30]
       --max-iterations <N>          Max model<->tool round trips per turn [default: 50]
   -y, --yes                         Auto-approve destructive tool calls
@@ -197,7 +198,8 @@ Options:
       --no-save                     Do not auto-save the session
       --no-compact                  Disable automatic conversation compaction
       --compact-threshold <TOKENS>  Context-token threshold for compaction (Stage 1 masking
-                                    triggers at 75%; default: 6000)
+                                    triggers at 75%; default: based on the model's
+                                    context size, or 6000 if unknown)
       --no-force-first-tool         Don't force a tool call on the first turn
       --confine                     Restrict all tool file access to the -p directory
       --sandbox                     Run shell, smoke_run, and git inside a Linux bubblewrap
@@ -389,13 +391,14 @@ and diagnostics.
 - **Two-stage compaction & scratch spill**: Oversized tool outputs spill their
   full redacted contents to `<root>/.cricket/scratch/<session_id>/` (up to 20
   files / 10 MiB, cleaned up on session reset/resume) with inline `read_file`
-  pointers. When context reaches 75% of `--compact-threshold` (default 6,000
-  tokens), Stage 1 masks older bulky tool outputs in place; at 100%, Stage 2
+  pointers. When context reaches 75% of `--compact-threshold`, Stage 1 masks older bulky tool outputs in place; at 100%, Stage 2
   summarizes older history with `--light-model` while keeping the initial user
   task, the current request and the recent tail verbatim. Each masking pass makes
   the provider re-process part of the prompt instead of reading it from its cache,
   so Stage 1 waits until it can free a quarter of the threshold, unless Stage 2 is
-  about to run.
+  about to run. The default threshold comes from the model's preset. For other
+  hosted models it is a quarter of the context size listed at `/v1/models`, between
+  4,000 and 32,000 tokens, or 6,000 if none is listed.
 - **KV-cache audit**: Run `/cache` in the REPL (or inspect `cache_busts` and
   `cached_tokens` in receipts / `CRICKET_OBS`) to monitor `(system_prompt, tools)`
   prefix stability and provider cache hit rates.

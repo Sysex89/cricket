@@ -130,6 +130,21 @@ pub fn auto_compact_threshold(context_window: usize) -> usize {
     scaled.clamp(4_000, 32_000)
 }
 
+/// The name a model has in [`PRESETS`]. Mistral serves its 5 models under two.
+fn preset_id(id: &str) -> &str {
+    match id {
+        "mistral-5-0-nano" => "mistral-5-nano",
+        "mistral-5-0-flash" => "mistral-5-flash",
+        _ => id,
+    }
+}
+
+/// Whether a model answers only at its own temperature, making any other an
+/// error. Models missing here are found out on their first request.
+pub fn has_fixed_temperature(model: &str) -> bool {
+    preset_id(model) == "mistral-5-nano"
+}
+
 /// Curated catalog of recommended small and coding models across Mistral,
 /// OpenRouter, Ollama, and `llama.cpp`.
 pub const PRESETS: &[ModelPreset] = &[
@@ -211,6 +226,32 @@ pub const PRESETS: &[ModelPreset] = &[
         supports_reasoning: false,
         recommended_light_model: None,
         notes: "Smallest Mistral model with tool calling (default light model)",
+    },
+    ModelPreset {
+        id: "mistral-5-nano",
+        label: "Mistral 5 Nano",
+        provider: CatalogProvider::Mistral,
+        context_window: 1_048_576,
+        compact_threshold: 32_000,
+        num_ctx: None,
+        supports_tools: true,
+        supports_strict_tools: false,
+        supports_reasoning: true,
+        recommended_light_model: Some("ministral-3b-2512"),
+        notes: "Cheap open-weights model with 1M context",
+    },
+    ModelPreset {
+        id: "mistral-5-flash",
+        label: "Mistral 5 Flash",
+        provider: CatalogProvider::Mistral,
+        context_window: 1_048_576,
+        compact_threshold: 32_000,
+        num_ctx: None,
+        supports_tools: true,
+        supports_strict_tools: false,
+        supports_reasoning: false,
+        recommended_light_model: Some("ministral-3b-2512"),
+        notes: "Larger sibling of Mistral 5 Nano with 1M context",
     },
     // --- OpenRouter ---
     ModelPreset {
@@ -410,7 +451,7 @@ pub fn find_preset(spec: &str) -> Option<&'static ModelPreset> {
     }
     PRESETS
         .iter()
-        .find(|p| p.id.eq_ignore_ascii_case(trimmed))
+        .find(|p| p.id.eq_ignore_ascii_case(preset_id(trimmed)))
 }
 
 /// Look up a preset for a specific provider.
@@ -421,7 +462,7 @@ pub fn find_preset_for_provider(
     let trimmed = id.trim();
     PRESETS
         .iter()
-        .find(|p| p.provider == provider && p.id.eq_ignore_ascii_case(trimmed))
+        .find(|p| p.provider == provider && p.id.eq_ignore_ascii_case(preset_id(trimmed)))
 }
 
 /// Return all curated presets for a given provider family.
@@ -826,6 +867,19 @@ mod tests {
                     preset.id
                 );
             }
+        }
+    }
+
+    #[test]
+    fn mistral_5_models_have_presets_under_both_of_their_names() {
+        for id in ["mistral-5-nano", "mistral-5-0-nano", "mistral-5-flash", "mistral-5-0-flash"] {
+            let preset = find_preset_for_provider(CatalogProvider::Mistral, id)
+                .unwrap_or_else(|| panic!("no preset for {id}"));
+            assert_eq!(preset.context_window, 1_048_576);
+            assert_eq!(preset.compact_threshold, auto_compact_threshold(preset.context_window));
+            let target = resolve_model_target(id, Provider::Mistral, None).unwrap();
+            assert_eq!(target.model, preset.id);
+            assert_eq!(target.compact_threshold, Some(32_000));
         }
     }
 

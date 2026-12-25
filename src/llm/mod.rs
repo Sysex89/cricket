@@ -193,7 +193,8 @@ pub struct LLMRequest {
     pub messages: Vec<Message>,
     pub model: String,
     pub max_tokens: usize,
-    pub temperature: f32,
+    /// `None` leaves it out of the request: some models only accept their own.
+    pub temperature: Option<f32>,
     pub stream: bool,
     /// Tools advertised to the model (empty = no tool calling)
     pub tools: Vec<ToolSpec>,
@@ -211,7 +212,7 @@ impl Default for LLMRequest {
             messages: Vec::new(),
             model: "mistral-small-latest".to_string(),
             max_tokens: 4096,
-            temperature: 0.7,
+            temperature: Some(0.7),
             stream: false,
             tools: Vec::new(),
             tool_choice: ToolChoice::Auto,
@@ -406,7 +407,7 @@ impl RequestBuilder {
     }
 
     pub fn with_temperature(mut self, temperature: f32) -> Self {
-        self.request.temperature = temperature;
+        self.request.temperature = Some(temperature);
         self
     }
 

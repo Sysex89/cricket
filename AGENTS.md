@@ -59,7 +59,8 @@ only — `src/main.rs` is the entrypoint. Rust 1.89+ is required.
   `Message.reasoning` and `ToolChoice::Tool`), and providers (`providers.rs`:
   Mistral, OpenAI-compatible, Ollama with explicit `options.num_ctx`, and
   `Provider::Llamacpp` with `"cache_prompt": true` + `--jinja` detection) with
-  typed retries (`Retry-After`, jitter, deadline, pre-stream retries),
+  typed retries (`Retry-After`, jitter, deadline, pre-stream retries, and once
+  without `temperature` when a model refuses it),
   `--strict-tools`, `--prompt-cache-key`, and streaming text-fallback tool
   parsing. `router.rs` — main vs. light model routing (`ministral-3b-2512` on
   Mistral).

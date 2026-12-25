@@ -161,7 +161,7 @@ struct Args {
     no_compact: bool,
 
     /// Context-token threshold that triggers automatic compaction
-    /// (Stage 1 observation masking triggers at 75% of this value; default: 6000)
+    /// (Stage 1 observation masking triggers at 75% of this value; default: based on the model's context size, or 6000 if unknown)
     #[arg(long, value_name = "TOKENS")]
     compact_threshold: Option<usize>,
 
@@ -568,6 +568,11 @@ async fn main() -> Result<()> {
         agent.set_compact_threshold(tokens);
     } else if let Some(tokens) = effective.default_compact_threshold {
         agent.apply_default_compact_threshold(tokens);
+    } else if matches!(config.provider, Provider::Mistral | Provider::Openai) {
+        agent.set_context_size_unknown();
+    }
+    if args.temperature.is_some_and(|t| t != 1.0) && catalog::has_fixed_temperature(&config.model) {
+        warn!("{} sets its own temperature; ignoring --temperature", config.model);
     }
     agent.set_plan_mode(args.plan);
     agent.set_force_first_tool(!args.no_force_first_tool);
