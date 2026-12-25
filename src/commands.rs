@@ -50,8 +50,8 @@ pub const COMMAND_SPECS: &[CommandSpec] = &[
     CommandSpec {
         name: "/local",
         aliases: &[],
-        usage: "/local [status|ollama|llamacpp]",
-        summary: "Probe local Ollama and llama.cpp servers",
+        usage: "/local [status|ollama|llamacpp|tailscale|add <url>|use <name>|remove <name>]",
+        summary: "Probe local & saved GPU endpoints, add remote GPUs, or discover Tailscale peers",
     },
     CommandSpec {
         name: "/setup",
@@ -174,7 +174,7 @@ pub enum AuthAction {
 }
 
 /// Sub-action for `/local` and `cricket local`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LocalTarget {
     /// Bare `/local` or `cricket local`: concurrent probe + interactive wizard on TTY.
     Wizard,
@@ -182,6 +182,17 @@ pub enum LocalTarget {
     Status,
     Ollama,
     Llamacpp,
+    /// List online Tailscale peers via `tailscale status --json`.
+    Tailscale,
+    /// Probe a remote GPU host/URL and save as `[endpoints.<name>]` in `config.toml`.
+    Add {
+        host: String,
+        name: Option<String>,
+    },
+    /// Switch directly to a saved `[endpoints.<name>]` profile.
+    Use(String),
+    /// Remove a saved `[endpoints.<name>]` profile (and its stored bearer token).
+    Remove(String),
 }
 
 /// Sub-action for `/plan`.
@@ -444,16 +455,68 @@ fn parse_auth_args(raw_args: &str) -> ReplInput {
 }
 
 fn parse_local_args(raw_args: &str) -> ReplInput {
-    match raw_args.to_ascii_lowercase().as_str() {
-        "" => ReplInput::Command(SlashCommand::Local(LocalTarget::Wizard)),
-        "status" => ReplInput::Command(SlashCommand::Local(LocalTarget::Status)),
-        "ollama" => ReplInput::Command(SlashCommand::Local(LocalTarget::Ollama)),
-        "llamacpp" | "llama.cpp" | "llama-cpp" | "llama-server" => {
+    let trimmed = raw_args.trim();
+    if trimmed.is_empty() {
+        return ReplInput::Command(SlashCommand::Local(LocalTarget::Wizard));
+    }
+    let parts: Vec<&str> = trimmed.split_whitespace().collect();
+    match parts[0].to_ascii_lowercase().as_str() {
+        "status" if parts.len() == 1 => {
+            ReplInput::Command(SlashCommand::Local(LocalTarget::Status))
+        }
+        "ollama" if parts.len() == 1 => {
+            ReplInput::Command(SlashCommand::Local(LocalTarget::Ollama))
+        }
+        "llamacpp" | "llama.cpp" | "llama-cpp" | "llama-server" if parts.len() == 1 => {
             ReplInput::Command(SlashCommand::Local(LocalTarget::Llamacpp))
+        }
+        "tailscale" | "--tailscale" if parts.len() == 1 => {
+            ReplInput::Command(SlashCommand::Local(LocalTarget::Tailscale))
+        }
+        "add" | "connect" => {
+            if parts.len() == 2 {
+                ReplInput::Command(SlashCommand::Local(LocalTarget::Add {
+                    host: parts[1].to_string(),
+                    name: None,
+                }))
+            } else if parts.len() == 3 {
+                ReplInput::Command(SlashCommand::Local(LocalTarget::Add {
+                    host: parts[1].to_string(),
+                    name: Some(parts[2].to_string()),
+                }))
+            } else {
+                ReplInput::InvalidUsage {
+                    command: "/local",
+                    message: "Usage: /local add <host-or-url> [<name>]".to_string(),
+                }
+            }
+        }
+        "use" => {
+            if parts.len() == 2 {
+                ReplInput::Command(SlashCommand::Local(LocalTarget::Use(parts[1].to_string())))
+            } else {
+                ReplInput::InvalidUsage {
+                    command: "/local",
+                    message: "Usage: /local use <endpoint-name>".to_string(),
+                }
+            }
+        }
+        "remove" | "rm" | "delete" => {
+            if parts.len() == 2 {
+                ReplInput::Command(SlashCommand::Local(LocalTarget::Remove(
+                    parts[1].to_string(),
+                )))
+            } else {
+                ReplInput::InvalidUsage {
+                    command: "/local",
+                    message: "Usage: /local remove <endpoint-name>".to_string(),
+                }
+            }
         }
         _ => ReplInput::InvalidUsage {
             command: "/local",
-            message: "Usage: /local [status|ollama|llamacpp]".to_string(),
+            message: "Usage: /local [status|ollama|llamacpp|tailscale|add <url> [<name>]|use <name>|remove <name>]"
+                .to_string(),
         },
     }
 }
@@ -837,17 +900,19 @@ where
     out
 }
 
-/// Result of probing local Ollama and/or `llama-server` runtimes for
-/// `cricket local` or `/local`.
+/// Result of probing local Ollama, `llama-server`, and saved `[endpoints.*]`
+/// runtimes for `cricket local` or `/local`.
 pub struct LocalProbeOutcome {
     pub report: String,
     pub ollama: Option<local::OllamaProbe>,
     pub llamacpp: Option<local::LlamacppProbe>,
+    pub endpoints: Vec<crate::endpoints::SavedEndpointProbe>,
 }
 
-/// Probe local Ollama and/or `llama-server` instances (for `cricket local` and `/local`).
+/// Probe local Ollama, `llama-server`, and saved `[endpoints.*]` instances
+/// concurrently (for `cricket local` and `/local`).
 pub async fn probe_local_target(
-    target: LocalTarget,
+    target: &LocalTarget,
     ollama_base: &str,
     llamacpp_base: &str,
     requested_num_ctx: usize,
@@ -860,6 +925,7 @@ pub async fn probe_local_target(
                 report,
                 ollama: Some(ollama),
                 llamacpp: None,
+                endpoints: Vec::new(),
             }
         }
         LocalTarget::Llamacpp => {
@@ -869,15 +935,55 @@ pub async fn probe_local_target(
                 report,
                 ollama: None,
                 llamacpp: Some(llamacpp),
+                endpoints: Vec::new(),
             }
         }
+        LocalTarget::Tailscale => match crate::endpoints::discover_tailscale_peers().await {
+            Ok(peers) => LocalProbeOutcome {
+                report: crate::endpoints::format_tailscale_peers(&peers),
+                ollama: None,
+                llamacpp: None,
+                endpoints: Vec::new(),
+            },
+            Err(e) => LocalProbeOutcome {
+                report: format!("Tailscale peer discovery unavailable: {e}"),
+                ollama: None,
+                llamacpp: None,
+                endpoints: Vec::new(),
+            },
+        },
         LocalTarget::Wizard | LocalTarget::Status => {
-            let discovery = local::probe_all_local(ollama_base, llamacpp_base).await;
-            let report = local::format_local_status(&discovery, requested_num_ctx);
+            let saved_endpoints = config::load_user_config()
+                .map(|c| c.endpoints)
+                .unwrap_or_default();
+            let home = crate::session::cricket_home();
+            let (discovery, endpoint_probes) = tokio::join!(
+                local::probe_all_local(ollama_base, llamacpp_base),
+                crate::endpoints::probe_saved_endpoints(
+                    &saved_endpoints,
+                    &home,
+                    crate::endpoints::DEFAULT_PROBE_TIMEOUT_SECS,
+                )
+            );
+            let mut report = local::format_local_status(&discovery, requested_num_ctx);
+            let ep_section = crate::endpoints::format_saved_endpoints_status(&endpoint_probes);
+            if !ep_section.is_empty() {
+                report.push_str("\n\n");
+                report.push_str(&ep_section);
+            }
             LocalProbeOutcome {
                 report,
                 ollama: Some(discovery.ollama),
                 llamacpp: Some(discovery.llamacpp),
+                endpoints: endpoint_probes,
+            }
+        }
+        LocalTarget::Add { .. } | LocalTarget::Use(_) | LocalTarget::Remove(_) => {
+            LocalProbeOutcome {
+                report: String::new(),
+                ollama: None,
+                llamacpp: None,
+                endpoints: Vec::new(),
             }
         }
     }
@@ -1115,6 +1221,34 @@ mod tests {
         assert_eq!(
             parse_repl_input("/local llamacpp"),
             ReplInput::Command(SlashCommand::Local(LocalTarget::Llamacpp))
+        );
+        assert_eq!(
+            parse_repl_input("/local tailscale"),
+            ReplInput::Command(SlashCommand::Local(LocalTarget::Tailscale))
+        );
+        assert_eq!(
+            parse_repl_input("/local add https://winpc-ts.tailnet.ts.net"),
+            ReplInput::Command(SlashCommand::Local(LocalTarget::Add {
+                host: "https://winpc-ts.tailnet.ts.net".to_string(),
+                name: None,
+            }))
+        );
+        assert_eq!(
+            parse_repl_input("/local add winpc-ts home-gpu"),
+            ReplInput::Command(SlashCommand::Local(LocalTarget::Add {
+                host: "winpc-ts".to_string(),
+                name: Some("home-gpu".to_string()),
+            }))
+        );
+        assert_eq!(
+            parse_repl_input("/local use home-gpu"),
+            ReplInput::Command(SlashCommand::Local(LocalTarget::Use("home-gpu".to_string())))
+        );
+        assert_eq!(
+            parse_repl_input("/local remove home-gpu"),
+            ReplInput::Command(SlashCommand::Local(LocalTarget::Remove(
+                "home-gpu".to_string()
+            )))
         );
         assert_eq!(
             parse_repl_input("/setup"),

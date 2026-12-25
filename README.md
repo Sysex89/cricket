@@ -167,11 +167,12 @@ Usage: cricket [OPTIONS] [COMMAND]
 Commands:
   auth    Manage provider authentication and inspect key resolution
           (auth login [<provider>] [--no-browser] | auth status | auth logout <provider>)
-  local   Probe local Ollama and llama.cpp (llama-server) runtimes
-          (local [status | ollama | llamacpp])
+  local   Probe local Ollama, llama.cpp, and saved remote GPU endpoints
+          (local [status | ollama | llamacpp | tailscale | add <url> | remove <name>] | --tailscale)
 
 Options:
   -p, --path <DIRECTORY>            Codebase directory (default: current directory)
+  -e, --endpoint <NAME>             Connect to a saved `[endpoints.<name>]` profile [env: CRICKET_ENDPOINT]
       --provider <PROVIDER>         LLM provider [default: mistral]
                                     [possible values: mistral, openai, ollama, llamacpp]
       --model <MODEL>               Model to use [default: mistral-small-latest]
@@ -244,7 +245,24 @@ permissions; symlinks are rejected). Precedence is strictly:
 provider = "mistral"          # mistral | openai | openrouter | ollama | llamacpp
 model = "devstral-small-latest"
 compact_threshold = 24000
+
+[endpoints.home-gpu]
+url = "https://winpc-ts.tailnet.ts.net"
+provider = "llamacpp"         # llamacpp | ollama | openai (vLLM, SGLang, llama-swap, Aperture)
+model = "qwen3-coder-30b"
+num_ctx = 32768
+
+[endpoints.lab-ssh]
+provider = "llamacpp"
+ssh = "alice@lab-gpu"
+remote_port = 8080
 ```
+
+Add remote GPUs automatically with `cricket local add <host-or-url>` (or
+`/local add <host-or-url>`), discover online Tailscale peers with
+`cricket local --tailscale`, and connect with `cricket -e home-gpu` or
+`/local use home-gpu`. Optional bearer tokens are stored in `~/.cricket/auth.json`
+under `endpoint.<name>`.
 
 ### Environment Variables
 
@@ -315,7 +333,7 @@ cancel cleanly, or `Ctrl-D` to exit.
 | `/about` | Show the Orbitron `"Cricket L I"` banner, version, and active environment |
 | `/model [list\|discover\|<id>]` | Inspect, list curated presets, discover live models, or hot-swap mid-session |
 | `/auth [status\|login\|logout]` | Inspect or manage provider authentication |
-| `/local [status\|ollama\|llamacpp]` | Probe local Ollama and `llama-server` instances |
+| `/local [status\|ollama\|llamacpp\|tailscale\|add\|use\|remove]` | Probe local & saved GPU endpoints, add/remove remote GPUs, or discover Tailscale peers |
 | `/setup [save]` | Inspect active configuration or persist defaults to `config.toml` (`0o600`) |
 | `/plan [on\|off\|status]` | Enter/leave read-only plan mode (offers execution after producing a plan) |
 | `/tools` | List available tools |
@@ -509,7 +527,8 @@ cricket/
     ├── banner.rs             # Orbitron "Cricket L I" quadrant, Kitty RGBA & SVG renderer
     ├── catalog.rs            # Curated model presets & live /v1/models + /api/tags discovery
     ├── commands.rs           # Strict '/' command router, suggestions & '!' shell parser
-    ├── config.rs             # Config, config.toml loader/saver, system prompt & scoped instructions
+    ├── config.rs             # Config, config.toml loader/saver, [endpoints.*], system prompt
+    ├── endpoints.rs          # Self-hosted/remote GPU auto-probing, Tailscale peers & SSH tunnels
     ├── cache_audit.rs        # KV-cache prefix stability & hit-rate auditor
     ├── git_undo.rs           # Off-index GIT_INDEX_FILE + git write-tree /undo snapshots
     ├── hooks.rs              # Global pre_tool_use / post_tool_use hook runner

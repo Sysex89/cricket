@@ -883,7 +883,8 @@ pub fn format_local_status(discovery: &LocalDiscovery, requested_num_ctx: usize)
 // Interactive discovery wizard & persistence
 // ---------------------------------------------------------------------------
 
-/// One selectable local server/model entry built from live probe results.
+/// One selectable local or self-hosted remote server/model entry built from
+/// live probe results.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LocalChoice {
     pub provider: Provider,
@@ -895,6 +896,8 @@ pub struct LocalChoice {
     pub supports_tools: Option<bool>,
     pub warnings: Vec<String>,
     pub summary_line: String,
+    /// Optional saved endpoint name (`[endpoints.<name>]`) for remote/SSH GPUs.
+    pub endpoint_name: Option<String>,
 }
 
 /// Completed interactive local wizard selection.
@@ -951,6 +954,7 @@ pub fn build_local_choices(
                     supports_tools: m.supports_tools,
                     warnings,
                     summary_line,
+                    endpoint_name: None,
                 });
             }
         }
@@ -994,6 +998,7 @@ pub fn build_local_choices(
                     supports_tools: lc.supports_tools,
                     warnings: lc.warnings.clone(),
                     summary_line,
+                    endpoint_name: None,
                 });
             }
         }
@@ -1015,6 +1020,7 @@ pub fn choice_to_model_target(choice: &LocalChoice) -> ModelTarget {
         compact_threshold: Some(choice.compact_threshold),
         num_ctx: Some(choice.num_ctx),
         preset,
+        endpoint_name: choice.endpoint_name.clone(),
     }
 }
 

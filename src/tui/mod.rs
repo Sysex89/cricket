@@ -241,6 +241,12 @@ enum BgTaskOutcome {
         outcome: commands::LocalProbeOutcome,
         requested_num_ctx: usize,
     },
+    EndpointAddFinished {
+        agent: Agent,
+        host: String,
+        name: Option<String>,
+        probe: Result<crate::endpoints::RemoteProbe>,
+    },
 }
 
 /// Run the full-screen `ratatui` TUI interactive session.
@@ -391,6 +397,22 @@ pub async fn run_tui(
                             bg_task = Some(tokio::spawn(async move {
                                 let res = owned
                                     .switch_model(target, &root_buf, key_owned.as_deref())
+                                    .await;
+                                BgTaskOutcome::ModelSwitchFinished {
+                                    agent: owned,
+                                    result: res,
+                                }
+                            }));
+                        }
+                    }
+                    TuiAction::SelectEndpoint(name) => {
+                        if let Some(mut owned) = agent_slot.take() {
+                            let root_buf = original_root.to_path_buf();
+                            let key_owned = explicit_api_key.map(str::to_string);
+                            app.busy = true;
+                            bg_task = Some(tokio::spawn(async move {
+                                let res = owned
+                                    .switch_to_endpoint(&name, &root_buf, key_owned.as_deref())
                                     .await;
                                 BgTaskOutcome::ModelSwitchFinished {
                                     agent: owned,
@@ -718,15 +740,113 @@ pub async fn run_tui(
                     })) => {
                         app.busy = false;
                         app.push_notice(NoticeKind::Info, outcome.report);
-                        if target != LocalTarget::Status {
-                            let choices = local::build_local_choices(
+                        if !matches!(target, LocalTarget::Status | LocalTarget::Tailscale) {
+                            let mut choices = local::build_local_choices(
                                 outcome.ollama.as_ref(),
                                 outcome.llamacpp.as_ref(),
                                 requested_num_ctx,
                             );
+                            choices.extend(crate::endpoints::build_endpoint_choices(
+                                &outcome.endpoints,
+                                requested_num_ctx,
+                            ));
                             if !choices.is_empty() {
                                 app.open_local_picker(choices);
                             }
+                        }
+                        agent_slot = Some(agent);
+                    }
+                    Some(Ok(BgTaskOutcome::EndpointAddFinished {
+                        agent,
+                        host,
+                        name,
+                        probe,
+                    })) => {
+                        app.busy = false;
+                        match probe {
+                            Ok(mut p) => {
+                                let mut bearer_token: Option<String> = None;
+                                if p.auth_required {
+                                    reader.stop_and_join();
+                                    let _ = guard.suspend();
+                                    println!(
+                                        "Endpoint {} returned HTTP 401/403 (bearer token required).",
+                                        config::redact_url_for_debug(&p.base_url)
+                                    );
+                                    if let Ok(tok) =
+                                        crate::auth::read_masked_secret("Enter bearer token (never echoed): ")
+                                    {
+                                        if !tok.trim().is_empty() {
+                                            crate::security::register_secret(tok.trim());
+                                            p = crate::endpoints::probe_remote_url(
+                                                &p.base_url,
+                                                Some(tok.trim()),
+                                                crate::endpoints::DEFAULT_PROBE_TIMEOUT_SECS,
+                                            )
+                                            .await;
+                                            bearer_token = Some(tok.trim().to_string());
+                                        }
+                                    }
+                                    let _ = guard.resume();
+                                    let (new_tx, new_rx) = mpsc::unbounded_channel();
+                                    input_tx = new_tx;
+                                    input_rx = new_rx;
+                                    reader = InputReader::spawn(input_tx.clone());
+                                    app.mark_dirty();
+                                }
+                                if let Some(backend) = p.backend.clone() {
+                                    let ep_name = name
+                                        .unwrap_or_else(|| crate::endpoints::suggest_endpoint_name(&host));
+                                    let profile = config::EndpointProfile {
+                                        url: Some(p.base_url.clone()),
+                                        provider: backend.config_provider_str().to_string(),
+                                        model: p.primary_model_id(),
+                                        light_model: None,
+                                        num_ctx: p.n_ctx,
+                                        compact_threshold: None,
+                                        ssh: None,
+                                        remote_port: None,
+                                    };
+                                    match crate::endpoints::save_endpoint_profile_in(
+                                        &session::cricket_home(),
+                                        &ep_name,
+                                        profile,
+                                        bearer_token.as_deref(),
+                                    ) {
+                                        Ok(path) => {
+                                            let model_note = p
+                                                .primary_model_id()
+                                                .map(|m| format!(", model: {m}"))
+                                                .unwrap_or_default();
+                                            app.push_notice(
+                                                NoticeKind::Info,
+                                                format!(
+                                                    "Saved endpoint '{ep_name}' ({}{model_note}) to {}. Connect now with `/local use {ep_name}` or `cricket -e {ep_name}`.",
+                                                    backend.display_label(),
+                                                    path.display()
+                                                ),
+                                            );
+                                        }
+                                        Err(e) => app.push_notice(
+                                            NoticeKind::Error,
+                                            format!("Could not save endpoint '{ep_name}': {e:#}"),
+                                        ),
+                                    }
+                                } else {
+                                    app.push_notice(
+                                        NoticeKind::Warning,
+                                        format!(
+                                            "Could not detect an LLM server at '{}': {}",
+                                            config::redact_url_for_debug(&p.base_url),
+                                            p.error.unwrap_or_else(|| "unreachable".to_string())
+                                        ),
+                                    );
+                                }
+                            }
+                            Err(e) => app.push_notice(
+                                NoticeKind::Error,
+                                format!("Failed to probe '{host}': {e:#}"),
+                            ),
                         }
                         agent_slot = Some(agent);
                     }
@@ -757,7 +877,8 @@ pub async fn run_tui(
             | Ok(BgTaskOutcome::CompactFinished { agent, .. })
             | Ok(BgTaskOutcome::ModelSwitchFinished { agent, .. })
             | Ok(BgTaskOutcome::ModelDiscoverFinished { agent, .. })
-            | Ok(BgTaskOutcome::LocalProbeFinished { agent, .. }) => agent,
+            | Ok(BgTaskOutcome::LocalProbeFinished { agent, .. })
+            | Ok(BgTaskOutcome::EndpointAddFinished { agent, .. }) => agent,
             Err(e) => return Err(anyhow::anyhow!("Background task failed on exit: {e}")),
         }
     } else {
@@ -1023,52 +1144,101 @@ async fn handle_tui_slash_command(
                 return Ok(SlashDispatch::Spawned(handle));
             }
         },
-        SlashCommand::Local(target) => {
-            let ollama_base = if agent.config().provider == crate::Provider::Ollama {
-                agent
-                    .config()
-                    .api_url
-                    .as_deref()
-                    .unwrap_or(local::DEFAULT_OLLAMA_BASE_URL)
-                    .to_string()
-            } else {
-                local::DEFAULT_OLLAMA_BASE_URL.to_string()
-            };
-            let llamacpp_base = if CatalogProvider::from_config(
-                agent.config().provider,
-                agent.config().api_url.as_deref(),
-            ) == CatalogProvider::Llamacpp
-            {
-                agent
-                    .config()
-                    .api_url
-                    .as_deref()
-                    .unwrap_or(local::DEFAULT_LLAMACPP_BASE_URL)
-                    .to_string()
-            } else {
-                local::DEFAULT_LLAMACPP_BASE_URL.to_string()
-            };
-            let requested_num_ctx = agent
-                .config()
-                .num_ctx
-                .unwrap_or(crate::llm::providers::DEFAULT_OLLAMA_NUM_CTX);
-            let handle = tokio::spawn(async move {
-                let outcome = commands::probe_local_target(
-                    target,
-                    &ollama_base,
-                    &llamacpp_base,
-                    requested_num_ctx,
-                )
-                .await;
-                BgTaskOutcome::LocalProbeFinished {
-                    agent,
-                    target,
-                    outcome,
-                    requested_num_ctx,
+        SlashCommand::Local(target) => match target {
+            LocalTarget::Add { host, name } => {
+                let handle = tokio::spawn(async move {
+                    let probe = crate::endpoints::probe_host_or_url(
+                        &host,
+                        None,
+                        crate::endpoints::DEFAULT_PROBE_TIMEOUT_SECS,
+                    )
+                    .await;
+                    BgTaskOutcome::EndpointAddFinished {
+                        agent,
+                        host,
+                        name,
+                        probe,
+                    }
+                });
+                return Ok(SlashDispatch::Spawned(handle));
+            }
+            LocalTarget::Use(ep_name) => {
+                let root_buf = original_root.to_path_buf();
+                let key_owned = explicit_api_key.map(str::to_string);
+                let handle = tokio::spawn(async move {
+                    let result = agent
+                        .switch_to_endpoint(&ep_name, &root_buf, key_owned.as_deref())
+                        .await;
+                    BgTaskOutcome::ModelSwitchFinished { agent, result }
+                });
+                return Ok(SlashDispatch::Spawned(handle));
+            }
+            LocalTarget::Remove(ep_name) => {
+                match crate::endpoints::remove_endpoint_profile_in(
+                    &session::cricket_home(),
+                    &ep_name,
+                ) {
+                    Ok(true) => app.push_notice(
+                        NoticeKind::Info,
+                        format!("Removed endpoint '{ep_name}' from config.toml."),
+                    ),
+                    Ok(false) => app.push_notice(
+                        NoticeKind::Warning,
+                        format!("Endpoint '{ep_name}' not found in config.toml."),
+                    ),
+                    Err(e) => app.push_notice(
+                        NoticeKind::Error,
+                        format!("Could not remove endpoint '{ep_name}': {e:#}"),
+                    ),
                 }
-            });
-            return Ok(SlashDispatch::Spawned(handle));
-        }
+            }
+            other => {
+                let ollama_base = if agent.config().provider == crate::Provider::Ollama {
+                    agent
+                        .config()
+                        .api_url
+                        .as_deref()
+                        .unwrap_or(local::DEFAULT_OLLAMA_BASE_URL)
+                        .to_string()
+                } else {
+                    local::DEFAULT_OLLAMA_BASE_URL.to_string()
+                };
+                let llamacpp_base = if CatalogProvider::from_config(
+                    agent.config().provider,
+                    agent.config().api_url.as_deref(),
+                ) == CatalogProvider::Llamacpp
+                {
+                    agent
+                        .config()
+                        .api_url
+                        .as_deref()
+                        .unwrap_or(local::DEFAULT_LLAMACPP_BASE_URL)
+                        .to_string()
+                } else {
+                    local::DEFAULT_LLAMACPP_BASE_URL.to_string()
+                };
+                let requested_num_ctx = agent
+                    .config()
+                    .num_ctx
+                    .unwrap_or(crate::llm::providers::DEFAULT_OLLAMA_NUM_CTX);
+                let handle = tokio::spawn(async move {
+                    let outcome = commands::probe_local_target(
+                        &other,
+                        &ollama_base,
+                        &llamacpp_base,
+                        requested_num_ctx,
+                    )
+                    .await;
+                    BgTaskOutcome::LocalProbeFinished {
+                        agent,
+                        target: other,
+                        outcome,
+                        requested_num_ctx,
+                    }
+                });
+                return Ok(SlashDispatch::Spawned(handle));
+            }
+        },
         SlashCommand::Auth(action) => {
             let needs_tty = matches!(action, AuthAction::Login { .. });
             let mutates = matches!(
@@ -1727,6 +1897,7 @@ mod tests {
             supports_tools: Some(true),
             warnings: Vec::new(),
             summary_line: "ollama qwen2.5-coder:7b (16k ctx, tools)".to_string(),
+            endpoint_name: None,
         };
         app.open_local_picker(vec![choice]);
         let local_view = render_to_string(&mut app, 100, 26);

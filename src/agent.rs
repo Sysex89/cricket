@@ -272,6 +272,10 @@ struct UndoTurn {
 /// The main agent that orchestrates tool usage and LLM interaction
 pub struct Agent {
     config: Config,
+    /// Optional active named self-hosted endpoint (`[endpoints.<name>]`)
+    active_endpoint: Option<String>,
+    /// Optional RAII ephemeral SSH tunnel for the active named endpoint
+    active_ssh_tunnel: Option<crate::endpoints::SshTunnel>,
     tool_registry: ToolRegistry,
     llm_provider: Arc<dyn LLMProvider + Send + Sync>,
     conversation: Conversation,
@@ -456,6 +460,8 @@ impl Agent {
 
         Ok(Agent {
             config: config.clone(),
+            active_endpoint: None,
+            active_ssh_tunnel: None,
             tool_registry,
             llm_provider,
             conversation: Conversation::new(MAX_HISTORY_MESSAGES),
@@ -583,11 +589,15 @@ impl Agent {
         let is_local = matches!(
             cp,
             crate::catalog::CatalogProvider::Ollama | crate::catalog::CatalogProvider::Llamacpp
-        );
+        ) || self.active_endpoint.is_some();
+        let provider_label = match self.active_endpoint.as_deref() {
+            Some(ep) => format!("{ep} · {}", cp.display_name()),
+            None => cp.display_name().to_string(),
+        };
 
         TelemetrySnapshot {
             model: self.config.model.clone(),
-            provider: cp.display_name().to_string(),
+            provider: provider_label,
             session_id: self.session.id.clone(),
             context_tokens: self.effective_context_tokens(),
             compact_threshold: self.compact_threshold,
@@ -792,6 +802,14 @@ impl Agent {
         let _ = writeln!(out, "  Session:           {}", self.session.id);
         let _ = writeln!(out, "  Workspace:         {}", self.config.codebase_path.display());
         let _ = writeln!(out, "  Provider:          {} ({})", cp.display_name(), self.config.provider);
+        if let Some(ref ep) = self.active_endpoint {
+            let tunnel_note = self
+                .active_ssh_tunnel
+                .as_ref()
+                .map(|t| format!(" via {}", t.summary()))
+                .unwrap_or_default();
+            let _ = writeln!(out, "  Named endpoint:    {ep}{tunnel_note}");
+        }
         let _ = writeln!(out, "  Model:             {}", self.config.model);
         let _ = writeln!(out, "  Light model:       {}", self.router.light_model());
         let _ = writeln!(
@@ -844,6 +862,94 @@ impl Agent {
         out.trim_end().to_string()
     }
 
+    /// Attach an active named endpoint (and optional RAII SSH tunnel) chosen
+    /// via `-e/--endpoint` at startup.
+    pub fn set_active_endpoint(
+        &mut self,
+        endpoint_name: Option<String>,
+        tunnel: Option<crate::endpoints::SshTunnel>,
+    ) {
+        self.active_endpoint = endpoint_name;
+        self.active_ssh_tunnel = tunnel;
+    }
+
+    /// Connect and hot-swap to a saved `[endpoints.<name>]` profile from
+    /// `$CRICKET_HOME/config.toml` (opening an ephemeral SSH tunnel when
+    /// configured and resolving `auth.json["endpoint.<name>"]`).
+    pub async fn switch_to_endpoint(
+        &mut self,
+        endpoint_name: &str,
+        key_search_root: &std::path::Path,
+        explicit_api_key: Option<&str>,
+    ) -> Result<String> {
+        let user_cfg = crate::config::load_user_config()?;
+        let canonical = endpoint_name.trim().to_ascii_lowercase();
+        let profile = user_cfg.endpoints.get(&canonical).cloned().ok_or_else(|| {
+            if user_cfg.endpoints.is_empty() {
+                anyhow::anyhow!(
+                    "Unknown endpoint '{endpoint_name}'. No saved endpoints in config.toml yet; add one with `/local add <host-or-url>`."
+                )
+            } else {
+                let avail: Vec<&str> = user_cfg.endpoints.keys().map(String::as_str).collect();
+                anyhow::anyhow!(
+                    "Unknown endpoint '{endpoint_name}'. Available endpoints: {}",
+                    avail.join(", ")
+                )
+            }
+        })?;
+
+        let mut tunnel = None;
+        let base_url = if profile.uses_ssh_tunnel() {
+            let ssh = profile.ssh.as_deref().unwrap_or("");
+            let port = profile.remote_port.unwrap_or(8080);
+            let opened =
+                crate::endpoints::SshTunnel::open(ssh, port, self.allow_shell).await?;
+            let local_url = opened.local_base_url();
+            tunnel = Some(opened);
+            local_url
+        } else {
+            profile.url.clone().ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Endpoint '{canonical}' in config.toml is missing 'url' (or 'ssh' + 'remote_port')."
+                )
+            })?
+        };
+
+        let (token, _) = crate::config::resolve_endpoint_api_key_with_source(
+            &canonical,
+            explicit_api_key.map(str::to_string),
+            &crate::session::cricket_home(),
+        );
+        let probe = crate::endpoints::probe_remote_url(
+            &base_url,
+            token.as_deref(),
+            crate::endpoints::DEFAULT_PROBE_TIMEOUT_SECS,
+        )
+        .await;
+        let discovered_model = probe.primary_model_id();
+
+        let mut target = crate::endpoints::endpoint_profile_to_target(
+            &canonical,
+            &profile,
+            Some(&base_url),
+            discovered_model.as_deref(),
+        )?;
+        if target.num_ctx.is_none() {
+            target.num_ctx = probe.n_ctx;
+        }
+        if target.compact_threshold.is_none() {
+            if let Some(n_ctx) = probe.n_ctx {
+                target.compact_threshold =
+                    Some(crate::local::compact_threshold_for_n_ctx(n_ctx));
+            }
+        }
+
+        let summary = self
+            .switch_model_with_tunnel(target, key_search_root, explicit_api_key, tunnel)
+            .await?;
+        Ok(summary)
+    }
+
     /// Hot-swap the active model (and provider/endpoint if switching across
     /// providers) without restarting the session or clearing conversation history.
     pub async fn switch_model(
@@ -852,9 +958,55 @@ impl Agent {
         key_search_root: &std::path::Path,
         explicit_api_key: Option<&str>,
     ) -> Result<String> {
+        let mut tunnel = None;
+        let mut resolved_target = target;
+        if let Some(ref ep_name) = resolved_target.endpoint_name {
+            if resolved_target.api_url.is_none() {
+                if let Ok(user_cfg) = crate::config::load_user_config() {
+                    if let Some(profile) = user_cfg.endpoints.get(ep_name) {
+                        if profile.uses_ssh_tunnel() {
+                            let ssh = profile.ssh.as_deref().unwrap_or("");
+                            let port = profile.remote_port.unwrap_or(8080);
+                            let opened = crate::endpoints::SshTunnel::open(
+                                ssh,
+                                port,
+                                self.allow_shell,
+                            )
+                            .await?;
+                            let local_base = opened.local_base_url();
+                            resolved_target.api_url =
+                                Some(crate::config::normalize_endpoint_chat_url(
+                                    resolved_target.provider,
+                                    &local_base,
+                                ));
+                            tunnel = Some(opened);
+                        } else if let Some(ref url) = profile.url {
+                            resolved_target.api_url =
+                                Some(crate::config::normalize_endpoint_chat_url(
+                                    resolved_target.provider,
+                                    url,
+                                ));
+                        }
+                    }
+                }
+            }
+        }
+        self.switch_model_with_tunnel(resolved_target, key_search_root, explicit_api_key, tunnel)
+            .await
+    }
+
+    async fn switch_model_with_tunnel(
+        &mut self,
+        target: crate::catalog::ModelTarget,
+        key_search_root: &std::path::Path,
+        explicit_api_key: Option<&str>,
+        tunnel: Option<crate::endpoints::SshTunnel>,
+    ) -> Result<String> {
         let mut next_cfg = self.config.clone();
+        let endpoint_changed = self.active_endpoint != target.endpoint_name;
         let provider_changed = next_cfg.provider != target.provider
-            || next_cfg.api_url != target.api_url;
+            || next_cfg.api_url != target.api_url
+            || endpoint_changed;
 
         next_cfg.provider = target.provider;
         next_cfg.model = target.model.clone();
@@ -866,12 +1018,21 @@ impl Agent {
         });
 
         if provider_changed {
-            next_cfg.api_key = crate::config::resolve_api_key_for_endpoint(
-                next_cfg.provider,
-                next_cfg.api_url.as_deref(),
-                explicit_api_key.map(str::to_string),
-                key_search_root,
-            );
+            if let Some(ref ep_name) = target.endpoint_name {
+                next_cfg.api_key = crate::config::resolve_endpoint_api_key_with_source(
+                    ep_name,
+                    explicit_api_key.map(str::to_string),
+                    &crate::session::cricket_home(),
+                )
+                .0;
+            } else {
+                next_cfg.api_key = crate::config::resolve_api_key_for_endpoint(
+                    next_cfg.provider,
+                    next_cfg.api_url.as_deref(),
+                    explicit_api_key.map(str::to_string),
+                    key_search_root,
+                );
+            }
         }
 
         let next_provider = crate::llm::providers::create_provider(&next_cfg)
@@ -880,6 +1041,8 @@ impl Agent {
 
         self.config = next_cfg;
         self.llm_provider = next_provider;
+        self.active_endpoint = target.endpoint_name.clone();
+        self.active_ssh_tunnel = tunnel;
         self.router = ModelRouter::new(
             self.config.provider,
             self.config.model.clone(),
@@ -10765,6 +10928,7 @@ for line in sys.stdin:
             compact_threshold: None,
             num_ctx: None,
             preset: None,
+            endpoint_name: None,
         };
         let summary = ollama_agent
             .switch_model(target, dir.path(), None)

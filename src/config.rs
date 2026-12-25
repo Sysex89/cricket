@@ -1,6 +1,7 @@
 use anyhow::{Context, Result};
 use log::debug;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fmt;
 use std::fs::{self, File};
 use std::io::Write;
@@ -42,6 +43,183 @@ impl fmt::Display for Provider {
             Provider::Llamacpp => write!(f, "llamacpp"),
         }
     }
+}
+
+/// A named self-hosted or remote GPU endpoint stored under
+/// `[endpoints.<name>]` in `$CRICKET_HOME/config.toml` (never loaded from target
+/// repositories).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EndpointProfile {
+    /// Base URL or chat endpoint URL (e.g. `https://winpc-ts.tailnet.ts.net`,
+    /// `http://192.168.1.42:8080`, `http://10.0.0.12:8000`).
+    /// Optional when `ssh` + `remote_port` are configured (connects over the
+    /// ephemeral local forwarded port).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    /// Backend transport: `"llamacpp"`, `"ollama"`, or `"openai"` (covers
+    /// vLLM, SGLang, LM Studio, `llama-swap`, Tailscale Aperture).
+    pub provider: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub light_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub num_ctx: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compact_threshold: Option<usize>,
+    /// Optional SSH target (`user@gpu-box` or `~/.ssh/config` Host alias) for
+    /// opening an ephemeral `ssh -N -L` tunnel on demand.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssh: Option<String>,
+    /// Remote loopback port to forward over `ssh` (e.g. `8080`, `11434`, `8000`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_port: Option<u16>,
+}
+
+impl EndpointProfile {
+    /// Parse the profile's `provider` field into a [`CatalogProvider`].
+    pub fn catalog_provider(&self) -> Result<CatalogProvider> {
+        CatalogProvider::parse(&self.provider).ok_or_else(|| {
+            anyhow::anyhow!(
+                "Invalid provider '{}' in endpoint profile (expected: llamacpp, ollama, openai, mistral, openrouter)",
+                self.provider
+            )
+        })
+    }
+
+    /// Whether this endpoint requires an ephemeral SSH tunnel to connect.
+    pub fn uses_ssh_tunnel(&self) -> bool {
+        self.ssh
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+    }
+}
+
+/// Return `true` when `raw_url` is absent (default localhost) or points at a
+/// loopback host (`localhost`, `127.0.0.1`, `::1`).
+fn is_loopback_url(raw_url: Option<&str>) -> bool {
+    let Some(raw) = raw_url.map(str::trim).filter(|s| !s.is_empty()) else {
+        return true;
+    };
+    let Ok(parsed) = reqwest::Url::parse(raw) else {
+        return true;
+    };
+    matches!(
+        parsed.host_str(),
+        None | Some("localhost") | Some("127.0.0.1") | Some("::1") | Some("[::1]")
+    )
+}
+
+/// Normalize a self-hosted base URL (such as `https://winpc.ts.net` or
+/// `http://10.0.0.12:8000`) into the provider's concrete chat endpoint URL.
+pub fn normalize_endpoint_chat_url(provider: Provider, raw: &str) -> String {
+    let trimmed = raw.trim().trim_end_matches('/');
+    match provider {
+        Provider::Ollama => {
+            if trimmed.ends_with("/api/chat") {
+                trimmed.to_string()
+            } else {
+                format!("{}/api/chat", crate::local::ollama_base_url(trimmed))
+            }
+        }
+        Provider::Llamacpp => normalize_llamacpp_chat_url(Some(trimmed)),
+        Provider::Openai | Provider::Mistral => {
+            if trimmed.ends_with("/chat/completions") {
+                trimmed.to_string()
+            } else if trimmed.ends_with("/v1") {
+                format!("{trimmed}/chat/completions")
+            } else {
+                format!("{trimmed}/v1/chat/completions")
+            }
+        }
+    }
+}
+
+/// Validate a named endpoint identifier for `[endpoints.<name>]` in `config.toml`.
+pub fn validate_endpoint_name(raw: &str) -> Result<String> {
+    let name = raw.trim().to_ascii_lowercase();
+    anyhow::ensure!(!name.is_empty(), "Endpoint name cannot be empty");
+    anyhow::ensure!(
+        name.len() <= 48,
+        "Endpoint name '{raw}' is too long (max 48 characters)"
+    );
+    let bytes = name.as_bytes();
+    anyhow::ensure!(
+        bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit(),
+        "Endpoint name '{raw}' must start with a letter or digit"
+    );
+    anyhow::ensure!(
+        bytes
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_')),
+        "Endpoint name '{raw}' may only contain lowercase letters, digits, '-' and '_'"
+    );
+    const RESERVED: &[&str] = &[
+        "localhost",
+        "status",
+        "add",
+        "remove",
+        "rm",
+        "use",
+        "list",
+        "ollama",
+        "llamacpp",
+        "tailscale",
+        "wizard",
+    ];
+    anyhow::ensure!(
+        !RESERVED.contains(&name.as_str()),
+        "Endpoint name '{name}' is reserved; choose another name (e.g. 'home-gpu', 'winpc')"
+    );
+    Ok(name)
+}
+
+/// Canonical key used inside `$CRICKET_HOME/auth.json` for a named endpoint's
+/// optional bearer token (`endpoint.<name>`).
+pub fn endpoint_auth_key(endpoint_name: &str) -> String {
+    format!("endpoint.{}", endpoint_name.trim().to_ascii_lowercase())
+}
+
+/// Resolve an optional bearer token for a named self-hosted endpoint.
+///
+/// Precedence: `--api-key` > `$CRICKET_HOME/auth.json["endpoint.<name>"]`.
+/// Deliberately never falls back to `LLM_API_KEY` or generic `key` files so
+/// cloud API keys are never sent to a self-hosted GPU server.
+pub fn resolve_endpoint_api_key_with_source(
+    endpoint_name: &str,
+    explicit: Option<String>,
+    cricket_home: &Path,
+) -> (Option<String>, ApiKeySource) {
+    if let Some(key) = explicit {
+        let key = key.trim();
+        if !key.is_empty() {
+            crate::security::register_secret(key);
+            return (Some(key.to_string()), ApiKeySource::ExplicitFlag);
+        }
+    }
+    let auth_key = endpoint_auth_key(endpoint_name);
+    match crate::auth::AuthStore::load_from(cricket_home) {
+        Ok(store) => {
+            if let Some((matched, cred)) = store.get(&auth_key) {
+                let key = cred.api_key.trim();
+                if !key.is_empty() {
+                    crate::security::register_secret(key);
+                    let path = crate::auth::auth_store_path_in(cricket_home);
+                    return (
+                        Some(key.to_string()),
+                        ApiKeySource::AuthStore {
+                            path,
+                            provider: matched.to_string(),
+                        },
+                    );
+                }
+            }
+        }
+        Err(e) => {
+            log::warn!("Skipping auth.json during endpoint key resolution: {e}");
+        }
+    }
+    (None, ApiKeySource::None)
 }
 
 /// Persistent user configuration loaded from `$CRICKET_HOME/config.toml`
@@ -90,6 +268,9 @@ pub struct UserConfig {
     pub receipt: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub no_tui: Option<bool>,
+    /// Named self-hosted / remote GPU endpoint profiles (`[endpoints.<name>]`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub endpoints: BTreeMap<String, EndpointProfile>,
 }
 
 /// Path to the user configuration file (`$CRICKET_HOME/config.toml`).
@@ -633,28 +814,19 @@ impl Config {
         // Add content type
         headers.push(("Content-Type".to_string(), "application/json".to_string()));
 
-        // Add authorization if an API key is provided. Cloud OpenAI-compatible
-        // providers (and optionally protected llama-server instances) use a
-        // Bearer token; Ollama runs locally without Authorization headers.
+        // Add authorization if an API key is provided. Local loopback Ollama
+        // stays unauthenticated; non-loopback remote Ollama proxies (and
+        // Mistral / OpenAI / Llamacpp) send a Bearer token when configured.
         if let Some(ref api_key) = self.api_key {
             let trimmed = api_key.trim();
-            let auth_header = match self.provider {
-                Provider::Mistral | Provider::Openai | Provider::Llamacpp => {
-                    if trimmed.is_empty() {
-                        String::new()
-                    } else {
-                        // Trim defensively: a stray newline here would produce an
-                        // invalid `Bearer <key>\n` header and a spurious 401.
-                        format!("Bearer {trimmed}")
-                    }
-                }
+            let send_auth = match self.provider {
+                Provider::Mistral | Provider::Openai | Provider::Llamacpp => !trimmed.is_empty(),
                 Provider::Ollama => {
-                    // Ollama doesn't typically need an API key.
-                    String::new()
+                    !trimmed.is_empty() && !is_loopback_url(self.api_url.as_deref())
                 }
             };
-            if !auth_header.is_empty() {
-                headers.push(("Authorization".to_string(), auth_header));
+            if send_auth {
+                headers.push(("Authorization".to_string(), format!("Bearer {trimmed}")));
             }
         }
 
@@ -1354,6 +1526,19 @@ mod tests {
             verify_cmd: Some("cargo test".to_string()),
             receipt: Some("text".to_string()),
             no_tui: Some(false),
+            endpoints: BTreeMap::from([(
+                "home-gpu".to_string(),
+                EndpointProfile {
+                    url: Some("https://winpc-ts.tailnet.ts.net".to_string()),
+                    provider: "llamacpp".to_string(),
+                    model: Some("qwen3-coder-30b".to_string()),
+                    light_model: None,
+                    num_ctx: Some(32_768),
+                    compact_threshold: None,
+                    ssh: None,
+                    remote_port: None,
+                },
+            )]),
         };
 
         let saved_path = save_user_config_in(&dir, &original).unwrap();

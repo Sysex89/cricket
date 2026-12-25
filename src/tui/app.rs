@@ -34,6 +34,7 @@ pub enum TuiAction {
     RunShell(String),
     SelectModel(String),
     SelectLocalTarget(ModelTarget),
+    SelectEndpoint(String),
     ResumeSession(String),
     RenameSession {
         id: String,
@@ -500,6 +501,7 @@ pub enum PickerPayload {
     ModelSpec(String),
     SessionId(String),
     LocalTarget(ModelTarget),
+    EndpointName(String),
 }
 
 /// Single row inside an interactive picker modal.
@@ -822,6 +824,37 @@ impl TuiApp {
         let mut items = Vec::new();
         let mut seen = std::collections::HashSet::new();
 
+        // Saved self-hosted / remote GPU endpoints from `~/.cricket/config.toml`.
+        if let Ok(user_cfg) = crate::config::load_user_config() {
+            for (ep_name, profile) in &user_cfg.endpoints {
+                let target_desc = if profile.uses_ssh_tunnel() {
+                    format!(
+                        "ssh://{}:{}",
+                        profile.ssh.as_deref().unwrap_or("?"),
+                        profile.remote_port.unwrap_or(8080)
+                    )
+                } else {
+                    profile
+                        .url
+                        .as_deref()
+                        .map(crate::config::redact_url_for_debug)
+                        .unwrap_or_else(|| "(no url)".to_string())
+                };
+                let model_part = profile
+                    .model
+                    .as_deref()
+                    .map(|m| format!(" · {m}"))
+                    .unwrap_or_default();
+                items.push(PickerItem {
+                    title: format!("endpoint:{ep_name}"),
+                    subtitle: format!("{} · {target_desc}{model_part}", profile.provider),
+                    active: self.telemetry.provider.starts_with(&format!("{ep_name} ·")),
+                    raw_title: None,
+                    payload: PickerPayload::EndpointName(ep_name.clone()),
+                });
+            }
+        }
+
         // Active provider's curated presets first.
         for p in catalog::presets_for_provider(active_provider) {
             seen.insert(format!("{}:{}", p.provider.as_str(), p.id));
@@ -1037,9 +1070,17 @@ impl TuiApp {
                 } else {
                     format!(" ⚠ {}", c.warnings[0])
                 };
-                let active = c.model == self.telemetry.model;
+                let active = c.model == self.telemetry.model
+                    && c.endpoint_name
+                        .as_deref()
+                        .map(|ep| self.telemetry.provider.starts_with(&format!("{ep} ·")))
+                        .unwrap_or(true);
+                let title = match c.endpoint_name.as_deref() {
+                    Some(ep) => format!("endpoint:{ep}:{}", c.model),
+                    None => format!("{}:{}", c.catalog_provider.as_str(), c.model),
+                };
                 PickerItem {
-                    title: format!("{}:{}", c.catalog_provider.as_str(), c.model),
+                    title,
                     subtitle: format!("{}{warn_note}", c.summary_line),
                     active,
                     raw_title: None,
@@ -1765,6 +1806,7 @@ impl TuiApp {
                     Some(PickerPayload::ModelSpec(spec)) => TuiAction::SelectModel(spec),
                     Some(PickerPayload::SessionId(id)) => TuiAction::ResumeSession(id),
                     Some(PickerPayload::LocalTarget(target)) => TuiAction::SelectLocalTarget(target),
+                    Some(PickerPayload::EndpointName(name)) => TuiAction::SelectEndpoint(name),
                     None => TuiAction::None,
                 }
             }

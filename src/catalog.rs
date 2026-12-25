@@ -582,6 +582,9 @@ pub struct ModelTarget {
     pub compact_threshold: Option<usize>,
     pub num_ctx: Option<usize>,
     pub preset: Option<&'static ModelPreset>,
+    /// Optional named endpoint from `[endpoints.<name>]` in `config.toml`
+    /// (used for `auth.json["endpoint.<name>"]` lookup and SSH tunnel setup).
+    pub endpoint_name: Option<String>,
 }
 
 /// Resolve a `/model <spec>` argument into a concrete [`ModelTarget`].
@@ -623,6 +626,7 @@ pub fn resolve_model_target(
                 compact_threshold: preset.map(|p| p.compact_threshold),
                 num_ctx: preset.and_then(|p| p.num_ctx),
                 preset,
+                endpoint_name: None,
             });
         }
     }
@@ -638,6 +642,7 @@ pub fn resolve_model_target(
             compact_threshold: Some(preset.compact_threshold),
             num_ctx: preset.num_ctx,
             preset: Some(preset),
+            endpoint_name: None,
         });
     }
 
@@ -657,6 +662,7 @@ pub fn resolve_model_target(
             compact_threshold: Some(preset.compact_threshold),
             num_ctx: preset.num_ctx,
             preset: Some(preset),
+            endpoint_name: None,
         });
     }
 
@@ -670,6 +676,7 @@ pub fn resolve_model_target(
         compact_threshold: None,
         num_ctx: None,
         preset: None,
+        endpoint_name: None,
     })
 }
 
@@ -790,7 +797,7 @@ pub(crate) async fn discover_models_at(
     Ok(parse_discovered_models(provider, &json))
 }
 
-fn parse_discovered_models(provider: Provider, json: &Value) -> Vec<DiscoveredModel> {
+pub(crate) fn parse_discovered_models(provider: Provider, json: &Value) -> Vec<DiscoveredModel> {
     let mut models = Vec::new();
     match provider {
         Provider::Ollama => {
@@ -832,6 +839,7 @@ fn parse_discovered_models(provider: Provider, json: &Value) -> Vec<DiscoveredMo
                     };
                     let ctx = item
                         .get("context_length")
+                        .or_else(|| item.get("max_model_len"))
                         .or_else(|| item.get("max_context_length"))
                         .or_else(|| item.get("context_window"))
                         .and_then(|v| v.as_u64())

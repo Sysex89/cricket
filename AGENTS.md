@@ -29,9 +29,10 @@ only — `src/main.rs` is the entrypoint. Rust 1.89+ is required.
 
 ## Architecture
 
-- `main.rs` — clap CLI, `auth` (`login`/`status`/`logout`) and `local`
-  (`status`/`ollama`/`llamacpp`) subcommands, `--worktree` lifecycle, Ctrl-C
-  turn cancellation, and interactive TUI (`tui/`) or `--no-tui` REPL.
+- `main.rs` — clap CLI, `-e`/`--endpoint`, `auth` (`login`/`status`/`logout`)
+  and `local` (`status`/`ollama`/`llamacpp`/`tailscale`/`add`/`remove`)
+  subcommands, `--worktree` lifecycle, Ctrl-C turn cancellation, and interactive
+  TUI (`tui/`) or `--no-tui` REPL.
 - `commands.rs` — strict `/` command router (`/help`, `/about`, `/model`,
   `/auth`, `/local`, `/setup`, `/plan`, `/tools`, `/sessions`, `/resume`,
   `/new`, `/save`, `/compact`, `/diff`, `/copy`, `/undo`, `/cache`, `/status`,
@@ -51,12 +52,14 @@ only — `src/main.rs` is the entrypoint. Rust 1.89+ is required.
   evals) and full-screen alternate-buffer `ratatui` + `crossterm` TUI (`mod.rs`,
   `app.rs`, `clipboard.rs`, `markdown.rs`, `render.rs`) tested headlessly with
   `TestBackend`.
-- `config.rs`, `catalog.rs`, `auth.rs`, `local.rs`, `banner.rs` — `Config` +
-  `~/.cricket/config.toml` (CLI > env > `config.toml` > defaults), curated model
-  presets & live `/v1/models` + `/api/tags` discovery, atomic `0o600`
-  `auth.json` store + OpenRouter OAuth 2.0 `S256` PKCE & masked key paste,
-  Ollama `/api/show` capability checks + `llama-server` `/health`/`/props`
-  discovery wizard, and embedded Orbitron `"Cricket L I"` banner (`ab_glyph`).
+- `config.rs`, `catalog.rs`, `auth.rs`, `local.rs`, `endpoints.rs`, `banner.rs` —
+  `Config` + `~/.cricket/config.toml` (CLI > `--endpoint` > env > `config.toml` >
+  defaults) + `[endpoints.<name>]` GPU profiles, curated model presets & live
+  `/v1/models` + `/api/tags` discovery, atomic `0o600` `auth.json` store +
+  OpenRouter OAuth 2.0 `S256` PKCE & masked key paste, Ollama `/api/show` +
+  `llama-server` `/health`/`/props` + remote URL fingerprinting / Tailscale
+  peer discovery / ephemeral `ssh -N -L` tunnels, and embedded Orbitron
+  `"Cricket L I"` banner (`ab_glyph`).
 - `llm/` — `CancelToken`, message/request/usage types (`mod.rs`, including
   `Message.reasoning` and `ToolChoice::Tool`), and providers (`providers.rs`:
   Mistral, OpenAI-compatible, Ollama with explicit `options.num_ctx`, and

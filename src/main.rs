@@ -1,5 +1,5 @@
 use anyhow::{Context, Result};
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{Parser, Subcommand};
 use dirs;
 use env_logger;
 use log::{debug, error, info, warn};
@@ -14,6 +14,7 @@ mod cache_audit;
 mod catalog;
 mod commands;
 mod config;
+mod endpoints;
 mod git_undo;
 mod hooks;
 mod judge;
@@ -57,6 +58,10 @@ struct Args {
     /// Path to the codebase directory (default: current directory)
     #[arg(short, long, value_name = "DIRECTORY")]
     path: Option<PathBuf>,
+
+    /// Named self-hosted/remote GPU endpoint from `[endpoints.<name>]` in ~/.cricket/config.toml
+    #[arg(short = 'e', long, value_name = "NAME", env = "CRICKET_ENDPOINT")]
+    endpoint: Option<String>,
 
     /// LLM provider to use [default: mistral]
     #[arg(long, value_enum, env = "CRICKET_PROVIDER")]
@@ -253,11 +258,13 @@ enum CliCommand {
         #[command(subcommand)]
         action: AuthCliAction,
     },
-    /// Probe local Ollama and llama.cpp (llama-server) runtimes
+    /// Probe local Ollama, llama.cpp, and saved GPU endpoints (or add/remove remote GPUs)
     Local {
-        /// Runtime target to probe (omit for interactive wizard, or pass status|ollama|llamacpp)
-        #[arg(value_enum)]
-        target: Option<LocalCliTarget>,
+        /// Discover online Tailscale peers (`tailscale status --json`)
+        #[arg(long)]
+        tailscale: bool,
+        #[command(subcommand)]
+        action: Option<LocalCliAction>,
     },
 }
 
@@ -280,29 +287,54 @@ enum AuthCliAction {
     },
 }
 
-#[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
-enum LocalCliTarget {
+#[derive(Subcommand, Debug, Clone, PartialEq, Eq)]
+enum LocalCliAction {
+    /// Show concurrent status of local Ollama, llama-server, and saved GPU endpoints
     Status,
+    /// Probe local Ollama only
     Ollama,
-    #[value(alias = "llama.cpp", alias = "llama-cpp", alias = "llama-server")]
+    /// Probe local llama-server only
+    #[command(alias = "llama.cpp", alias = "llama-cpp", alias = "llama-server")]
     Llamacpp,
-}
-
-impl From<Option<LocalCliTarget>> for LocalTarget {
-    fn from(t: Option<LocalCliTarget>) -> Self {
-        match t {
-            None => LocalTarget::Wizard,
-            Some(LocalCliTarget::Status) => LocalTarget::Status,
-            Some(LocalCliTarget::Ollama) => LocalTarget::Ollama,
-            Some(LocalCliTarget::Llamacpp) => LocalTarget::Llamacpp,
-        }
-    }
+    /// List online Tailscale peers (`tailscale status --json`)
+    Tailscale,
+    /// Auto-probe a self-hosted GPU host/URL (or register an SSH tunnel) and save to config.toml
+    Add {
+        /// Hostname or URL (e.g. winpc-ts, https://gpu.tailnet.ts.net, http://192.168.1.42:8000)
+        host: Option<String>,
+        /// Friendly endpoint name for `-e <name>` (default: derived from host)
+        #[arg(long)]
+        name: Option<String>,
+        /// Override auto-detected provider (`llamacpp`, `ollama`, `openai`)
+        #[arg(long)]
+        provider: Option<String>,
+        /// Pin a default model name for this endpoint
+        #[arg(long)]
+        model: Option<String>,
+        /// SSH destination (`user@gpu-box`) for an ephemeral `ssh -N -L` tunnel
+        #[arg(long)]
+        ssh: Option<String>,
+        /// Remote localhost port to forward over `--ssh` (default: 8080)
+        #[arg(long)]
+        remote_port: Option<u16>,
+        /// Save without probing (useful for offline hosts or SSH-only profiles)
+        #[arg(long)]
+        no_probe: bool,
+    },
+    /// Remove a saved `[endpoints.<name>]` profile and its stored bearer token
+    #[command(alias = "rm")]
+    Remove {
+        /// Saved endpoint name to remove
+        name: String,
+    },
 }
 
 /// Merged runtime settings resolved with strict precedence:
-/// CLI flags > env vars > `~/.cricket/config.toml` > compiled defaults.
+/// CLI flags > selected `--endpoint` > env vars > `~/.cricket/config.toml` > compiled defaults.
 #[derive(Debug, Clone)]
 struct EffectiveSettings {
+    endpoint_name: Option<String>,
+    endpoint_profile: Option<config::EndpointProfile>,
     provider: Provider,
     model: String,
     light_model: Option<String>,
@@ -337,6 +369,32 @@ fn parse_receipt_format(raw: &str) -> Result<ReceiptFormat> {
 }
 
 fn resolve_effective_settings(args: &Args, user_cfg: &UserConfig) -> Result<EffectiveSettings> {
+    let selected_endpoint = match args.endpoint.as_deref() {
+        Some(raw) => {
+            let key = raw.trim().to_ascii_lowercase();
+            let profile = user_cfg.endpoints.get(&key).cloned().ok_or_else(|| {
+                if user_cfg.endpoints.is_empty() {
+                    anyhow::anyhow!(
+                        "Unknown endpoint '{raw}'. No `[endpoints.<name>]` profiles exist in ~/.cricket/config.toml yet; add one with `cricket local add <host-or-url>`."
+                    )
+                } else {
+                    let names: Vec<&str> = user_cfg.endpoints.keys().map(String::as_str).collect();
+                    anyhow::anyhow!(
+                        "Unknown endpoint '{raw}'. Saved endpoints: {}",
+                        names.join(", ")
+                    )
+                }
+            })?;
+            Some((key, profile))
+        }
+        None => None,
+    };
+
+    let endpoint_provider = match selected_endpoint.as_ref() {
+        Some((_, prof)) => Some(prof.catalog_provider()?),
+        None => None,
+    };
+
     let config_catalog_provider = match user_cfg.provider.as_deref() {
         Some(raw) => Some(CatalogProvider::parse(raw).ok_or_else(|| {
             anyhow::anyhow!(
@@ -348,17 +406,29 @@ fn resolve_effective_settings(args: &Args, user_cfg: &UserConfig) -> Result<Effe
 
     let provider = args
         .provider
+        .or_else(|| endpoint_provider.map(CatalogProvider::to_runtime_provider))
         .or_else(|| config_catalog_provider.map(CatalogProvider::to_runtime_provider))
         .unwrap_or(Provider::Mistral);
+
+    let endpoint_api_url = selected_endpoint.as_ref().and_then(|(_, prof)| {
+        if prof.uses_ssh_tunnel() {
+            None
+        } else {
+            prof.url
+                .as_deref()
+                .map(|u| config::normalize_endpoint_chat_url(provider, u))
+        }
+    });
 
     let api_url = args
         .api_url
         .clone()
+        .or(endpoint_api_url)
         .or_else(|| user_cfg.api_url.clone())
         .or_else(|| {
             // If `config.toml` selected `openrouter` and CLI did not override
             // `--provider`, populate its canonical OpenRouter endpoint.
-            if args.provider.is_none() {
+            if args.provider.is_none() && selected_endpoint.is_none() {
                 match config_catalog_provider {
                     Some(cp @ CatalogProvider::OpenRouter) => {
                         Some(cp.default_api_url().to_string())
@@ -370,9 +440,13 @@ fn resolve_effective_settings(args: &Args, user_cfg: &UserConfig) -> Result<Effe
             }
         });
 
+    let endpoint_model = selected_endpoint
+        .as_ref()
+        .and_then(|(_, prof)| prof.model.clone());
     let model = args
         .model
         .clone()
+        .or(endpoint_model)
         .or_else(|| user_cfg.model.clone())
         .unwrap_or_else(|| "mistral-small-latest".to_string());
 
@@ -382,24 +456,45 @@ fn resolve_effective_settings(args: &Args, user_cfg: &UserConfig) -> Result<Effe
     let light_model = args
         .light_model
         .clone()
+        .or_else(|| {
+            selected_endpoint
+                .as_ref()
+                .and_then(|(_, prof)| prof.light_model.clone())
+        })
         .or_else(|| user_cfg.light_model.clone());
 
     let num_ctx = args
         .num_ctx
+        .or_else(|| selected_endpoint.as_ref().and_then(|(_, prof)| prof.num_ctx))
         .or(user_cfg.num_ctx)
         .or_else(|| preset.and_then(|p| p.num_ctx))
         .or_else(|| {
             (provider == Provider::Ollama).then_some(llm::providers::DEFAULT_OLLAMA_NUM_CTX)
         });
 
-    let pinned_compact_threshold = args.compact_threshold.or(user_cfg.compact_threshold);
-    let default_compact_threshold = preset.map(|p| p.compact_threshold).or_else(|| {
-        (provider == Provider::Ollama).then(|| {
-            local::compact_threshold_for_n_ctx(
-                num_ctx.unwrap_or(llm::providers::DEFAULT_OLLAMA_NUM_CTX),
-            )
+    let pinned_compact_threshold = args
+        .compact_threshold
+        .or_else(|| {
+            selected_endpoint
+                .as_ref()
+                .and_then(|(_, prof)| prof.compact_threshold)
         })
-    });
+        .or(user_cfg.compact_threshold);
+    let default_compact_threshold = preset
+        .map(|p| p.compact_threshold)
+        .or_else(|| {
+            selected_endpoint
+                .as_ref()
+                .and_then(|(_, prof)| prof.num_ctx)
+                .map(local::compact_threshold_for_n_ctx)
+        })
+        .or_else(|| {
+            (provider == Provider::Ollama).then(|| {
+                local::compact_threshold_for_n_ctx(
+                    num_ctx.unwrap_or(llm::providers::DEFAULT_OLLAMA_NUM_CTX),
+                )
+            })
+        });
 
     let receipt = match args.receipt {
         Some(fmt) => fmt,
@@ -409,7 +504,14 @@ fn resolve_effective_settings(args: &Args, user_cfg: &UserConfig) -> Result<Effe
         },
     };
 
+    let (endpoint_name, endpoint_profile) = match selected_endpoint {
+        Some((n, p)) => (Some(n), Some(p)),
+        None => (None, None),
+    };
+
     Ok(EffectiveSettings {
+        endpoint_name,
+        endpoint_profile,
         provider,
         model,
         light_model,
@@ -525,14 +627,70 @@ async fn main() -> Result<()> {
     info!("Starting Cricket CLI Agent");
     debug!("Provider: {}, model: {}", effective.provider, effective.model);
 
-    // Resolve the API key against the original codebase root (gitignored
-    // key.<provider> files are not present in fresh worktrees).
-    let api_key = config::resolve_api_key_for_endpoint(
-        effective.provider,
-        effective.api_url.as_deref(),
-        args.api_key.clone(),
-        &original_path,
-    );
+    // If a named `[endpoints.<name>]` profile was selected via `-e/--endpoint`,
+    // open any configured SSH tunnel and resolve its isolated bearer token
+    // (never falling back to cloud LLM_API_KEY / key files).
+    let mut effective_api_url = effective.api_url.clone();
+    let mut effective_model = effective.model.clone();
+    let mut effective_num_ctx = effective.num_ctx;
+    let mut effective_default_compact = effective.default_compact_threshold;
+    let mut startup_ssh_tunnel: Option<endpoints::SshTunnel> = None;
+
+    let api_key = if let Some(ref ep_name) = effective.endpoint_name {
+        let (tok, _) = config::resolve_endpoint_api_key_with_source(
+            ep_name,
+            args.api_key.clone(),
+            &session::cricket_home(),
+        );
+        if let Some(ref prof) = effective.endpoint_profile {
+            if prof.uses_ssh_tunnel() && args.api_url.is_none() {
+                let ssh = prof.ssh.as_deref().unwrap_or("");
+                let port = prof.remote_port.unwrap_or(8080);
+                let tunnel = endpoints::SshTunnel::open(ssh, port, !args.no_shell)
+                    .await
+                    .with_context(|| format!("Failed to open SSH tunnel for endpoint '{ep_name}'"))?;
+                let local_base = tunnel.local_base_url();
+                effective_api_url = Some(config::normalize_endpoint_chat_url(
+                    effective.provider,
+                    &local_base,
+                ));
+                startup_ssh_tunnel = Some(tunnel);
+            }
+            // Best-effort probe when model or context wasn't explicitly set.
+            if args.model.is_none() && (prof.model.is_none() || effective_num_ctx.is_none()) {
+                if let Some(ref url) = effective_api_url {
+                    let probe = endpoints::probe_remote_url(
+                        url,
+                        tok.as_deref(),
+                        endpoints::DEFAULT_PROBE_TIMEOUT_SECS,
+                    )
+                    .await;
+                    if prof.model.is_none() {
+                        if let Some(first) = probe.primary_model_id() {
+                            effective_model = first;
+                        }
+                    }
+                    if effective_num_ctx.is_none() {
+                        if let Some(ctx) = probe.n_ctx {
+                            effective_num_ctx = Some(ctx);
+                            if effective.pinned_compact_threshold.is_none() {
+                                effective_default_compact =
+                                    Some(local::compact_threshold_for_n_ctx(ctx));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        tok
+    } else {
+        config::resolve_api_key_for_endpoint(
+            effective.provider,
+            effective_api_url.as_deref(),
+            args.api_key.clone(),
+            &original_path,
+        )
+    };
 
     let active_worktree = if let Some(ref wt_name) = args.worktree {
         let wt = worktree::WorktreeSession::create(&original_path, Some(wt_name.as_str()))
@@ -554,16 +712,16 @@ async fn main() -> Result<()> {
     let config = Config {
         codebase_path,
         provider: effective.provider,
-        model: effective.model.clone(),
+        model: effective_model,
         light_model: effective.light_model.clone(),
         api_key,
-        api_url: effective.api_url.clone(),
+        api_url: effective_api_url,
         max_tokens: effective.max_tokens,
         temperature: effective.temperature,
         timeout: effective.timeout,
         strict_tools: effective.strict_tools,
         prompt_cache_key: effective.prompt_cache_key.clone(),
-        num_ctx: effective.num_ctx,
+        num_ctx: effective_num_ctx,
         ..Default::default()
     };
 
@@ -579,6 +737,7 @@ async fn main() -> Result<()> {
 
     // Create agent
     let mut agent = Agent::new(config.clone(), llm_provider)?;
+    agent.set_active_endpoint(effective.endpoint_name.clone(), startup_ssh_tunnel);
     agent.set_max_iterations(effective.max_iterations);
     agent.set_auto_approve(args.yes);
     agent.set_stream(effective.stream);
@@ -586,7 +745,7 @@ async fn main() -> Result<()> {
     agent.set_compaction(effective.compact);
     if let Some(tokens) = effective.pinned_compact_threshold {
         agent.set_compact_threshold(tokens);
-    } else if let Some(tokens) = effective.default_compact_threshold {
+    } else if let Some(tokens) = effective_default_compact {
         agent.apply_default_compact_threshold(tokens);
     } else if matches!(config.provider, Provider::Mistral | Provider::Openai) {
         agent.set_context_size_unknown();
@@ -828,8 +987,88 @@ async fn handle_cli_subcommand(
             println!("{output}");
             Ok(())
         }
-        CliCommand::Local { target } => {
-            let local_target: LocalTarget = (*target).into();
+        CliCommand::Local { tailscale, action } => {
+            if *tailscale || matches!(action, Some(LocalCliAction::Tailscale)) {
+                let peers = endpoints::discover_tailscale_peers().await?;
+                println!("{}", endpoints::format_tailscale_peers(&peers));
+                if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
+                    let online: Vec<&endpoints::TailscalePeer> =
+                        peers.iter().filter(|p| p.online).collect();
+                    if !online.is_empty() {
+                        println!("\nProbe an online Tailscale peer:");
+                        for (idx, p) in online.iter().enumerate() {
+                            println!("  {}) {}", idx + 1, p.probe_host());
+                        }
+                        let raw = auth::prompt_tty_line(&format!(
+                            "Select a peer to probe & save [1-{}, Enter to skip]: ",
+                            online.len()
+                        ))?;
+                        if let Ok(n) = raw.trim().parse::<usize>() {
+                            if n >= 1 && n <= online.len() {
+                                let host = online[n - 1].probe_host().to_string();
+                                handle_cli_local_add(
+                                    Some(&host),
+                                    None,
+                                    None,
+                                    None,
+                                    None,
+                                    None,
+                                    false,
+                                    args.api_key.as_deref(),
+                                )
+                                .await?;
+                            }
+                        }
+                    }
+                }
+                return Ok(());
+            }
+
+            if let Some(LocalCliAction::Add {
+                host,
+                name,
+                provider,
+                model,
+                ssh,
+                remote_port,
+                no_probe,
+            }) = action
+            {
+                return handle_cli_local_add(
+                    host.as_deref(),
+                    name.as_deref(),
+                    provider.as_deref(),
+                    model.as_deref(),
+                    ssh.as_deref(),
+                    *remote_port,
+                    *no_probe,
+                    args.api_key.as_deref(),
+                )
+                .await;
+            }
+
+            if let Some(LocalCliAction::Remove { name }) = action {
+                let removed =
+                    endpoints::remove_endpoint_profile_in(&session::cricket_home(), name)?;
+                if removed {
+                    println!("Removed endpoint '{name}' from ~/.cricket/config.toml.");
+                } else {
+                    println!("Endpoint '{name}' not found in ~/.cricket/config.toml.");
+                }
+                return Ok(());
+            }
+
+            let local_target = match action {
+                None => LocalTarget::Wizard,
+                Some(LocalCliAction::Status) => LocalTarget::Status,
+                Some(LocalCliAction::Ollama) => LocalTarget::Ollama,
+                Some(LocalCliAction::Llamacpp) => LocalTarget::Llamacpp,
+                Some(
+                    LocalCliAction::Tailscale
+                    | LocalCliAction::Add { .. }
+                    | LocalCliAction::Remove { .. },
+                ) => unreachable!(),
+            };
             let ollama_base = if effective.provider == Provider::Ollama {
                 effective
                     .api_url
@@ -854,7 +1093,7 @@ async fn handle_cli_subcommand(
                 .num_ctx
                 .unwrap_or(llm::providers::DEFAULT_OLLAMA_NUM_CTX);
             let outcome = commands::probe_local_target(
-                local_target,
+                &local_target,
                 ollama_base,
                 llamacpp_base,
                 requested_num_ctx,
@@ -866,11 +1105,15 @@ async fn handle_cli_subcommand(
                 && std::io::stdin().is_terminal()
                 && std::io::stdout().is_terminal()
             {
-                let choices = local::build_local_choices(
+                let mut choices = local::build_local_choices(
                     outcome.ollama.as_ref(),
                     outcome.llamacpp.as_ref(),
                     requested_num_ctx,
                 );
+                choices.extend(endpoints::build_endpoint_choices(
+                    &outcome.endpoints,
+                    requested_num_ctx,
+                ));
                 if let Some(selection) = local::prompt_local_selection(&choices)? {
                     for w in &selection.warnings {
                         println!("Warning: {w}");
@@ -884,7 +1127,12 @@ async fn handle_cli_subcommand(
                             path.display()
                         );
                     }
-                    if let Some(ref url) = selection.target.api_url {
+                    if let Some(ref ep) = selection.target.endpoint_name {
+                        println!(
+                            "Start Cricket with: cricket -e {ep} --model {}",
+                            selection.target.model
+                        );
+                    } else if let Some(ref url) = selection.target.api_url {
                         println!(
                             "Start Cricket with: cricket --provider {} --api-url {} --model {}",
                             selection.target.provider,
@@ -902,6 +1150,189 @@ async fn handle_cli_subcommand(
             Ok(())
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_cli_local_add(
+    host: Option<&str>,
+    name: Option<&str>,
+    provider_override: Option<&str>,
+    model_override: Option<&str>,
+    ssh: Option<&str>,
+    remote_port: Option<u16>,
+    no_probe: bool,
+    explicit_token: Option<&str>,
+) -> Result<()> {
+    let is_tty = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+
+    // Case A: SSH-tunnel endpoint (`--ssh user@gpu-box --remote-port 8080`).
+    if let Some(ssh_dest) = ssh {
+        let valid_ssh = endpoints::validate_ssh_target(ssh_dest)?;
+        let port = remote_port.unwrap_or(8080);
+        let ep_name = match name {
+            Some(n) => config::validate_endpoint_name(n)?,
+            None => endpoints::suggest_endpoint_name(&valid_ssh),
+        };
+        let provider_str = provider_override.unwrap_or("llamacpp").to_string();
+        let _ = CatalogProvider::parse(&provider_str).ok_or_else(|| {
+            anyhow::anyhow!(
+                "Invalid --provider '{provider_str}' (expected: llamacpp, ollama, openai)"
+            )
+        })?;
+        let profile = config::EndpointProfile {
+            url: None,
+            provider: provider_str.clone(),
+            model: model_override.map(str::to_string),
+            light_model: None,
+            num_ctx: None,
+            compact_threshold: None,
+            ssh: Some(valid_ssh.clone()),
+            remote_port: Some(port),
+        };
+        let path = endpoints::save_endpoint_profile_in(
+            &session::cricket_home(),
+            &ep_name,
+            profile,
+            explicit_token,
+        )?;
+        println!(
+            "Saved SSH GPU endpoint '{ep_name}' (ssh://{valid_ssh}:{port}, {provider_str}) to {} (0o600).",
+            path.display()
+        );
+        println!("Connect with: cricket -e {ep_name}  or  /local use {ep_name}");
+        return Ok(());
+    }
+
+    // Case B: Direct host / URL (Tailscale, LAN, reverse proxy, cloud pod).
+    let raw_host = host.ok_or_else(|| {
+        anyhow::anyhow!(
+            "Missing <host-or-url> (or pass --ssh <user@host> --remote-port <port>). \
+             Example: cricket local add https://winpc-ts.tailnet.ts.net"
+        )
+    })?;
+    let ep_name = match name {
+        Some(n) => config::validate_endpoint_name(n)?,
+        None => endpoints::suggest_endpoint_name(raw_host),
+    };
+
+    if no_probe {
+        let provider_str = provider_override.unwrap_or("openai").to_string();
+        let _ = CatalogProvider::parse(&provider_str).ok_or_else(|| {
+            anyhow::anyhow!(
+                "Invalid --provider '{provider_str}' (expected: llamacpp, ollama, openai)"
+            )
+        })?;
+        let candidates = endpoints::expand_candidate_urls(raw_host)?;
+        let base_url = candidates
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| raw_host.to_string());
+        let profile = config::EndpointProfile {
+            url: Some(base_url.clone()),
+            provider: provider_str.clone(),
+            model: model_override.map(str::to_string),
+            light_model: None,
+            num_ctx: None,
+            compact_threshold: None,
+            ssh: None,
+            remote_port: None,
+        };
+        let path = endpoints::save_endpoint_profile_in(
+            &session::cricket_home(),
+            &ep_name,
+            profile,
+            explicit_token,
+        )?;
+        println!(
+            "Saved endpoint '{ep_name}' ({}, {provider_str}) to {} (0o600).",
+            config::redact_url_for_debug(&base_url),
+            path.display()
+        );
+        println!("Connect with: cricket -e {ep_name}");
+        return Ok(());
+    }
+
+    let (probe, token) =
+        endpoints::probe_with_optional_auth_prompt(raw_host, explicit_token, is_tty).await?;
+
+    let backend = match probe.backend.as_ref() {
+        Some(b) => b.clone(),
+        None => {
+            if let Some(prov) = provider_override {
+                let cp = CatalogProvider::parse(prov).ok_or_else(|| {
+                    anyhow::anyhow!("Invalid --provider '{prov}' (expected: llamacpp, ollama, openai)")
+                })?;
+                match cp {
+                    CatalogProvider::Llamacpp => endpoints::DetectedBackend::Llamacpp,
+                    CatalogProvider::Ollama => endpoints::DetectedBackend::Ollama,
+                    _ => endpoints::DetectedBackend::OpenAiCompatible { server_hint: None },
+                }
+            } else {
+                anyhow::bail!(
+                    "Could not fingerprint an LLM server at '{}': {}\n\
+                     Pass --no-probe --provider <llamacpp|ollama|openai> to save it anyway.",
+                    config::redact_url_for_debug(&probe.base_url),
+                    probe.error.unwrap_or_else(|| "unreachable".to_string())
+                );
+            }
+        }
+    };
+
+    let provider_str = provider_override
+        .map(str::to_string)
+        .unwrap_or_else(|| backend.config_provider_str().to_string());
+    let chosen_model = model_override
+        .map(str::to_string)
+        .or_else(|| probe.primary_model_id());
+
+    let profile = config::EndpointProfile {
+        url: Some(probe.base_url.clone()),
+        provider: provider_str,
+        model: chosen_model.clone(),
+        light_model: None,
+        num_ctx: probe.n_ctx,
+        compact_threshold: None,
+        ssh: None,
+        remote_port: None,
+    };
+    let path = endpoints::save_endpoint_profile_in(
+        &session::cricket_home(),
+        &ep_name,
+        profile,
+        token.as_deref(),
+    )?;
+
+    println!(
+        "Detected {} at {}",
+        backend.display_label(),
+        config::redact_url_for_debug(&probe.base_url)
+    );
+    if let Some(ctx) = probe.n_ctx {
+        println!(
+            "  Context window: {} tokens (recommended compact threshold: {})",
+            ctx,
+            local::compact_threshold_for_n_ctx(ctx)
+        );
+    }
+    if !probe.models.is_empty() {
+        let preview: Vec<&str> = probe.models.iter().take(5).map(|m| m.id.as_str()).collect();
+        println!("  Models ({}): {}", probe.models.len(), preview.join(", "));
+    }
+    for w in &probe.warnings {
+        println!("  ! {w}");
+    }
+    if token.is_some() {
+        println!(
+            "  Bearer token saved to ~/.cricket/auth.json [{}].",
+            config::endpoint_auth_key(&ep_name)
+        );
+    }
+    println!(
+        "Saved endpoint '{ep_name}' to {} (0o600).",
+        path.display()
+    );
+    println!("Connect with: cricket -e {ep_name}  or  /local use {ep_name}");
+    Ok(())
 }
 
 async fn run_interactive_mode(
@@ -1379,74 +1810,119 @@ async fn handle_slash_command(
                 Err(e) => error!("Auth error: {:#}", e),
             }
         }
-        SlashCommand::Local(target) => {
-            let ollama_base = if agent.config().provider == Provider::Ollama {
-                agent
+        SlashCommand::Local(target) => match target {
+            LocalTarget::Add { host, name } => {
+                if let Err(e) = handle_cli_local_add(
+                    Some(&host),
+                    name.as_deref(),
+                    None,
+                    None,
+                    None,
+                    None,
+                    false,
+                    explicit_api_key,
+                )
+                .await
+                {
+                    error!("Could not add endpoint '{}': {:#}", host, e);
+                }
+            }
+            LocalTarget::Use(ep_name) => {
+                match agent
+                    .switch_to_endpoint(&ep_name, original_root, explicit_api_key)
+                    .await
+                {
+                    Ok(msg) => println!("{msg}"),
+                    Err(e) => error!("Could not connect to endpoint '{}': {:#}", ep_name, e),
+                }
+            }
+            LocalTarget::Remove(ep_name) => {
+                match endpoints::remove_endpoint_profile_in(&session::cricket_home(), &ep_name) {
+                    Ok(true) => println!("Removed endpoint '{ep_name}' from config.toml."),
+                    Ok(false) => println!("Endpoint '{ep_name}' not found in config.toml."),
+                    Err(e) => error!("Could not remove endpoint '{}': {:#}", ep_name, e),
+                }
+            }
+            other => {
+                let ollama_base = if agent.config().provider == Provider::Ollama {
+                    agent
+                        .config()
+                        .api_url
+                        .as_deref()
+                        .unwrap_or(local::DEFAULT_OLLAMA_BASE_URL)
+                } else {
+                    local::DEFAULT_OLLAMA_BASE_URL
+                };
+                let llamacpp_base = if CatalogProvider::from_config(
+                    agent.config().provider,
+                    agent.config().api_url.as_deref(),
+                ) == CatalogProvider::Llamacpp
+                {
+                    agent
+                        .config()
+                        .api_url
+                        .as_deref()
+                        .unwrap_or(local::DEFAULT_LLAMACPP_BASE_URL)
+                } else {
+                    local::DEFAULT_LLAMACPP_BASE_URL
+                };
+                let requested_num_ctx = agent
                     .config()
-                    .api_url
-                    .as_deref()
-                    .unwrap_or(local::DEFAULT_OLLAMA_BASE_URL)
-            } else {
-                local::DEFAULT_OLLAMA_BASE_URL
-            };
-            let llamacpp_base = if CatalogProvider::from_config(
-                agent.config().provider,
-                agent.config().api_url.as_deref(),
-            ) == CatalogProvider::Llamacpp
-            {
-                agent
-                    .config()
-                    .api_url
-                    .as_deref()
-                    .unwrap_or(local::DEFAULT_LLAMACPP_BASE_URL)
-            } else {
-                local::DEFAULT_LLAMACPP_BASE_URL
-            };
-            let requested_num_ctx = agent
-                .config()
-                .num_ctx
-                .unwrap_or(llm::providers::DEFAULT_OLLAMA_NUM_CTX);
-            let outcome =
-                commands::probe_local_target(target, ollama_base, llamacpp_base, requested_num_ctx)
-                    .await;
-            println!("{}", outcome.report);
-
-            if target != LocalTarget::Status && std::io::stdin().is_terminal() && stdout_is_tty {
-                let choices = local::build_local_choices(
-                    outcome.ollama.as_ref(),
-                    outcome.llamacpp.as_ref(),
+                    .num_ctx
+                    .unwrap_or(llm::providers::DEFAULT_OLLAMA_NUM_CTX);
+                let outcome = commands::probe_local_target(
+                    &other,
+                    ollama_base,
+                    llamacpp_base,
                     requested_num_ctx,
-                );
-                match local::prompt_local_selection(&choices) {
-                    Ok(Some(selection)) => {
-                        let persist = selection.persist_to_config;
-                        let selection_for_save = selection.clone();
-                        match agent
-                            .switch_model(selection.target, original_root, explicit_api_key)
-                            .await
-                        {
-                            Ok(msg) => {
-                                println!("{msg}");
-                                if persist {
-                                    match local::persist_local_selection(&selection_for_save) {
-                                        Ok(path) => println!(
-                                            "Saved local default to {} (0o600).",
-                                            path.display()
-                                        ),
-                                        Err(e) => {
-                                            error!("Could not save config.toml: {:#}", e)
+                )
+                .await;
+                println!("{}", outcome.report);
+
+                if !matches!(other, LocalTarget::Status | LocalTarget::Tailscale)
+                    && std::io::stdin().is_terminal()
+                    && stdout_is_tty
+                {
+                    let mut choices = local::build_local_choices(
+                        outcome.ollama.as_ref(),
+                        outcome.llamacpp.as_ref(),
+                        requested_num_ctx,
+                    );
+                    choices.extend(endpoints::build_endpoint_choices(
+                        &outcome.endpoints,
+                        requested_num_ctx,
+                    ));
+                    match local::prompt_local_selection(&choices) {
+                        Ok(Some(selection)) => {
+                            let persist = selection.persist_to_config;
+                            let selection_for_save = selection.clone();
+                            match agent
+                                .switch_model(selection.target, original_root, explicit_api_key)
+                                .await
+                            {
+                                Ok(msg) => {
+                                    println!("{msg}");
+                                    if persist {
+                                        match local::persist_local_selection(&selection_for_save) {
+                                            Ok(path) => println!(
+                                                "Saved local default to {} (0o600).",
+                                                path.display()
+                                            ),
+                                            Err(e) => {
+                                                error!("Could not save config.toml: {:#}", e)
+                                            }
                                         }
                                     }
                                 }
+                                Err(e) => error!("Could not switch to local model: {:#}", e),
                             }
-                            Err(e) => error!("Could not switch to local model: {:#}", e),
                         }
+                        Ok(None) => {}
+                        Err(e) => error!("Local selection cancelled: {:#}", e),
                     }
-                    Ok(None) => {}
-                    Err(e) => error!("Local selection cancelled: {:#}", e),
                 }
             }
-        }
+        },
         SlashCommand::Setup(action) => match action {
             SetupAction::Show => {
                 let loaded = config::load_user_config().ok();
@@ -1811,31 +2287,37 @@ mod tests {
             })
         );
 
-        // cricket local [status | ollama | llamacpp]
+        // cricket local [status | ollama | llamacpp | tailscale | add | remove]
         let local_default = Args::try_parse_from(["cricket", "local"]).unwrap();
         assert_eq!(
             local_default.subcommand,
-            Some(CliCommand::Local { target: None })
+            Some(CliCommand::Local {
+                tailscale: false,
+                action: None,
+            })
         );
         let local_status = Args::try_parse_from(["cricket", "local", "status"]).unwrap();
         assert_eq!(
             local_status.subcommand,
             Some(CliCommand::Local {
-                target: Some(LocalCliTarget::Status)
+                tailscale: false,
+                action: Some(LocalCliAction::Status),
             })
         );
         let local_ollama = Args::try_parse_from(["cricket", "local", "ollama"]).unwrap();
         assert_eq!(
             local_ollama.subcommand,
             Some(CliCommand::Local {
-                target: Some(LocalCliTarget::Ollama)
+                tailscale: false,
+                action: Some(LocalCliAction::Ollama),
             })
         );
         let local_llama = Args::try_parse_from(["cricket", "local", "llamacpp"]).unwrap();
         assert_eq!(
             local_llama.subcommand,
             Some(CliCommand::Local {
-                target: Some(LocalCliTarget::Llamacpp)
+                tailscale: false,
+                action: Some(LocalCliAction::Llamacpp),
             })
         );
         let local_llama_alias =
@@ -1843,9 +2325,87 @@ mod tests {
         assert_eq!(
             local_llama_alias.subcommand,
             Some(CliCommand::Local {
-                target: Some(LocalCliTarget::Llamacpp)
+                tailscale: false,
+                action: Some(LocalCliAction::Llamacpp),
             })
         );
+        let local_ts_flag = Args::try_parse_from(["cricket", "local", "--tailscale"]).unwrap();
+        assert_eq!(
+            local_ts_flag.subcommand,
+            Some(CliCommand::Local {
+                tailscale: true,
+                action: None,
+            })
+        );
+        let local_add = Args::try_parse_from([
+            "cricket",
+            "local",
+            "add",
+            "https://winpc-ts.tailnet.ts.net",
+            "--name",
+            "home-gpu",
+        ])
+        .unwrap();
+        assert_eq!(
+            local_add.subcommand,
+            Some(CliCommand::Local {
+                tailscale: false,
+                action: Some(LocalCliAction::Add {
+                    host: Some("https://winpc-ts.tailnet.ts.net".to_string()),
+                    name: Some("home-gpu".to_string()),
+                    provider: None,
+                    model: None,
+                    ssh: None,
+                    remote_port: None,
+                    no_probe: false,
+                }),
+            })
+        );
+        let local_rm = Args::try_parse_from(["cricket", "local", "rm", "home-gpu"]).unwrap();
+        assert_eq!(
+            local_rm.subcommand,
+            Some(CliCommand::Local {
+                tailscale: false,
+                action: Some(LocalCliAction::Remove {
+                    name: "home-gpu".to_string(),
+                }),
+            })
+        );
+        let with_ep = Args::try_parse_from(["cricket", "-e", "home-gpu"]).unwrap();
+        assert_eq!(with_ep.endpoint.as_deref(), Some("home-gpu"));
+
+        // Endpoint resolution applies [endpoints.<name>] while CLI flags still override
+        let mut ep_cfg = UserConfig::default();
+        ep_cfg.endpoints.insert(
+            "home-gpu".to_string(),
+            config::EndpointProfile {
+                url: Some("https://winpc-ts.tailnet.ts.net".to_string()),
+                provider: "llamacpp".to_string(),
+                model: Some("qwen3-coder-30b".to_string()),
+                light_model: None,
+                num_ctx: Some(32_768),
+                compact_threshold: None,
+                ssh: None,
+                remote_port: None,
+            },
+        );
+        let eff_ep = resolve_effective_settings(&with_ep, &ep_cfg).unwrap();
+        assert_eq!(eff_ep.endpoint_name.as_deref(), Some("home-gpu"));
+        assert_eq!(eff_ep.provider, Provider::Llamacpp);
+        assert_eq!(eff_ep.model, "qwen3-coder-30b");
+        assert_eq!(
+            eff_ep.api_url.as_deref(),
+            Some("https://winpc-ts.tailnet.ts.net/v1/chat/completions")
+        );
+        assert_eq!(eff_ep.num_ctx, Some(32_768));
+
+        let with_ep_override =
+            Args::try_parse_from(["cricket", "-e", "home-gpu", "--model", "override-m"]).unwrap();
+        let eff_override = resolve_effective_settings(&with_ep_override, &ep_cfg).unwrap();
+        assert_eq!(eff_override.model, "override-m");
+
+        let unknown_ep = Args::try_parse_from(["cricket", "-e", "missing"]).unwrap();
+        assert!(resolve_effective_settings(&unknown_ep, &ep_cfg).is_err());
 
         // Dedicated Provider::Llamacpp CLI aliases and --num-ctx flag
         for alias in ["llamacpp", "llama.cpp", "llama-cpp", "llama-server"] {
