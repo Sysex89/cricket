@@ -167,10 +167,17 @@ pub(crate) async fn kill_process_group(
     }
 }
 
-/// Read everything into `buf`, which keeps what was read if this is dropped.
+/// Most output kept from one stream. A program that asks for input over and
+/// over, though there is none, could otherwise fill the memory.
+const MAX_CAPTURED_BYTES: usize = 16 * 1024 * 1024;
+
+/// Read everything, keeping the first `MAX_CAPTURED_BYTES` in `buf`. What was
+/// read stays there if this is dropped.
 async fn drain<R: tokio::io::AsyncRead + Unpin>(reader: Option<&mut R>, buf: &mut Vec<u8>) -> std::io::Result<()> {
     if let Some(reader) = reader {
-        while reader.read_buf(buf).await? > 0 {}
+        while reader.read_buf(buf).await? > 0 {
+            buf.truncate(MAX_CAPTURED_BYTES);
+        }
     }
     Ok(())
 }
@@ -215,7 +222,10 @@ async fn run_with_timeout(
     #[cfg(unix)]
     cmd.process_group(0);
 
+    // No input, rather than Cricket's own: the terminal belongs to the TUI, and
+    // the system freezes a background program that tries to read from it.
     let mut child = cmd
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true)
@@ -419,7 +429,8 @@ impl Tool for SmokeRunTool {
          the command briefly: a non-zero exit is a FAILURE (the crash output is \
          returned); exiting 0, or still running after the timeout (a GUI or server \
          that started without errors), is a PASS. A program that needs a \
-         display gets a virtual one. Use after writing or editing runnable code."
+         display gets a virtual one. There is no keyboard: to test a program that asks for \
+         input, pipe it in (printf 'a\\nb\\n' | python3 x.py). Use after writing or editing runnable code."
     }
 
     fn parameters(&self) -> &str {
@@ -479,6 +490,14 @@ fn lacks_display(output: &str) -> bool {
     ];
     let output = output.to_lowercase();
     COMPLAINTS.iter().any(|complaint| output.contains(complaint))
+}
+
+/// What a Python program printed before it ended because it asked for input, or
+/// `None` if it ended for another reason. Asking is not a fault: a user at the
+/// keyboard would have answered.
+fn output_before_asking_for_input(output: &str) -> Option<&str> {
+    let (before, traceback) = output.rsplit_once("Traceback (most recent call last)")?;
+    (traceback.trim_end().lines().last()? == "EOFError: EOF when reading a line").then_some(before.trim_end())
 }
 
 /// Whether a program that is still running printed an error nobody handled. GUI
@@ -558,6 +577,7 @@ async fn launch(
     }
     let combined = redact(&combined, None);
     let failed_inside = reports_an_error(&combined);
+    let before_asking = output_before_asking_for_input(&combined).map(str::to_string);
     let combined = truncate_or_offload("smoke_run", &combined, MAX_SHELL_OUTPUT_CHARS);
 
     let Some(status) = output.status else {
@@ -579,6 +599,12 @@ async fn launch(
 
     let outcome = if exit_code == 0 {
         ShellOutcome::Ok(redact(&format!("SMOKE OK: `{} exited 0.\n{}", label, combined), None))
+    } else if let Some(shown) = before_asking {
+        let shown = truncate_or_offload("smoke_run", &shown, MAX_SHELL_OUTPUT_CHARS);
+        ShellOutcome::Ok(redact(&format!(
+            "SMOKE OK: `{label} started and then asked for input, which it doesn't get here. To \
+             test what comes after, pipe the input in: printf 'first\\nsecond\\n' | COMMAND\n{shown}"
+        ), None))
     } else {
         ShellOutcome::Failed(redact(&format!(
             "SMOKE FAILED: `{} crashed at runtime with exit code {} \
@@ -792,6 +818,30 @@ mod tests {
             assert!(out.starts_with(verdict), "{then}: {out}");
             assert!(out.contains("virtual display") && !out.contains("no display name and no $DISPLAY environment variable\n"), "{out}");
         }
+    }
+
+    #[tokio::test]
+    async fn program_that_asks_for_input_has_started() {
+        let ask = "echo 'Welcome to the tower'; read line || { echo 'Traceback (most recent call last):' >&2; \
+                   echo 'EOFError: EOF when reading a line' >&2; ";
+        let result = smoke_run(&format!("{ask} exit 1; }}"), 5, None).await.unwrap();
+        assert!(result.starts_with("SMOKE OK") && result.contains("asked for input"), "got: {result}");
+        assert_eq!(result.split_once("COMMAND\n").unwrap().1, "Welcome to the tower");
+
+        // Something else went wrong while it dealt with the missing input.
+        let result = smoke_run(&format!("{ask} echo 'NameError: name' >&2; exit 1; }}"), 5, None).await.unwrap();
+        assert!(result.starts_with("SMOKE FAILED"), "got: {result}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn commands_get_no_input_and_cannot_fill_the_memory() {
+        let start = std::time::Instant::now();
+        assert_eq!(run_with_timeout("wc -c", 5, None, None).await.unwrap().stdout.trim_ascii(), b"0");
+        assert!(start.elapsed().as_secs() < 3, "waited for input");
+
+        let flood = run_with_timeout("yes", 1, None, None).await.unwrap();
+        assert!(flood.status.is_none() && flood.stdout.len() == MAX_CAPTURED_BYTES, "{}", flood.stdout.len());
     }
 
     #[tokio::test]

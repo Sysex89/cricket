@@ -6522,6 +6522,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn program_that_asks_for_input_passes_the_gate() {
+        if !python3_available() {
+            eprintln!("skipping program_that_asks_for_input_passes_the_gate: no python3");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let mut agent = scripted_agent(std::fs::canonicalize(dir.path()).unwrap(), vec![
+            response("", vec![write_call("1", "tower.py", "print('A dragon sleeps.')\ninput('> ')\n")]),
+            response("Here is the game.", vec![]),
+        ]);
+        assert_eq!(agent.run_turn("write a text adventure").await.unwrap(), "Here is the game.");
+        let receipt = agent.take_receipt().unwrap();
+        assert_eq!(receipt.status, ReceiptStatus::Verified, "{receipt:?}");
+        assert!(receipt.checks[0].duration_ms < 5_000, "it waited for input: {receipt:?}");
+    }
+
+    #[tokio::test]
     async fn program_that_needs_a_display_is_unverified_not_broken() {
         if !python3_available() {
             eprintln!("skipping program_that_needs_a_display_is_unverified_not_broken: no python3");
