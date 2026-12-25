@@ -1,0 +1,395 @@
+//! The project's own tests, as the verify gate runs them.
+//!
+//! Code that compiles or starts can still be wrong; the project's tests are the
+//! strongest evidence available without asking the user. This module finds the
+//! test command that covers a changed file and reads what the runner printed.
+//! An exit code is not enough: `cargo test` and `go test` succeed when there is
+//! nothing to test, and pytest fails when there is nothing to test.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use crate::agent::shell_quote;
+
+/// How long a test run may take. A run that is still going counts as a failure,
+/// since a change that hangs the tests looks the same as a slow suite.
+pub const TIMEOUT_SECS: u64 = 300;
+
+/// Source files by path relative to the project root, as the harness tracks them.
+pub type Sources = BTreeMap<PathBuf, String>;
+
+/// A kind of test suite Cricket can find and run unaided.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum TestSuite {
+    Cargo,
+    Go,
+    Python,
+    Node,
+    Make,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Verdict {
+    Passed,
+    Failed,
+    /// The runner worked but had nothing to run, which proves nothing.
+    NoTests,
+    /// The runner is not installed.
+    RunnerMissing,
+}
+
+impl TestSuite {
+    /// The suite that tests `file` (relative to `root`), if the project has one.
+    pub fn covering(root: &Path, file: &Path, sources: &Sources) -> Option<TestSuite> {
+        let name = file.file_name()?.to_str()?;
+        let ext = file.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
+        match (name, ext.as_str()) {
+            ("Cargo.toml" | "Cargo.lock", _) | (_, "rs") => {
+                root.join("Cargo.toml").is_file().then_some(TestSuite::Cargo)
+            }
+            ("go.mod", _) | (_, "go") => (root.join("go.mod").is_file()
+                && sources.keys().any(|p| file_name(p).ends_with("_test.go")))
+            .then_some(TestSuite::Go),
+            (_, "py") => sources.keys().any(|p| is_python_test(p)).then_some(TestSuite::Python),
+            ("package.json" | "tsconfig.json", _)
+            | (_, "js" | "jsx" | "mjs" | "cjs" | "ts" | "tsx") => {
+                has_npm_test_script(root).then_some(TestSuite::Node)
+            }
+            ("Makefile", _) | (_, "c" | "cc" | "cpp" | "cxx" | "h" | "hpp") => {
+                std::fs::read_to_string(root.join("Makefile"))
+                    .is_ok_and(|makefile| has_make_test_target(&makefile))
+                    .then_some(TestSuite::Make)
+            }
+            _ => None,
+        }
+    }
+
+    /// Commands that run this suite, best first. Each later one is a fallback
+    /// for when the runner before it is not installed.
+    pub fn commands(self, root: &Path, sources: &Sources) -> Vec<String> {
+        match self {
+            // --quiet keeps a passing run to a few lines, so the summary is not
+            // lost when long output is truncated.
+            TestSuite::Cargo => vec!["cargo test --quiet".to_string()],
+            TestSuite::Go => vec!["go test ./...".to_string()],
+            TestSuite::Make => vec!["make test".to_string()],
+            TestSuite::Python => {
+                let python = [".venv/bin/python", "venv/bin/python"]
+                    .into_iter()
+                    .find(|venv| root.join(venv).exists())
+                    .unwrap_or("python3");
+                // -B: Python reuses cached bytecode when size and modification
+                // second both match, so a quick `-` to `+` fix would be tested
+                // against the old code. It also keeps __pycache__ out of the project.
+                vec![
+                    format!("{python} -B -m pytest -q"),
+                    format!("{python} -B -m unittest discover{}", unittest_start_dir(sources)),
+                ]
+            }
+            TestSuite::Node => {
+                let runner = if root.join("pnpm-lock.yaml").exists() {
+                    "pnpm test"
+                } else if root.join("yarn.lock").exists() {
+                    "yarn test"
+                } else if root.join("bun.lock").exists() || root.join("bun.lockb").exists() {
+                    "bun run test"
+                } else {
+                    "npm test"
+                };
+                // CI=1 stops runners such as Vitest and react-scripts from
+                // entering watch mode, which never exits.
+                let ci = if cfg!(windows) { "" } else { "CI=1 " };
+                vec![format!("{ci}{runner}")]
+            }
+        }
+    }
+
+    /// Read a finished run. `exit_ok` is whether the command exited 0; `output`
+    /// is the text the shell tool returned for it.
+    pub fn judge(self, exit_ok: bool, output: &str) -> Verdict {
+        let nothing_to_run = match self {
+            // The summary can only be missing from output long enough to have
+            // been truncated, and output that long means tests ran.
+            TestSuite::Cargo => {
+                exit_ok && cargo_tests_passed(output) == 0 && !output.contains("characters truncated")
+            }
+            TestSuite::Go => {
+                exit_ok
+                    && !output.lines().any(|line| line.starts_with("ok"))
+                    && !output.contains("characters truncated")
+            }
+            TestSuite::Python => {
+                (!exit_ok && output.contains("Command exited with code 5:"))
+                    || (exit_ok && output.contains("Ran 0 tests"))
+            }
+            TestSuite::Node => {
+                (!exit_ok
+                    && (output.contains("No tests found") || output.contains("No test files found")))
+                    || (exit_ok && output.lines().any(|line| line.trim_end().ends_with(" tests 0")))
+            }
+            TestSuite::Make => {
+                exit_ok
+                    && (output.contains("Nothing to be done for") || output.contains("is up to date"))
+            }
+        };
+        let runner_missing = !exit_ok
+            && (output.contains("Command exited with code 127:")
+                || output.lines().any(|line| line.trim_end().ends_with(": No module named pytest")));
+        if runner_missing {
+            Verdict::RunnerMissing
+        } else if nothing_to_run {
+            Verdict::NoTests
+        } else if exit_ok {
+            Verdict::Passed
+        } else {
+            Verdict::Failed
+        }
+    }
+}
+
+/// The one line of a failed run that says what went wrong. The last line, which
+/// serves for compilers, is often only advice on how to rerun the tests.
+pub fn failure_line(output: &str) -> String {
+    let lines = || output.lines().map(str::trim).filter(|line| !line.is_empty());
+    if let Some(at) = output.find("timed out after ") {
+        let rest = &output[at..];
+        return rest.split(" and was killed").next().unwrap_or(rest).to_string();
+    }
+    lines()
+        .find(|line| {
+            line.starts_with("test result: FAILED")
+                || line.starts_with("--- FAIL:")
+                || line.starts_with("FAILED (")
+        })
+        .or_else(|| lines().last())
+        .unwrap_or("")
+        .to_string()
+}
+
+/// Whether running a Python file by path failed only because it belongs to a
+/// package: it uses relative imports, or imports a module that exists in this
+/// project but is not on the path. Correct code fails that way too, so the
+/// failure says nothing and the tests have to decide.
+pub fn is_package_import_error(output: &str, sources: &Sources) -> bool {
+    if output.contains("attempted relative import with no known parent package") {
+        return true;
+    }
+    let Some((_, rest)) = output.split_once("ModuleNotFoundError: No module named '") else {
+        return false;
+    };
+    let module = rest.split(['\'', '.']).next().unwrap_or("");
+    !module.is_empty()
+        && sources.keys().any(|path| {
+            path.extension().is_some_and(|e| e == "py")
+                && path.with_extension("").components().any(|c| c.as_os_str() == module)
+        })
+}
+
+fn file_name(path: &Path) -> &str {
+    path.file_name().and_then(|n| n.to_str()).unwrap_or("")
+}
+
+/// Whether `path` is a test file by the naming pytest and unittest share.
+fn is_python_test(path: &Path) -> bool {
+    let name = file_name(path);
+    name.ends_with("_test.py") || (name.starts_with("test_") && name.ends_with(".py"))
+}
+
+/// The `-s` option unittest needs when no test file sits at the project root:
+/// it does not look inside directories that are not packages.
+fn unittest_start_dir(sources: &Sources) -> String {
+    let mut dirs = sources.keys().filter(|p| is_python_test(p)).filter_map(|p| p.parent());
+    match dirs.next() {
+        // Sorted order puts `tests/...` before `test_x.py`, so look at them all.
+        Some(first) if !first.as_os_str().is_empty() && dirs.all(|d| !d.as_os_str().is_empty()) => {
+            format!(" -s {}", shell_quote(&first.to_string_lossy()))
+        }
+        _ => String::new(),
+    }
+}
+
+/// Whether package.json has a `test` script other than npm's failing placeholder.
+fn has_npm_test_script(root: &Path) -> bool {
+    std::fs::read_to_string(root.join("package.json"))
+        .ok()
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+        .and_then(|json| json["scripts"]["test"].as_str().map(str::to_string))
+        .is_some_and(|script| !script.trim().is_empty() && !script.contains("no test specified"))
+}
+
+/// Whether a Makefile defines a `test` target (not a variable of that name).
+fn has_make_test_target(makefile: &str) -> bool {
+    makefile
+        .lines()
+        .filter(|line| !line.starts_with(['\t', ' ', '#']))
+        .filter_map(|line| line.split_once(':'))
+        .any(|(targets, rest)| {
+            !rest.starts_with('=') && targets.split_whitespace().any(|target| target == "test")
+        })
+}
+
+/// Total of the "N passed" counts; cargo prints one summary per test binary.
+fn cargo_tests_passed(output: &str) -> usize {
+    output
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("test result: ok. "))
+        .filter_map(|rest| rest.split(' ').next()?.parse::<usize>().ok())
+        .sum()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sources(paths: &[&str]) -> Sources {
+        paths.iter().map(|p| (PathBuf::from(p), String::new())).collect()
+    }
+
+    fn covering(root: &Path, file: &str, all: &[&str]) -> Option<TestSuite> {
+        TestSuite::covering(root, Path::new(file), &sources(all))
+    }
+
+    #[test]
+    fn finds_the_suite_that_covers_a_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        // Nothing to find in an empty project.
+        for file in ["src/lib.rs", "main.go", "app.py", "app.ts", "main.c", "run.sh"] {
+            assert_eq!(covering(root, file, &[file]), None, "{file}");
+        }
+
+        for (name, text) in [
+            ("Cargo.toml", "[package]"),
+            ("go.mod", "module x"),
+            ("package.json", r#"{"scripts":{"test":"vitest"}}"#),
+            ("Makefile", "all:\n\tcc main.c\n\ntest: all\n\t./main --self-test\n"),
+        ] {
+            std::fs::write(root.join(name), text).unwrap();
+        }
+        assert_eq!(covering(root, "src/lib.rs", &[]), Some(TestSuite::Cargo));
+        assert_eq!(covering(root, "crates/a/Cargo.toml", &[]), Some(TestSuite::Cargo));
+        assert_eq!(covering(root, "x.go", &["x.go"]), None, "no _test.go files");
+        assert_eq!(covering(root, "x.go", &["x.go", "pkg/x_test.go"]), Some(TestSuite::Go));
+        assert_eq!(covering(root, "app.py", &["app.py", "latest.py", "contest.py"]), None);
+        assert_eq!(covering(root, "app.py", &["tests/test_app.py"]), Some(TestSuite::Python));
+        assert_eq!(covering(root, "app.py", &["app_test.py"]), Some(TestSuite::Python));
+        assert_eq!(covering(root, "src/app.tsx", &[]), Some(TestSuite::Node));
+        assert_eq!(covering(root, "main.c", &[]), Some(TestSuite::Make));
+        assert_eq!(covering(root, "run.sh", &[]), None);
+    }
+
+    #[test]
+    fn ignores_placeholder_scripts_and_lookalike_make_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        for script in [
+            r#"{"scripts":{"test":"echo \"Error: no test specified\" && exit 1"}}"#,
+            r#"{"scripts":{"build":"tsc"}}"#,
+            "not json",
+        ] {
+            std::fs::write(dir.path().join("package.json"), script).unwrap();
+            assert_eq!(covering(dir.path(), "app.js", &[]), None, "{script}");
+        }
+        assert!(has_make_test_target("check test: all\n"));
+        for text in [".PHONY: test\n", "test := 1\n", "tests: all\n", "all:\n\ttest: x\n", "# test: x\n"] {
+            assert!(!has_make_test_target(text), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn picks_commands_for_the_project_layout() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let python = |all: &[&str]| TestSuite::Python.commands(root, &sources(all));
+        assert_eq!(
+            python(&["test_a.py", "tests/test_b.py"]),
+            ["python3 -B -m pytest -q", "python3 -B -m unittest discover"]
+        );
+        assert_eq!(python(&["a.py", "tests/test_b.py"])[1], "python3 -B -m unittest discover -s 'tests'");
+        // A directory name from the repository must not reach the shell unquoted.
+        assert_eq!(
+            python(&["a; touch pwned/test_b.py"])[1],
+            "python3 -B -m unittest discover -s 'a; touch pwned'"
+        );
+        std::fs::create_dir_all(root.join(".venv/bin")).unwrap();
+        std::fs::write(root.join(".venv/bin/python"), "").unwrap();
+        assert_eq!(python(&["test_a.py"])[0], ".venv/bin/python -B -m pytest -q");
+
+        assert!(TestSuite::Node.commands(root, &sources(&[]))[0].ends_with("npm test"));
+        std::fs::write(root.join("pnpm-lock.yaml"), "").unwrap();
+        assert!(TestSuite::Node.commands(root, &sources(&[]))[0].ends_with("pnpm test"));
+    }
+
+    /// Outputs below are what the runners print, behind the shell tool's banner.
+    #[test]
+    fn judges_real_runner_output() {
+        use TestSuite::*;
+        use Verdict::*;
+        let failed = |code: u32, text: &str| {
+            format!("Error: Failed to execute tool 'bash': Command exited with code {code}:\n{text}")
+        };
+        let cases = [
+            (Cargo, true, "running 2 tests\n..\ntest result: ok. 2 passed; 0 failed; 0 ignored\n\nrunning 0 tests\n\ntest result: ok. 0 passed; 0 failed\n".to_string(), Passed),
+            (Cargo, true, "running 0 tests\n\ntest result: ok. 0 passed; 0 failed; 0 ignored\n".to_string(), NoTests),
+            (Cargo, true, "....\n\n... [900 characters truncated to save tokens] ...\n\ntest result: ok. 0 passed; 0 failed\n".to_string(), Passed),
+            (Cargo, false, failed(101, "test result: FAILED. 0 passed; 1 failed\n\nerror: test failed, to rerun pass `--lib`"), Failed),
+            (Cargo, false, failed(127, "sh: cargo: command not found"), RunnerMissing),
+            (Go, true, "?   \tx/cmd\t[no test files]\nok  \tx\t0.003s\n".to_string(), Passed),
+            (Go, true, "?   \tx\t[no test files]\n".to_string(), NoTests),
+            (Go, false, failed(1, "--- FAIL: TestAdd (0.00s)\n    x_test.go:3: bad\nFAIL\nFAIL\tx\t0.003s\nFAIL"), Failed),
+            (Python, true, ".    [100%]\n1 passed in 0.01s\n".to_string(), Passed),
+            (Python, false, failed(1, "FAILED test_calc.py::test_add - assert -1 == 5\n1 failed in 0.01s"), Failed),
+            (Python, false, failed(5, "\nno tests ran in 0.00s"), NoTests),
+            (Python, false, failed(5, "Ran 0 tests in 0.000s\n\nNO TESTS RAN"), NoTests),
+            (Python, true, "Ran 0 tests in 0.000s\n\nOK\n".to_string(), NoTests),
+            (Python, false, failed(1, "/usr/bin/python3: No module named pytest"), RunnerMissing),
+            // A test file importing pytest under unittest is a real failure.
+            (Python, false, failed(1, "ModuleNotFoundError: No module named 'pytest'"), Failed),
+            (Node, true, "# tests 3\n# pass 3\n# fail 0\n".to_string(), Passed),
+            (Node, true, "# tests 0\n# pass 0\n".to_string(), NoTests),
+            (Node, false, failed(1, "No tests found, exiting with code 1"), NoTests),
+            (Node, false, failed(127, "sh: vitest: not found"), RunnerMissing),
+            (Node, false, failed(1, "# pass 0\n# fail 1"), Failed),
+            (Make, true, "./main --self-test\nall good\n".to_string(), Passed),
+            (Make, true, "make: Nothing to be done for 'test'.\n".to_string(), NoTests),
+            // A test that itself reports a missing command is still a failure.
+            (Make, false, failed(2, "sh: jq: command not found\nmake: *** [test] Error 1"), Failed),
+        ];
+        for (suite, exit_ok, output, want) in cases {
+            assert_eq!(suite.judge(exit_ok, &output), want, "{suite:?}: {output}");
+        }
+    }
+
+    #[test]
+    fn failure_line_names_the_failure() {
+        for (output, want) in [
+            ("test result: FAILED. 0 passed; 1 failed\n\nerror: test failed, to rerun pass `--lib`", "test result: FAILED. 0 passed; 1 failed"),
+            ("--- FAIL: TestAdd (0.00s)\n    x_test.go:3: bad\nFAIL", "--- FAIL: TestAdd (0.00s)"),
+            ("Ran 1 test in 0.001s\n\nFAILED (failures=1)\n", "FAILED (failures=1)"),
+            ("FAILED test_calc.py::test_add - assert -1 == 5\n1 failed in 0.01s\n", "1 failed in 0.01s"),
+            ("Error: Command timed out after 300s and was killed: cargo test\n(Increase the timeout.)", "timed out after 300s"),
+            ("", ""),
+        ] {
+            assert_eq!(failure_line(output), want);
+        }
+    }
+
+    #[test]
+    fn package_import_errors_are_told_from_real_ones() {
+        let project = sources(&["src/mypkg/__init__.py", "src/mypkg/util.py", "helpers.py"]);
+        for output in [
+            "ImportError: attempted relative import with no known parent package",
+            "ModuleNotFoundError: No module named 'mypkg'",
+            "ModuleNotFoundError: No module named 'mypkg.util'",
+            "ModuleNotFoundError: No module named 'helpers'",
+        ] {
+            assert!(is_package_import_error(output, &project), "{output}");
+        }
+        for output in [
+            "ModuleNotFoundError: No module named 'reqeusts'",
+            "ImportError: cannot import name 'x' from 'mypkg'",
+            "SyntaxError: invalid syntax",
+        ] {
+            assert!(!is_package_import_error(output, &project), "{output}");
+        }
+    }
+}

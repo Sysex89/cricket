@@ -22,7 +22,7 @@ use crate::ui::{
 use crate::mcp::McpManager;
 use crate::obs;
 use crate::permissions::{Decision, PermissionPolicy};
-use crate::receipt::{self, ChangeKind, Check, CheckOrigin, FileChange, Receipt, Unverified};
+use crate::receipt::{self, ChangeKind, Check, CheckKind, CheckOrigin, FileChange, Receipt, Unverified};
 use crate::router::{ModelRouter, TaskKind};
 use crate::sandbox::{OsSandboxConfig, SharedSandbox};
 use crate::session::{
@@ -33,6 +33,7 @@ use crate::skills::{LoadSkillTool, SharedSkills, SkillCatalog};
 use crate::tools::offload::{with_offloader, OutputOffloader};
 use crate::tools::parse_tool_call;
 use crate::tools::ToolRegistry;
+use crate::test_suite::{self, TestSuite, Verdict};
 
 /// Tools advertised to the model. Kept deliberately small so cheaper
 /// open-weights models stay focused and we spend fewer prompt tokens. Other
@@ -324,6 +325,11 @@ pub struct Agent {
     gate_note: Option<String>,
     /// First line of the gate's latest failed check this command.
     gate_failure: Option<String>,
+    /// How many mutating tool calls have run, so the gate can tell whether
+    /// anything has changed since it last ran the tests.
+    mutations: u64,
+    /// `mutations` as it was when the project's tests last failed.
+    failed_tests_at: Option<u64>,
     /// Whether the latest `invoke_tool` reached the tool itself rather than
     /// being rejected first (so a model `smoke_run` really ran).
     tool_executed: bool,
@@ -451,6 +457,8 @@ impl Agent {
             last_receipt: None,
             gate_note: None,
             gate_failure: None,
+            mutations: 0,
+            failed_tests_at: None,
             tool_executed: false,
             initial_root_listing,
             cancel_token: CancelToken::new(),
@@ -1816,7 +1824,7 @@ impl Agent {
                 };
                 let (added, removed) = receipt::diffstat(before.as_deref(), after.as_deref());
                 let path = self.receipt_path(path);
-                self.with_receipt(|r| r.record_change(FileChange { path, kind, added: Some(added), removed: Some(removed) }));
+                self.with_receipt(|r| r.record_change(FileChange { path, kind, added: Some(added), removed: Some(removed), checked_by: None }));
             }
             ReceiptProbe::Shell { hashes, started } => {
                 let state = self.session.verification.as_ref().expect("agent verification initialized");
@@ -1826,6 +1834,7 @@ impl Agent {
                     let command = self.receipt_text(args.get("command").and_then(|v| v.as_str()).unwrap_or(""));
                     let check = Check {
                         command,
+                        kind: CheckKind::Run,
                         origin: CheckOrigin::Model,
                         passed: verifier_passed(VerifyKind::Run, result),
                         duration_ms: started.elapsed().as_millis() as u64,
@@ -2850,16 +2859,28 @@ impl Agent {
     }
 
     /// Pick a deterministic verifier and record where the command came from.
-    fn choose_verifier_with_source(
-        &self,
-        pending: &[std::path::PathBuf],
-    ) -> Option<(String, u64, VerifyKind, VerifierSource)> {
+    fn choose_verifier_with_source(&self, pending: &[std::path::PathBuf]) -> Option<Verifier> {
         // 1. Explicit override wins, run verbatim as a check.
-        if let Some((cmd, source)) = self.verify_override() {
-            return Some((cmd, 180, VerifyKind::Check, source));
+        if let Some((command, source)) = self.verify_override() {
+            return Some(Verifier {
+                command,
+                timeout: 180,
+                kind: VerifyKind::Check,
+                check: CheckKind::Custom,
+                source,
+            });
         }
 
         // 2. Project entrypoint, gated on the matching manifest being present.
+        let project_check = |command: &str, timeout, check| {
+            Some(Verifier {
+                command: command.to_string(),
+                timeout,
+                kind: VerifyKind::Check,
+                check,
+                source: VerifierSource::AutoDetected,
+            })
+        };
         let root = self.config.abs_codebase_path();
         let has = |exts: &[&str]| pending.iter().any(|p|
             path_has_ext(p, exts) && crate::sandbox::confine(&root, p).is_ok());
@@ -2867,16 +2888,16 @@ impl Agent {
             p.file_name().and_then(|n| n.to_str()) == Some(name)
                 && crate::sandbox::confine(&root, p).is_ok());
         if (has(&["rs"]) || changed("Cargo.toml") || changed("Cargo.lock")) && root.join("Cargo.toml").exists() {
-            return Some(("cargo check".to_string(), 180, VerifyKind::Check, VerifierSource::AutoDetected));
+            return project_check("cargo check", 180, CheckKind::Compile);
         }
         if (has(&["gd"]) || changed("project.godot")) && root.join("project.godot").exists() {
-            return Some(("godot --headless --check-only".to_string(), 60, VerifyKind::Check, VerifierSource::AutoDetected));
+            return project_check("godot --headless --check-only", 60, CheckKind::Syntax);
         }
         if (has(&["c", "cc", "cpp", "cxx", "h", "hpp"]) || changed("Makefile")) && root.join("Makefile").exists() {
-            return Some(("make".to_string(), 180, VerifyKind::Check, VerifierSource::AutoDetected));
+            return project_check("make", 180, CheckKind::Compile);
         }
         if (has(&["go"]) || changed("go.mod")) && root.join("go.mod").exists() {
-            return Some(("go build ./...".to_string(), 180, VerifyKind::Check, VerifierSource::AutoDetected));
+            return project_check("go build ./...", 180, CheckKind::Compile);
         }
         if (has(&["ts", "tsx"]) || changed("tsconfig.json")) && root.join("tsconfig.json").exists() {
             let cmd = if root.join("node_modules/.bin/tsc").exists() {
@@ -2884,17 +2905,21 @@ impl Agent {
             } else {
                 "tsc --noEmit"
             };
-            return Some((cmd.to_string(), 120, VerifyKind::Check, VerifierSource::AutoDetected));
+            return project_check(cmd, 120, CheckKind::Compile);
         }
 
         // 3. Per-file checker for the most recently written existing file that has one.
         // Deleted files cannot be passed to a per-file interpreter or syntax checker.
-        pending
+        let (command, timeout, kind) = pending
             .iter()
             .rev()
             .filter(|p| p.is_file())
-            .find_map(|p| per_file_verifier(p))
-            .map(|(cmd, timeout, kind)| (cmd, timeout, kind, VerifierSource::AutoDetected))
+            .find_map(|p| per_file_verifier(p))?;
+        let check = match kind {
+            VerifyKind::Run => CheckKind::Run,
+            VerifyKind::Check => CheckKind::Syntax,
+        };
+        Some(Verifier { command, timeout, kind, check, source: VerifierSource::AutoDetected })
     }
 
     /// Pick a deterministic verifier for the files written this turn, following
@@ -2905,14 +2930,138 @@ impl Agent {
     /// a false failure blocking a correct answer is worse than a missed check).
     fn choose_verifier(&self, pending: &[std::path::PathBuf]) -> Option<(String, u64, VerifyKind)> {
         self.choose_verifier_with_source(pending)
-            .map(|(cmd, timeout, kind, _)| (cmd, timeout, kind))
+            .map(|v| (v.command, v.timeout, v.kind))
+    }
+
+    /// The project test suite that covers `path`, if there is one.
+    fn test_suite_for(&self, path: &std::path::Path) -> Option<TestSuite> {
+        let state = self.session.verification.as_ref().expect("agent verification initialized");
+        let relative = path.strip_prefix(&state.project_root).ok()?;
+        TestSuite::covering(&state.project_root, relative, &state.source_hashes)
+    }
+
+    /// Take `path` off the pending list because a check of this kind passed.
+    fn credit(&mut self, path: &std::path::Path, kind: CheckKind, pending: &mut Vec<std::path::PathBuf>) {
+        pending.retain(|p| p != path);
+        let shown = self.receipt_path(path.to_path_buf());
+        self.with_receipt(|r| {
+            r.record_proof(&shown, kind);
+            if kind < CheckKind::Custom {
+                r.untested.get_or_insert_with(|| "no tests found".to_string());
+            }
+        });
+    }
+
+    fn record_gate_check(&mut self, command: &str, kind: CheckKind, passed: bool, duration_ms: u64) {
+        let check = Check {
+            command: self.receipt_text(command),
+            kind,
+            origin: CheckOrigin::Gate,
+            passed,
+            duration_ms,
+        };
+        self.with_receipt(|r| r.record_check(check));
+        let safe_command = crate::security::redact(command, self.config.api_key.as_deref());
+        obs::log_verification(&safe_command, duration_ms, true, passed);
+    }
+
+    /// Run one of the gate's own commands under the session's rules and
+    /// approvals, and confirm it left the source files as it found them.
+    async fn run_gate_command(
+        &mut self,
+        tool: &str,
+        command: &str,
+        timeout: u64,
+        source: VerifierSource,
+        pending: &mut Vec<std::path::PathBuf>,
+    ) -> GateRun {
+        let root = self.config.abs_codebase_path();
+        let args = [
+            ("command".to_string(), Value::String(command.to_string())),
+            ("timeout".to_string(), Value::Number(timeout.into())),
+        ].into_iter().collect();
+        if let Decision::Deny(rule) = self.permissions.evaluate(tool, &args, &root) {
+            return GateRun::Refused(format!("verification command blocked by permission rule '{}'", rule));
+        }
+        if !self.approve_verifier(tool, &args, source).await {
+            return GateRun::Refused("verification command was declined by the user".to_string());
+        }
+        let timer = obs::Timer::start();
+        let before = match source_snapshot(&root) {
+            Ok(snapshot) => snapshot,
+            Err(_) => {
+                self.session.verification.as_mut().unwrap().scan_incomplete = true;
+                self.recovery_ready = false;
+                return GateRun::SourcesUnreadable;
+            }
+        };
+        let (mut ok, mut output) = match self.invoke_tool(tool, args).await {
+            Ok(text) => (true, text),
+            Err(e) => (false, format!("Error: {:#}", e)),
+        };
+        if self.is_cancelled() && !ok {
+            return GateRun::Cancelled;
+        }
+        match source_snapshot(&root) {
+            Ok(after) if after != before => {
+                let changes = shell_changes(&relative_snapshot(&root, before), &relative_snapshot(&root, after));
+                self.with_receipt(|r| changes.into_iter().for_each(|c| r.record_change(c)));
+                self.refresh_verification();
+                *pending = self.pending_verification();
+                output = "Error: the verifier changed source files; rerun against the final contents".into();
+                ok = false;
+            }
+            Err(_) => {
+                self.session.verification.as_mut().unwrap().scan_incomplete = true;
+                self.recovery_ready = false;
+                output = "Error: source files could not be inspected after verification".into();
+                ok = false;
+            }
+            _ => {}
+        }
+        info!("verify-gate ran `{}`", crate::security::redact(command, self.config.api_key.as_deref()));
+        GateRun::Finished { ok, output, duration_ms: timer.elapsed_ms() }
+    }
+
+    /// Run a test suite with the first of its runners that is installed.
+    async fn run_test_suite(&mut self, suite: TestSuite, pending: &mut Vec<std::path::PathBuf>) -> TestRun {
+        let state = self.session.verification.as_ref().expect("agent verification initialized");
+        for command in suite.commands(&state.project_root, &state.source_hashes) {
+            let run = self
+                .run_gate_command("bash", &command, test_suite::TIMEOUT_SECS, VerifierSource::AutoDetected, pending)
+                .await;
+            let (ok, output, duration_ms) = match run {
+                GateRun::Finished { ok, output, duration_ms } => (ok, output, duration_ms),
+                GateRun::Refused(reason) => return TestRun::NotRun(format!("tests not run: {reason}")),
+                GateRun::SourcesUnreadable => return TestRun::SourcesUnreadable,
+                GateRun::Cancelled => return TestRun::Cancelled,
+            };
+            match suite.judge(ok, &output) {
+                Verdict::RunnerMissing => continue,
+                Verdict::NoTests => return TestRun::NotRun("no tests found".to_string()),
+                Verdict::Passed => {
+                    self.record_gate_check(&command, CheckKind::Test, true, duration_ms);
+                    return TestRun::Passed;
+                }
+                Verdict::Failed => {
+                    self.record_gate_check(&command, CheckKind::Test, false, duration_ms);
+                    return TestRun::Failed { command, output };
+                }
+            }
+        }
+        TestRun::NotRun("tests not run: no test runner is installed".to_string())
     }
 
     /// The verify-before-done gate. Called when the model produces a final
-    /// answer (no tool calls). If it wrote runnable code this turn that no
-    /// deterministic check has passed, run the check now (the harness runs it,
-    /// not the model) and feed the raw result back rather than trusting "it
-    /// works". Bounded by `max_verify_retries` and the outer iteration cap.
+    /// answer (no tool calls). If it wrote source this turn that no
+    /// deterministic check has passed, run the checks now (the harness runs
+    /// them, not the model) and feed a raw failure back rather than trusting
+    /// "it works". Bounded by `max_verify_retries` and the outer iteration cap.
+    ///
+    /// Two rounds. Each file first gets the cheap check for its language: does
+    /// it compile, parse or start? Then the project's own tests run once over
+    /// everything they cover, because code that starts can still be wrong. A
+    /// user-supplied command replaces both.
     ///
     /// Conservatism is the safety property: when we can't confidently verify
     /// (gate off, no checker, missing toolchain, retries spent) we accept the
@@ -2954,6 +3103,12 @@ impl Agent {
                 "the code-running tools are disabled, so it was not run",
             )));
         }
+        // The model was shown failing tests this turn and changed nothing: it
+        // has no fix, or the failure was there before. Asking again won't help.
+        let nothing_changed = self.failed_tests_at == Some(self.mutations);
+        if let Some(failure) = self.gate_failure.as_deref().filter(|_| nothing_changed) {
+            return GateOutcome::Accept(Some(unverified_note(&tests_still_fail(failure))));
+        }
         if *budget == 0 {
             let why = last_failure
                 .as_deref()
@@ -2964,119 +3119,163 @@ impl Agent {
                 why
             ))));
         }
+        self.with_receipt(|r| r.untested = None);
 
-        loop {
+        // Round one. A file that a test suite also covers stays pending until
+        // the tests have run, so an interruption can't leave it half-verified.
+        let mut awaiting_tests: Vec<(std::path::PathBuf, Option<CheckKind>)> = Vec::new();
+        let mut refused = false;
+        let mut unverified: Option<String> = loop {
             if self.is_cancelled() {
                 return GateOutcome::Cancelled;
             }
-            let Some((command, timeout, kind, source)) = self.choose_verifier_with_source(pending) else {
-                let reason = if pending.is_empty() && self.session.verification.as_ref().unwrap().scan_incomplete {
+            let todo: Vec<_> = pending
+                .iter()
+                .filter(|path| !awaiting_tests.iter().any(|(waiting, _)| waiting == *path))
+                .cloned()
+                .collect();
+            let Some(verifier) = self.choose_verifier_with_source(&todo) else {
+                let interrupted = todo.is_empty() && self.session.verification.as_ref().unwrap().scan_incomplete;
+                break Some(if interrupted {
                     "a previous scan or operation was interrupted and no verifier is configured to re-verify the workspace"
                 } else {
                     "no automatic checker is wired up for the remaining files"
-                };
-                return GateOutcome::Accept(Some(unverified_note(reason)));
+                }.to_string());
             };
             // A project check covers only its language; a per-file command covers
             // only that file. An explicit project-wide override covers all files.
-            let covered: Vec<_> = pending.iter().filter(|path| {
+            let covered: Vec<_> = todo.iter().filter(|path| {
                 self.choose_verifier(&[(*path).clone()])
-                    .is_some_and(|(cmd, _, k)| cmd == command && k == kind)
+                    .is_some_and(|(cmd, _, k)| cmd == verifier.command && k == verifier.kind)
             }).cloned().collect();
-            let tool = match kind { VerifyKind::Run => "smoke_run", VerifyKind::Check => "bash" };
-            let args = [
-                ("command".to_string(), Value::String(command.clone())),
-                ("timeout".to_string(), Value::Number(timeout.into())),
-            ].into_iter().collect();
-            if let Decision::Deny(rule) = self.permissions.evaluate(tool, &args, &root) {
-                return GateOutcome::Accept(Some(unverified_note(&format!(
-                    "verification command blocked by permission rule '{}'",
-                    rule
-                ))));
-            }
-            if !self.approve_verifier(tool, &args, source).await {
-                return GateOutcome::Accept(Some(unverified_note(
-                    "verification command was declined by the user",
-                )));
-            }
-            let timer = obs::Timer::start();
-            let before = match source_snapshot(&self.config.abs_codebase_path()) {
-                Ok(snapshot) => snapshot,
-                Err(_) => {
-                    self.session.verification.as_mut().unwrap().scan_incomplete = true;
-                    self.recovery_ready = false;
+            let last = covered.len() == todo.len();
+            let tool = match verifier.kind { VerifyKind::Run => "smoke_run", VerifyKind::Check => "bash" };
+            let run = self
+                .run_gate_command(tool, &verifier.command, verifier.timeout, verifier.source, pending)
+                .await;
+            let (ok, output, duration_ms) = match run {
+                GateRun::Finished { ok, output, duration_ms } => (ok, output, duration_ms),
+                GateRun::Refused(reason) => {
+                    refused = true;
+                    break Some(reason);
+                }
+                GateRun::SourcesUnreadable => {
                     return GateOutcome::Accept(Some(unverified_note("source files could not be inspected")));
                 }
+                GateRun::Cancelled => return GateOutcome::Cancelled,
             };
-            let (exec_ok, mut result) = match self.invoke_tool(tool, args).await {
-                Ok(text) => (true, text),
-                Err(e) => (false, format!("Error: {:#}", e)),
+            let passed = ok && match verifier.kind {
+                VerifyKind::Check => true,
+                VerifyKind::Run => verifier_passed(VerifyKind::Run, &output),
             };
-            if self.is_cancelled() && !exec_ok {
-                return GateOutcome::Cancelled;
-            }
-            let mut snapshot_ok = true;
-            match source_snapshot(&self.config.abs_codebase_path()) {
-                Ok(after) if after != before => {
-                    let changes = shell_changes(&relative_snapshot(&root, before.clone()), &relative_snapshot(&root, after));
-                    self.with_receipt(|r| changes.into_iter().for_each(|c| r.record_change(c)));
-                    self.refresh_verification();
-                    *pending = self.pending_verification();
-                    result = "Error: the verifier changed source files; rerun against the final contents".into();
-                    snapshot_ok = false;
-                }
-                Err(_) => {
-                    self.session.verification.as_mut().unwrap().scan_incomplete = true;
-                    self.recovery_ready = false;
-                    result = "Error: source files could not be inspected after verification".into();
-                    snapshot_ok = false;
-                }
-                _ => {}
-            }
-            let dur = timer.elapsed_ms();
-            let safe_command = crate::security::redact(&command, self.config.api_key.as_deref());
-            info!("verify-gate ran `{}`", safe_command);
-            let passed = exec_ok
-                && snapshot_ok
-                && match kind {
-                    VerifyKind::Check => true,
-                    VerifyKind::Run => verifier_passed(VerifyKind::Run, &result),
-                };
-            let check = Check {
-                command: self.receipt_text(&command),
-                origin: CheckOrigin::Gate,
-                passed,
-                duration_ms: dur,
-            };
-            self.with_receipt(|r| r.record_check(check));
-            if passed {
-                self.gate_failure = None;
-                pending.retain(|path| !covered.contains(path));
-                self.set_pending_verification(pending);
-                obs::log_verification(&safe_command, dur, true, true);
-                if pending.is_empty() {
-                    if self.recovery_ready {
-                        self.session.verification.as_mut().unwrap().scan_incomplete = false;
-                        self.recovery_ready = false;
-                    }
-                    return GateOutcome::Accept(None);
-                }
+            if !passed && verifier.kind == VerifyKind::Run
+                && covered.iter().all(|path| self.test_suite_for(path).is_some())
+                && test_suite::is_package_import_error(
+                    &output, &self.session.verification.as_ref().unwrap().source_hashes)
+            {
+                awaiting_tests.extend(covered.into_iter().map(|path| (path, None)));
+                if last { break None; }
                 continue;
             }
-            obs::log_verification(&safe_command, dur, true, false);
-            if verifier_unavailable(&result) {
-                return GateOutcome::Accept(Some(unverified_note(
-                    "the checker tool was not available to run",
-                )));
+            self.record_gate_check(&verifier.command, verifier.check, passed, duration_ms);
+            if passed {
+                self.gate_failure = None;
+                for path in covered {
+                    if verifier.check != CheckKind::Custom && self.test_suite_for(&path).is_some() {
+                        awaiting_tests.push((path, Some(verifier.check)));
+                    } else {
+                        self.credit(&path, verifier.check, pending);
+                    }
+                }
+                self.set_pending_verification(pending);
+                if last { break None; }
+                continue;
             }
-            self.gate_failure = Some(failure_gist(&result).to_string());
+            if verifier_unavailable(&output) {
+                break Some("the checker tool was not available to run".to_string());
+            }
+            self.gate_failure = Some(failure_gist(&output).to_string());
             *budget -= 1;
-            *last_failure = Some(result.clone());
+            *last_failure = Some(output.clone());
             return GateOutcome::Retry(format!(
                 "[verify] Changes remain unverified. I ran `{}` and it failed:\n\n{}\n\nFix the problem above, then finish.",
-                crate::security::redact(&command, self.config.api_key.as_deref()), result
+                crate::security::redact(&verifier.command, self.config.api_key.as_deref()), output
             ));
+        };
+
+        // Round two: the project's tests, over every pending file they cover,
+        // including ones no other checker handles (a deleted module, say).
+        let mut suites: Vec<TestSuite> = pending.iter().filter_map(|path| self.test_suite_for(path)).collect();
+        suites.sort();
+        suites.dedup();
+        let any_suite = !suites.is_empty();
+        for suite in suites {
+            let covered: Vec<_> = pending.iter()
+                .filter(|path| self.test_suite_for(path) == Some(suite))
+                .cloned()
+                .collect();
+            let run = if refused {
+                TestRun::NotRun("tests not run".to_string())
+            } else {
+                self.run_test_suite(suite, pending).await
+            };
+            match run {
+                TestRun::Passed => {
+                    self.gate_failure = None;
+                    self.failed_tests_at = None;
+                    for path in &covered {
+                        self.credit(path, CheckKind::Test, pending);
+                    }
+                }
+                TestRun::NotRun(why) => {
+                    self.with_receipt(|r| r.untested = Some(why.clone()));
+                    for path in &covered {
+                        match awaiting_tests.iter().find(|(waiting, _)| waiting == path) {
+                            Some((_, Some(kind))) => self.credit(path, *kind, pending),
+                            Some((_, None)) => {
+                                unverified.get_or_insert_with(|| {
+                                    format!("a package module cannot be run on its own ({why})")
+                                });
+                            }
+                            None => {} // round one already said why
+                        }
+                    }
+                }
+                TestRun::Failed { command, output } => {
+                    let failure = test_suite::failure_line(&output);
+                    self.gate_failure = Some(failure.clone());
+                    self.failed_tests_at = Some(self.mutations);
+                    self.set_pending_verification(pending);
+                    // Failing already, and no tool has run since: not this turn's doing.
+                    if nothing_changed {
+                        return GateOutcome::Accept(Some(unverified_note(&tests_still_fail(&failure))));
+                    }
+                    *budget -= 1;
+                    *last_failure = Some(failure);
+                    return GateOutcome::Retry(format!(
+                        "[verify] The project's tests fail. I ran `{}`:\n\n{}\n\n\
+                         Fix what your change broke, then finish. If a test was already failing \
+                         before your change, leave it alone and say so.",
+                        command, output
+                    ));
+                }
+                TestRun::SourcesUnreadable => {
+                    return GateOutcome::Accept(Some(unverified_note("source files could not be inspected")));
+                }
+                TestRun::Cancelled => return GateOutcome::Cancelled,
+            }
         }
+        self.set_pending_verification(pending);
+        if pending.is_empty() && any_suite {
+            unverified = None; // the tests covered what round one could not
+        } else if !pending.is_empty() {
+            unverified.get_or_insert_with(|| "some files were not checked".to_string());
+        }
+        if unverified.is_none() && self.recovery_ready {
+            self.session.verification.as_mut().unwrap().scan_incomplete = false;
+            self.recovery_ready = false;
+        }
+        GateOutcome::Accept(unverified.map(|reason| unverified_note(&reason)))
     }
 
     /// Enforce session policy (`--no-shell`, `--confine`, secret-path guard)
@@ -3215,6 +3414,7 @@ impl Agent {
         let pure_file_tool = matches!(tool_name, "write_file" | "edit_file" | "delete_file");
         let mut rollback_state = None;
         if mutating {
+            self.mutations += 1;
             self.refresh_verification();
             let root = self.config.abs_codebase_path();
             let external_source = args.get("path").and_then(|v| v.as_str())
@@ -5835,6 +6035,214 @@ mod tests {
         );
     }
 
+    /// A project whose one test needs `calc.add` to add. Uses `unittest`, so it
+    /// runs with or without pytest installed.
+    fn python_project_with_a_test(tag: &str) -> std::path::PathBuf {
+        let dir = fresh_temp_dir(tag);
+        std::fs::write(
+            dir.join("test_calc.py"),
+            "import unittest\nfrom calc import add\n\nclass AddTest(unittest.TestCase):\n    \
+             def test_add(self):\n        self.assertEqual(add(2, 3), 5)\n",
+        )
+        .unwrap();
+        dir
+    }
+
+    const WRONG_ADD: &str = "def add(a, b):\n    return a - b\n";
+    const RIGHT_ADD: &str = "def add(a, b):\n    return a + b\n";
+
+    #[tokio::test]
+    async fn verify_gate_rejects_code_that_fails_the_projects_tests() {
+        if !python3_available() {
+            eprintln!("skipping verify_gate_rejects_code_that_fails_the_projects_tests: no python3");
+            return;
+        }
+        let dir = python_project_with_a_test("gate-tests");
+        let mut agent = scripted_agent(dir, vec![
+            response("", vec![write_call("1", "calc.py", WRONG_ADD)]),
+            // calc.py runs without crashing, but the project's test fails.
+            response("add() works.", vec![]),
+            response("", vec![write_call("2", "calc.py", RIGHT_ADD)]),
+            response("Fixed.", vec![]),
+        ]);
+        assert_eq!(agent.run_turn("implement add").await.unwrap(), "Fixed.");
+        assert!(
+            agent.conversation.get_messages().iter()
+                .any(|m| m.content.contains("[verify]") && m.content.contains("test_add")),
+            "the failing test's output should have been fed back"
+        );
+        let receipt = agent.take_receipt().unwrap();
+        assert_eq!(receipt.status, ReceiptStatus::Verified);
+        assert_eq!(receipt.changes[0].checked_by, Some(CheckKind::Test));
+        assert_eq!(test_runs(&receipt), [false, true]);
+        assert!(receipt.render_text(false).contains("1/1 files · tests passed"), "{receipt:?}");
+    }
+
+    /// Outcomes of the test-suite runs on a receipt, in order.
+    fn test_runs(receipt: &crate::receipt::Receipt) -> Vec<bool> {
+        receipt.checks.iter().filter(|c| c.kind == CheckKind::Test).map(|c| c.passed).collect()
+    }
+
+    fn verify_messages(agent: &Agent) -> usize {
+        agent.conversation.get_messages().iter().filter(|m| m.content.starts_with("[verify]")).count()
+    }
+
+    #[tokio::test]
+    async fn receipt_does_not_claim_tests_that_never_ran() {
+        if !python3_available() {
+            eprintln!("skipping receipt_does_not_claim_tests_that_never_ran: no python3");
+            return;
+        }
+        // No tests in the project at all.
+        let mut agent = scripted_agent(fresh_temp_dir("gate-no-tests"), vec![
+            response("", vec![write_call("1", "calc.py", WRONG_ADD)]),
+            response("Done.", vec![]),
+        ]);
+        assert_eq!(agent.run_turn("implement add").await.unwrap(), "Done.");
+        let receipt = agent.take_receipt().unwrap();
+        assert_eq!(receipt.changes[0].checked_by, Some(CheckKind::Run));
+        assert!(receipt.render_text(false).contains("1/1 files · ran (no tests found)"));
+
+        // Tests exist, but a rule forbids running them.
+        let mut agent = scripted_agent(python_project_with_a_test("gate-denied-tests"), vec![
+            response("", vec![write_call("1", "calc.py", WRONG_ADD)]),
+            response("Done.", vec![]),
+        ]);
+        agent.add_deny_rule("bash(python3 -B -m *)").unwrap();
+        assert_eq!(agent.run_turn("implement add").await.unwrap(), "Done.");
+        let receipt = agent.take_receipt().unwrap();
+        assert!(test_runs(&receipt).is_empty());
+        assert_eq!(receipt.changes[0].checked_by, Some(CheckKind::Run));
+        let text = receipt.render_text(false);
+        assert!(text.contains("ran (tests not run: verification command blocked"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn cargo_project_without_tests_is_only_compiled() {
+        let dir = fresh_temp_dir("gate-cargo-untested");
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(
+            dir.join("Cargo.toml"),
+            "[package]\nname = \"untested\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("Cargo.lock"),
+            "# This file is automatically @generated by Cargo.\n# It is not intended for manual editing.\n\
+             version = 4\n\n[[package]]\nname = \"untested\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        let mut agent = scripted_agent(dir, vec![
+            response("", vec![write_call("1", "src/lib.rs", "pub fn add(a: i32, b: i32) -> i32 { a - b }\n")]),
+            response("Done.", vec![]),
+        ]);
+        assert_eq!(agent.run_turn("implement add").await.unwrap(), "Done.");
+        let receipt = agent.take_receipt().unwrap();
+        let source = receipt.changes.iter().find(|c| c.path == pb("src/lib.rs")).unwrap();
+        assert_eq!(source.checked_by, Some(CheckKind::Compile), "{receipt:?}");
+        assert_eq!(receipt.untested.as_deref(), Some("no tests found"));
+    }
+
+    #[tokio::test]
+    async fn failure_the_model_cannot_fix_is_reported_once_not_looped() {
+        if !python3_available() {
+            eprintln!("skipping failure_the_model_cannot_fix_is_reported_once_not_looped: no python3");
+            return;
+        }
+        let dir = python_project_with_a_test("gate-known-failure");
+        std::fs::write(dir.join("calc.py"), WRONG_ADD).unwrap(); // broken before the turn
+        let mut agent = scripted_agent(dir, vec![
+            response("", vec![write_call("1", "greet.py", "print('hi')\n")]),
+            response("Added greet.py.", vec![]),
+            response("test_add already failed before my change.", vec![]),
+            response("It prints hi.", vec![]),
+            response("", vec![write_call("2", "greet.py", "print('hello')\n")]),
+            response("Changed.", vec![]),
+            response("test_add still fails; unrelated.", vec![]),
+        ]);
+        let reply = agent.run_turn("add a greeting").await.unwrap();
+        assert!(reply.starts_with("test_add already failed"), "{reply}");
+        assert!(reply.contains("the project's tests still fail (FAILED") || reply.contains("still fail (1 failed"), "{reply}");
+        assert_eq!(verify_messages(&agent), 1);
+        let receipt = agent.take_receipt().unwrap();
+        assert_eq!(receipt.status, ReceiptStatus::Unverified);
+        assert_eq!(test_runs(&receipt), [false], "nothing changed, so nothing to run again");
+
+        // A turn that only answers a question is not sent off to fix it either.
+        let reply = agent.run_turn("what does it do?").await.unwrap();
+        assert!(reply.starts_with("It prints hi."), "{reply}");
+        assert_eq!(verify_messages(&agent), 1);
+        assert_eq!(agent.take_receipt().unwrap().status, ReceiptStatus::Unverified);
+
+        // Another edit could be what is breaking them, so that is worth asking.
+        agent.run_turn("say hello").await.unwrap();
+        assert_eq!(verify_messages(&agent), 2);
+    }
+
+    #[tokio::test]
+    async fn package_modules_are_judged_by_the_tests() {
+        if !python3_available() {
+            eprintln!("skipping package_modules_are_judged_by_the_tests: no python3");
+            return;
+        }
+        let dir = python_project_with_a_test("gate-package");
+        std::fs::write(dir.join("calc.py"), "from mathlib.ops import add\n").unwrap();
+        let ops = |body: &str| format!("from . import names\n\ndef add(a, b):\n    {body}\n");
+        let mut agent = scripted_agent(dir, vec![
+            response("", vec![
+                write_call("1", "mathlib/__init__.py", ""),
+                write_call("2", "mathlib/names.py", "ADD = '+'\n"),
+                write_call("3", "mathlib/ops.py", &ops("return a + b")),
+            ]),
+            response("Done.", vec![]),
+        ]);
+        // `python3 mathlib/ops.py` always fails on the relative import.
+        assert_eq!(agent.run_turn("implement add").await.unwrap(), "Done.");
+        let receipt = agent.take_receipt().unwrap();
+        assert_eq!(receipt.status, ReceiptStatus::Verified);
+        assert!(receipt.changes.iter().all(|c| c.checked_by == Some(CheckKind::Test)), "{receipt:?}");
+        assert!(receipt.checks.iter().all(|c| c.passed), "{receipt:?}");
+    }
+
+    #[tokio::test]
+    async fn tests_catch_a_deleted_module_no_checker_covers() {
+        if !python3_available() {
+            eprintln!("skipping tests_catch_a_deleted_module_no_checker_covers: no python3");
+            return;
+        }
+        let dir = python_project_with_a_test("gate-deleted");
+        std::fs::write(dir.join("calc.py"), RIGHT_ADD).unwrap();
+        let delete = ToolCall {
+            id: "1".into(),
+            name: "delete_file".into(),
+            arguments: json!({ "path": "calc.py" }),
+            parse_error: None,
+        };
+        let mut agent = scripted_agent(dir, vec![
+            response("", vec![delete]),
+            response("Removed unused calc.py.", vec![]),
+            response("", vec![write_call("2", "calc.py", RIGHT_ADD)]),
+            response("Restored calc.py; a test needs it.", vec![]),
+        ]);
+        assert_eq!(agent.run_turn("clean up").await.unwrap(), "Restored calc.py; a test needs it.");
+        assert_eq!(verify_messages(&agent), 1);
+    }
+
+    #[tokio::test]
+    async fn configured_check_replaces_the_tests() {
+        let dir = python_project_with_a_test("gate-custom");
+        let mut agent = scripted_agent(dir, vec![
+            response("", vec![write_call("1", "calc.py", WRONG_ADD)]),
+            response("Done.", vec![]),
+        ]);
+        agent.set_verify_cmd(Some("true".to_string()));
+        assert_eq!(agent.run_turn("implement add").await.unwrap(), "Done.");
+        let receipt = agent.take_receipt().unwrap();
+        assert_eq!(receipt.checks.len(), 1);
+        assert_eq!(receipt.changes[0].checked_by, Some(CheckKind::Custom));
+        assert!(receipt.render_text(false).contains("· your check passed\n"));
+    }
+
     #[tokio::test]
     async fn verify_gate_respects_retry_budget() {
         if !python3_available() {
@@ -6325,7 +6733,7 @@ mod tests {
 
     // ---- Receipts ----
 
-    use crate::receipt::{ChangeKind, CheckOrigin, ReceiptStatus};
+    use crate::receipt::{ChangeKind, CheckKind, CheckOrigin, ReceiptStatus};
 
     #[tokio::test]
     async fn receipt_for_read_only_turn_reports_no_changes() {
@@ -7260,9 +7668,10 @@ mod tests {
         agent.set_auto_approve(false);
         std::fs::write(root.join("app.py"), "print('hi')\n").unwrap();
 
-        let (_, _, _, source) = agent
+        let source = agent
             .choose_verifier_with_source(&[root.join("app.py")])
-            .unwrap();
+            .unwrap()
+            .source;
         assert_eq!(source, super::VerifierSource::ProjectVerifyFile);
 
         let mut pending = vec![root.join("app.py")];
@@ -10055,6 +10464,36 @@ enum GateOutcome {
     Cancelled,
 }
 
+/// A check the gate has chosen to run.
+struct Verifier {
+    command: String,
+    timeout: u64,
+    kind: VerifyKind,
+    /// What the receipt can say of the covered files if it passes.
+    check: CheckKind,
+    source: VerifierSource,
+}
+
+/// What came of running one gate command.
+enum GateRun {
+    /// It ran. `ok` is its exit status, not yet a judgement of the code.
+    Finished { ok: bool, output: String, duration_ms: u64 },
+    /// A permission rule or the user stopped it.
+    Refused(String),
+    SourcesUnreadable,
+    Cancelled,
+}
+
+/// What came of running a project's test suite.
+enum TestRun {
+    Passed,
+    Failed { command: String, output: String },
+    /// No test ran, for this reason; the files keep whatever check they passed.
+    NotRun(String),
+    SourcesUnreadable,
+    Cancelled,
+}
+
 /// Where a verify-gate command originated.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum VerifierSource {
@@ -10123,7 +10562,7 @@ fn verifier_passed(kind: VerifyKind, result: &str) -> bool {
 }
 
 /// Single-quote a string for safe interpolation into a `sh -c` command line.
-fn shell_quote(s: &str) -> String {
+pub(crate) fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', r"'\''"))
 }
 
@@ -10178,6 +10617,10 @@ const UNVERIFIED_PREFIX: &str = "⚠ Note: I could not verify this runs — ";
 /// is never misled into thinking the code was actually run and checked.
 fn unverified_note(reason: &str) -> String {
     format!("{}{}.", UNVERIFIED_PREFIX, reason)
+}
+
+fn tests_still_fail(failure: &str) -> String {
+    format!("the project's tests still fail ({failure})")
 }
 
 /// The bare reason inside an `unverified_note`, for the receipt.
@@ -10243,7 +10686,7 @@ fn shell_changes(
     before: &BTreeMap<std::path::PathBuf, String>,
     after: &BTreeMap<std::path::PathBuf, String>,
 ) -> Vec<FileChange> {
-    let change = |path: &std::path::PathBuf, kind| FileChange { path: path.clone(), kind, added: None, removed: None };
+    let change = |path: &std::path::PathBuf, kind| FileChange { path: path.clone(), kind, added: None, removed: None, checked_by: None };
     let changed = after.iter()
         .filter(|(path, hash)| before.get(*path) != Some(*hash))
         .map(|(path, _)| change(path, ChangeKind::Shell));

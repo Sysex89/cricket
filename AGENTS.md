@@ -10,7 +10,8 @@ only — `src/main.rs` is the entrypoint. Rust 1.89+ is required.
   use as the verification baseline. Filter with `cargo test <name-substring>`.
 - `cargo build --release` / `make build`; `make test`; `make dist` installs
   `~/.local/bin/cricket` plus a symlinked `cricket-run` wrapper and seeds
-  `~/.cricket/docs`.
+  `~/.cricket/docs`. Scripts find the binary through `scripts/target-dir`, since
+  Cargo config can move it out of `./target`.
 - `cargo run -- --list-tools` and explicit `cargo run -- -c "list_files(path='src')"`
   work without an API key.
 - GitHub Actions CI (`.github/workflows/ci.yml`) runs `cargo test` and
@@ -83,7 +84,10 @@ only — `src/main.rs` is the entrypoint. Rust 1.89+ is required.
 - `session.rs` & `git_undo.rs` — atomic OS-random session storage,
   writer-lifetime lock, v2 verification checkpoints, persisted `PlanChecklist`,
   and off-index `GIT_INDEX_FILE` + `git write-tree` `/undo` snapshots.
-- `receipt.rs` — per-turn harness receipt (`--receipt text|json|off`);
+- `test_suite.rs` — finds the test command covering a changed file and judges
+  the runner's output (passed / failed / no tests / runner missing).
+- `receipt.rs` — per-turn harness receipt (`--receipt text|json|off`), including
+  what kind of check each file passed (`CheckKind`);
   `judge.rs` — optional TypeSafe Jev claim checker (`--judge off|shadow|on`);
   `cache_audit.rs` — KV-cache prefix stability/hit-rate auditor; `preview.rs` —
   diff/command approval preview; `obs/mod.rs` — `CRICKET_OBS` JSONL telemetry;
@@ -120,7 +124,10 @@ only — `src/main.rs` is the entrypoint. Rust 1.89+ is required.
   SHA-256 snapshots across resume, and requires rescan + fresh checks after
   interruptions. Precedence: `--verify-cmd` > `CRICKET_VERIFY` >
   `.cricket/verify` > auto-detect (`cargo check`, `make`, `go build ./...`,
-  `tsc --noEmit`, Godot, per-file Python/shell/JS). `--no-verify`, `--no-shell`,
+  `tsc --noEmit`, Godot, per-file Python/shell/JS), then the project's tests
+  (cargo, Go, pytest/unittest, npm-style, `make test`). An explicit command
+  replaces both. Failing tests go back to the model once per change, then the
+  turn ends unverified. `--no-verify`, `--no-shell`,
   and `--plan` disable enforcement.
 - `search_docs` is suppressed under `--confine` and when `~/.cricket/docs` is
   empty; `load_skill` is advertised only when skills exist. Root instructions

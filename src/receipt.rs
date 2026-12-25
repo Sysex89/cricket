@@ -43,6 +43,8 @@ pub struct FileChange {
     /// `None` when unknown (e.g. `Shell` changes).
     pub added: Option<usize>,
     pub removed: Option<usize>,
+    /// The check that passed on the file's final contents, if any did.
+    pub checked_by: Option<CheckKind>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -54,9 +56,37 @@ pub enum CheckOrigin {
     Model,
 }
 
+/// What a check looks at, weakest evidence first. Parsing, compiling, starting
+/// and passing tests are very different claims, so the receipt names the one
+/// that was made.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckKind {
+    Syntax,
+    Compile,
+    Run,
+    /// A command the user configured; only they know what it proves.
+    Custom,
+    Test,
+}
+
+impl CheckKind {
+    /// What can be said of a file once a check of this kind has passed.
+    fn proof(self) -> &'static str {
+        match self {
+            CheckKind::Syntax => "syntax only",
+            CheckKind::Compile => "compiled",
+            CheckKind::Run => "ran",
+            CheckKind::Custom => "your check passed",
+            CheckKind::Test => "tests passed",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Check {
     pub command: String,
+    pub kind: CheckKind,
     pub origin: CheckOrigin,
     pub passed: bool,
     pub duration_ms: u64,
@@ -92,6 +122,9 @@ pub struct Receipt {
     pub checks: Vec<Check>,
     /// Files still pending at turn end, with the harness's reason.
     pub unverified: Vec<Unverified>,
+    /// Why some checked files were not covered by a test run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub untested: Option<String>,
     /// Suspicious prose claims flagged by the optional Jev claim checker.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub claims: Vec<String>,
@@ -123,6 +156,7 @@ impl Receipt {
             changes: Vec::new(),
             checks: Vec::new(),
             unverified: Vec::new(),
+            untested: None,
             claims: Vec::new(),
             prompt_tokens: 0,
             completion_tokens: 0,
@@ -155,12 +189,20 @@ impl Receipt {
             _ => Edited,
         };
         existing.kind = kind;
+        existing.checked_by = None; // that check saw the earlier contents
         existing.added = sum_opt(existing.added, change.added);
         existing.removed = sum_opt(existing.removed, change.removed);
     }
 
     pub fn record_check(&mut self, check: Check) {
         self.checks.push(check);
+    }
+
+    /// Note that a check of this kind passed on `path` as it now stands.
+    pub fn record_proof(&mut self, path: &Path, kind: CheckKind) {
+        if let Some(change) = self.changes.iter_mut().find(|c| c.path == path) {
+            change.checked_by = Some(kind);
+        }
     }
 
     #[cfg(test)]
@@ -210,6 +252,36 @@ impl Receipt {
             .filter(|c| self.unverified.iter().any(|u| u.path == c.path))
             .count();
         (total - pending, total)
+    }
+
+    /// What the covered files' checks showed, strongest first: `tests passed`,
+    /// or `tests passed: 2, syntax only: 1 (no tests found)` when they differ.
+    fn proof_summary(&self) -> String {
+        let mut counts: Vec<(Option<CheckKind>, usize)> = Vec::new();
+        for change in &self.changes {
+            if self.unverified.iter().any(|u| u.path == change.path) {
+                continue;
+            }
+            match counts.iter_mut().find(|(kind, _)| *kind == change.checked_by) {
+                Some((_, n)) => *n += 1,
+                None => counts.push((change.checked_by, 1)),
+            }
+        }
+        counts.sort_by(|a, b| b.0.cmp(&a.0));
+        let label = |kind: Option<CheckKind>| kind.map_or("no check needed", CheckKind::proof);
+        let mut summary = match counts.as_slice() {
+            [(kind, _)] => label(*kind).to_string(),
+            many => many
+                .iter()
+                .map(|(kind, n)| format!("{}: {n}", label(*kind)))
+                .collect::<Vec<_>>()
+                .join(", "),
+        };
+        let untested = counts.iter().any(|(kind, _)| kind.is_some_and(|k| k < CheckKind::Custom));
+        if let Some(why) = self.untested.as_ref().filter(|_| untested) {
+            summary.push_str(&format!(" ({why})"));
+        }
+        summary
     }
 
     pub fn to_json(&self) -> serde_json::Value {
@@ -333,7 +405,10 @@ impl Receipt {
 
         if !self.changes.is_empty() {
             let (covered, total) = self.verified_counts();
-            let row = format!("  {}{covered}/{total} files", pad("verified", LABEL_WIDTH));
+            let mut row = format!("  {}{covered}/{total} files", pad("verified", LABEL_WIDTH));
+            if covered > 0 {
+                row.push_str(&format!(" · {}", self.proof_summary()));
+            }
             rows.push(if color { row.bold().to_string() } else { row });
         }
 
@@ -541,12 +616,14 @@ mod tests {
             kind,
             added,
             removed,
+            checked_by: None,
         }
     }
 
     fn check(command: &str, origin: CheckOrigin, passed: bool, duration_ms: u64) -> Check {
         Check {
             command: command.to_string(),
+            kind: if command.contains("test") { CheckKind::Test } else { CheckKind::Run },
             origin,
             passed,
             duration_ms,
@@ -560,6 +637,8 @@ mod tests {
         r.record_change(change("scripts/run.sh", ChangeKind::Shell, None, None));
         r.record_check(check("cargo test parse_value", CheckOrigin::Gate, true, 2_100));
         r.record_check(check("python3 app.py", CheckOrigin::Model, false, 300));
+        r.record_proof(Path::new("src/tools/mod.rs"), CheckKind::Test);
+        r.record_proof(Path::new("src/tools/new_tool.rs"), CheckKind::Test);
         r.add_usage(8_000, 300);
         r.add_usage(412, 91);
         for _ in 0..3 {
@@ -735,7 +814,7 @@ mod tests {
         assert!(pending.contains("the last check still failed"), "{pending}");
         assert!(!pending.contains("Traceback"), "reason is cut to one line: {pending}");
 
-        assert!(row(&text, "verified", "files").ends_with("2/3 files"));
+        assert!(row(&text, "verified", "files").ends_with("2/3 files · tests passed"));
         let tokens = row(&text, "tokens", "in");
         assert!(tokens.contains("8,412 in / 391 out · 3 tool calls · mistral-small-latest · 14.2s"));
 
@@ -745,6 +824,48 @@ mod tests {
         assert_eq!(col(edited, "src/"), col(pending, "scripts"));
         assert_eq!(col(edited, "+14"), col(created, "+40"));
         assert_eq!(col(gate, "ok"), col(model, "FAIL"));
+    }
+
+    #[test]
+    fn verified_row_says_how_files_were_checked() {
+        let summary = |proofs: &[Option<CheckKind>], untested: Option<&str>| {
+            let mut r = Receipt::new("m");
+            for (i, proof) in proofs.iter().enumerate() {
+                let path = format!("f{i}");
+                r.record_change(change(&path, ChangeKind::Edited, Some(1), Some(0)));
+                if let Some(kind) = proof {
+                    r.record_proof(Path::new(&path), *kind);
+                }
+            }
+            r.untested = untested.map(str::to_string);
+            r.finish(vec![], false, 0);
+            let text = r.render_text(false);
+            row(&text, "verified", "files").split_once(" · ").unwrap().1.to_string()
+        };
+        use CheckKind::*;
+        assert_eq!(summary(&[Some(Test)], None), "tests passed");
+        assert_eq!(summary(&[Some(Run)], Some("no tests found")), "ran (no tests found)");
+        assert_eq!(summary(&[Some(Compile), Some(Compile)], None), "compiled");
+        assert_eq!(summary(&[None], None), "no check needed");
+        assert_eq!(
+            summary(&[Some(Syntax), Some(Test), None, Some(Test)], Some("no tests found")),
+            "tests passed: 2, syntax only: 1, no check needed: 1 (no tests found)"
+        );
+        // The reason belongs to weaker checks; it would mislead beside these.
+        assert_eq!(summary(&[Some(Test)], Some("no tests found")), "tests passed");
+        assert_eq!(summary(&[Some(Custom)], Some("no tests found")), "your check passed");
+    }
+
+    #[test]
+    fn editing_a_file_again_discards_its_proof() {
+        let mut r = Receipt::new("m");
+        r.record_change(change("a.py", ChangeKind::Edited, Some(1), Some(0)));
+        r.record_proof(Path::new("a.py"), CheckKind::Test);
+        assert_eq!(r.changes[0].checked_by, Some(CheckKind::Test));
+        r.record_change(change("a.py", ChangeKind::Edited, Some(1), Some(0)));
+        assert_eq!(r.changes[0].checked_by, None);
+        r.record_proof(Path::new("elsewhere.py"), CheckKind::Run); // not in this turn: ignored
+        assert_eq!(r.changes.len(), 1);
     }
 
     #[test]

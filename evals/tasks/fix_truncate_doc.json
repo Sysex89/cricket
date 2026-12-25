@@ -14,5 +14,5 @@
       "cmd": "./evals/graders/tests_pass.sh"
     }
   ],
-  "timeout_seconds": 120
+  "timeout_seconds": 300
 }

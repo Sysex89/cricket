@@ -389,15 +389,44 @@ and diagnostics.
 
 The harness tracks source edits and detects source changes around `bash`/Git
 calls via SHA-256 workspace snapshots, writing durable pre-operation checkpoints
-before every mutating call or verifier. Before finishing, pending files must be
-covered by a passing check: `--verify-cmd` > `CRICKET_VERIFY` > `.cricket/verify`
-> auto-detection (`cargo check`, `make`, `go build ./...`, `tsc --noEmit`,
-Godot, or per-file Python/shell/JS checks). Interrupted runs require a full
-rescan and fresh checks on resume.
+before every mutating call or verifier. Before finishing, every pending file must
+pass a check, in two rounds:
+
+1. **Does it build or start?** `cargo check`, `make`, `go build ./...`,
+   `tsc --noEmit`, Godot, or a per-file Python/shell/JS check.
+2. **Do the project's tests pass?** Whichever of these covers the changed files:
+
+| Files | Test command | Needs |
+|-------|--------------|-------|
+| Rust | `cargo test --quiet` | root `Cargo.toml` |
+| Go | `go test ./...` | `go.mod` and a `_test.go` file |
+| Python | `python3 -B -m pytest -q`, or `unittest discover` without pytest | a `test_*.py` or `*_test.py` file; uses `.venv` or `venv` if present |
+| JS/TS | `npm`, `pnpm`, `yarn` or `bun` `test` | a `test` script in `package.json` |
+| C/C++ | `make test` | a `test` target in the `Makefile` |
+
+A failure goes back to the model with the raw output. If the tests still fail and
+the model has changed nothing since, the turn ends as unverified, so tests that
+were already failing do not trap it in a loop. A test run may take 300 seconds.
+
+`--verify-cmd` > `CRICKET_VERIFY` > `.cricket/verify` replaces both rounds with
+your own command, for example `cargo check` where the test suite is slow.
+Interrupted runs require a full rescan and fresh checks on resume.
 
 After every turn, Cricket emits a **receipt** (`--receipt text|json|off`) built
 solely from harness observations: per-file diffstats, checks executed, files
-remaining unverified, token/cache usage, and duration. With `--judge shadow|on`
+remaining unverified, token/cache usage, and duration. Its `verified` line names
+the evidence: `tests passed`, `ran`, `compiled`, `syntax only` or
+`your check passed`, and says why when no test ran:
+
+```
+  changed     calc.py                  +2 −0   (created)
+  checked     python3 'calc.py'        ok     0.0s
+  checked     python3 -B -m pytest -q  ok     0.2s
+  verified    1/1 files · tests passed
+```
+
+In JSON, each change has `checked_by` and each check has `kind` (`syntax`,
+`compile`, `run`, `custom` or `test`). With `--judge shadow|on`
 (configured via `TYPESAFE_API_URL` and `TYPESAFE_API_KEY`), Cricket additionally
 evaluates the model's final prose with TypeSafe Jev (`jev-1.14.0`, fail-open)
 and flags claims of edits or passing tests when no edit or check was observed.
@@ -472,6 +501,7 @@ cricket/
     ├── security.rs           # Secret-path filtering, runtime key redaction, child env
     ├── session.rs            # Atomic locked session persistence, plan & checkpoints
     ├── skills.rs             # Progressive-disclosure SKILL.md catalog & loader
+    ├── test_suite.rs         # Finds the project's test command & judges its output
     ├── ui.rs                 # Typed async AgentEvent stream & PlainFrontend
     ├── worktree.rs           # Automatic isolated git worktree sessions
     ├── tui/                  # Full-screen ratatui + crossterm TUI (mod/app/markdown/render)

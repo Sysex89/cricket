@@ -29,6 +29,7 @@ mod sandbox;
 mod security;
 mod session;
 mod skills;
+mod test_suite;
 mod tools;
 mod tui;
 mod ui;
