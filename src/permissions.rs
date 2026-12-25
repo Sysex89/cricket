@@ -234,6 +234,45 @@ impl PermissionPolicy {
         }
         Decision::Ask
     }
+
+    /// Render a human-readable summary of active rules and isolation posture for `/permissions`.
+    pub fn format_report(
+        &self,
+        auto_approve: bool,
+        confine: bool,
+        sandboxed: bool,
+        allow_shell: bool,
+    ) -> String {
+        use std::fmt::Write as _;
+        let mut out = String::new();
+        out.push_str("Active Permissions & Isolation:\n");
+        let _ = writeln!(out, "  Auto-approve (-y):       {}", if auto_approve { "on" } else { "off" });
+        let _ = writeln!(out, "  Session allow all:       {}", if self.session_allow_all { "on" } else { "off" });
+        let _ = writeln!(out, "  Session allow edits:     {}", if self.session_allow_edits { "on" } else { "off" });
+        let _ = writeln!(out, "  Path confinement:        {}", if confine { "on (--confine)" } else { "off" });
+        let _ = writeln!(out, "  OS sandbox (bwrap):      {}", if sandboxed { "on (--sandbox)" } else { "off" });
+        let _ = writeln!(out, "  Shell & git tools:       {}", if allow_shell { "enabled" } else { "disabled (--no-shell)" });
+
+        out.push_str("\nDeny rules (always take precedence):\n");
+        if self.deny.is_empty() {
+            out.push_str("  (none)\n");
+        } else {
+            for rule in &self.deny {
+                let _ = writeln!(out, "  - {}", rule.raw);
+            }
+        }
+
+        out.push_str("\nAllow rules:\n");
+        if self.allow.is_empty() {
+            out.push_str("  (none)\n");
+        } else {
+            for rule in &self.allow {
+                let _ = writeln!(out, "  - {}", rule.raw);
+            }
+        }
+
+        out.trim_end().to_string()
+    }
 }
 
 fn load_rule_array(value: &Value, field: &str, path: &Path, out: &mut Vec<PermissionRule>) {

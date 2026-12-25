@@ -56,6 +56,15 @@ sha2 = "0.10"
 # Line diffs for per-turn change receipts
 similar = { version = "3.2", default-features = false, features = ["std", "text"] }
 
+# Persistent user configuration (~/.cricket/config.toml)
+toml = "0.8"
+
+# Pure-Rust font rasterization & SVG outline extraction for the Orbitron wordmark
+ab_glyph = "0.2"
+
+# Styled text types for the wordmark (full TUI backend arrives in Phase 4)
+ratatui = { version = "0.29", default-features = false }
+
 # Tree-sitter AST parsing for structural code navigation
 tree-sitter = "0.25"
 tree-sitter-rust = "0.24"

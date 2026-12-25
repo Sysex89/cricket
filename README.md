@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/cricket-li.svg" alt="Cricket L I" width="420">
+</p>
+
 # Cricket - A CLI Coding Agent
 
 A Rust-based CLI coding agent that navigates and modifies codebases by letting
@@ -131,7 +135,13 @@ statement with testable acceptance criteria, printing it before acting.
 ### Command Line Options
 
 ```
-Usage: cricket [OPTIONS]
+Usage: cricket [OPTIONS] [COMMAND]
+
+Commands:
+  auth    Manage provider authentication and inspect key resolution
+          (auth login [<provider>] [--no-browser] | auth status | auth logout <provider>)
+  local   Probe local Ollama and llama.cpp (llama-server) runtimes
+          (local [status | ollama | llamacpp])
 
 Options:
   -p, --path <DIRECTORY>            Codebase directory (default: current directory)
@@ -188,10 +198,25 @@ Options:
   -V, --version                     Print version
 ```
 
+### Persistent Config (`~/.cricket/config.toml`)
+
+Optional defaults can be stored in `~/.cricket/config.toml` (`$CRICKET_HOME/config.toml`),
+or saved from inside the REPL with `/setup save` (written atomically with `0o600`
+permissions; symlinks are rejected). Precedence is strictly:
+
+**CLI flags > environment variables > `config.toml` > compiled defaults.**
+
+```toml
+provider = "mistral"          # mistral | openai | openrouter | ollama | llamacpp
+model = "devstral-small-latest"
+compact_threshold = 24000
+```
+
 ### Environment Variables
 
 - `LLM_API_KEY` — API key for the LLM provider.
 - `LLM_API_URL` — custom API endpoint URL.
+- `CRICKET_PROVIDER` / `CRICKET_MODEL` — default provider and model overrides.
 - `CRICKET_HOME` — base directory for Cricket data (default: `~/.cricket`).
 - `CRICKET_VERIFY` — project verification command override (below `--verify-cmd`,
   above `.cricket/verify`).
@@ -237,23 +262,33 @@ library signatures.
 cricket
 ```
 
-Press `Ctrl-C` during an active turn to cancel the running LLM stream or tool
-call cleanly without exiting the REPL.
+All interactive meta-commands require a leading `/`. Bare words (even `quit` or
+`exit`) are passed straight to the model, and unknown `/foo` commands are rejected
+locally with nearest-command suggestions. Press `Ctrl-C` during an active turn to
+cancel cleanly, or `Ctrl-D` to exit.
 
 | Command | Description |
 |---------|-------------|
-| `help`, `?` | Show help |
-| `exit`, `quit`, `q` | Exit |
-| `clear`, `cls` | Clear the screen |
-| `tools`, `list-tools` | List available tools |
-| `sessions` | List saved sessions |
-| `save` | Save the current session to disk |
-| `new` | Start a fresh session (preserves pending workspace verification) |
-| `compact`, `/compact` | Mask stale tool outputs and summarize older history now |
-| `undo`, `/undo` | Revert file-tool edits (`write_file`, `edit_file`, `delete_file`) from the last turn |
-| `cache`, `/cache` | Show KV-cache prefix hashes, bust reasons, and hit rate |
-| `plan` | Enter read-only plan mode (offers execution after producing a plan) |
-| `plan off`, `execute` | Leave plan mode and allow changes |
+| `/help` | Show available commands and shortcuts |
+| `/about` | Show the Orbitron `"Cricket L I"` banner, version, and active environment |
+| `/model [list\|discover\|<id>]` | Inspect, list curated presets, discover live models, or hot-swap mid-session |
+| `/auth [status\|login\|logout]` | Inspect or manage provider authentication |
+| `/local [status\|ollama\|llamacpp]` | Probe local Ollama and `llama-server` instances |
+| `/setup [save]` | Inspect active configuration or persist defaults to `config.toml` (`0o600`) |
+| `/plan [on\|off\|status]` | Enter/leave read-only plan mode (offers execution after producing a plan) |
+| `/tools` | List available tools |
+| `/sessions` | List saved sessions |
+| `/resume <id\|latest>` | Resume a saved session by id (or `latest`) |
+| `/new` | Start a fresh session (preserves pending workspace verification) |
+| `/save` | Save the current session to disk |
+| `/compact` | Mask stale tool outputs and summarize older history now |
+| `/undo` | Revert file-tool edits (`write_file`, `edit_file`, `delete_file`) from the last turn |
+| `/cache` | Show KV-cache prefix hashes, bust reasons, and hit rate |
+| `/status` | Show session, model, context usage, sandbox, and verification status |
+| `/permissions` | Show active allow/deny rules and isolation flags |
+| `/clear` | Clear the terminal screen |
+| `/quit`, `/exit` | Exit interactive mode (`Ctrl-D` also exits) |
+| `! <command>` | Execute a shell command directly in `-p` (honors `--no-shell` & `--sandbox`) |
 | *anything else* | A natural-language request or an explicit `tool(...)` call |
 
 ## Isolation, Permissions, Hooks, and MCP
@@ -385,9 +420,12 @@ cricket/
 ├── scripts/
 │   └── cricket-run           # Wrapper: run against another folder, confined, repo key
 └── src/
-    ├── main.rs               # CLI entry point, worktree setup, interactive REPL
+    ├── main.rs               # CLI entry point, subcommands, worktree setup, REPL
     ├── agent.rs              # Agent loop, batching, compaction, undo, verify gate
-    ├── config.rs             # Config, system prompt, root & scoped instructions
+    ├── banner.rs             # Orbitron "Cricket L I" quadrant, Kitty RGBA & SVG renderer
+    ├── catalog.rs            # Curated model presets, live discovery & local probes
+    ├── commands.rs           # Strict '/' command router, suggestions & '!' shell parser
+    ├── config.rs             # Config, config.toml loader/saver, system prompt & scoped instructions
     ├── cache_audit.rs        # KV-cache prefix stability & hit-rate auditor
     ├── hooks.rs              # Global pre_tool_use / post_tool_use hook runner
     ├── judge.rs              # Optional TypeSafe Jev receipt claim checker

@@ -233,6 +233,8 @@ pub struct Agent {
     compact_enabled: bool,
     /// Estimated-token threshold that triggers compaction
     compact_threshold: usize,
+    /// True when the user explicitly pinned `--compact-threshold` or `config.toml`
+    compact_threshold_pinned: bool,
     /// Number of most-recent messages kept verbatim during compaction
     keep_recent: usize,
     /// Read-only planning mode: destructive tools are blocked
@@ -376,6 +378,7 @@ impl Agent {
             auto_save: true,
             compact_enabled: true,
             compact_threshold: 6000,
+            compact_threshold_pinned: false,
             keep_recent: 8,
             plan_mode: false,
             force_first_tool: true,
@@ -464,6 +467,173 @@ impl Agent {
     /// (Stage 1 observation masking triggers at 75% of this value). Clamped to at least 1000.
     pub fn set_compact_threshold(&mut self, tokens: usize) {
         self.compact_threshold = tokens.max(1000);
+        self.compact_threshold_pinned = true;
+    }
+
+    /// Apply a catalog-derived default compaction threshold unless the user
+    /// explicitly pinned one via `--compact-threshold` or `config.toml`.
+    pub fn apply_default_compact_threshold(&mut self, tokens: usize) {
+        if !self.compact_threshold_pinned {
+            self.compact_threshold = tokens.max(1000);
+        }
+    }
+
+    /// Current compaction threshold in estimated tokens.
+    pub fn compact_threshold(&self) -> usize {
+        self.compact_threshold
+    }
+
+    /// Current main/light model router.
+    pub fn router(&self) -> &ModelRouter {
+        &self.router
+    }
+
+    /// Whether the Linux bwrap OS sandbox is currently active.
+    pub fn is_sandboxed(&self) -> bool {
+        self.os_sandbox
+            .read()
+            .ok()
+            .and_then(|g| g.as_ref().map(|_| true))
+            .unwrap_or(false)
+    }
+
+    /// Format active permissions and isolation flags for `/permissions`.
+    pub fn permissions_report(&self) -> String {
+        self.permissions.format_report(
+            self.auto_approve,
+            self.confine,
+            self.is_sandboxed(),
+            self.allow_shell,
+        )
+    }
+
+    /// Format a concise status report for `/status`.
+    pub fn status_report(&self) -> String {
+        use std::fmt::Write as _;
+        let cp = crate::catalog::CatalogProvider::from_config(
+            self.config.provider,
+            self.config.api_url.as_deref(),
+        );
+        let ctx_tokens = self.effective_context_tokens();
+        let pct = (ctx_tokens.saturating_mul(100)) / self.compact_threshold.max(1);
+        let mut out = String::new();
+        out.push_str("Cricket Session Status\n");
+        let _ = writeln!(out, "  Session:           {}", self.session.id);
+        let _ = writeln!(out, "  Workspace:         {}", self.config.codebase_path.display());
+        let _ = writeln!(out, "  Provider:          {} ({})", cp.display_name(), self.config.provider);
+        let _ = writeln!(out, "  Model:             {}", self.config.model);
+        let _ = writeln!(out, "  Light model:       {}", self.router.light_model());
+        let _ = writeln!(
+            out,
+            "  Endpoint:          {}",
+            crate::config::redact_url_for_debug(&self.config.get_api_url())
+        );
+        if let Some(nc) = self.config.num_ctx {
+            let _ = writeln!(out, "  num_ctx:           {} tokens", nc);
+        }
+        let _ = writeln!(
+            out,
+            "  History:           {} messages (~{} / {} compact tokens, {}%)",
+            self.conversation.get_messages().len(),
+            ctx_tokens,
+            self.compact_threshold,
+            pct
+        );
+        let _ = writeln!(
+            out,
+            "  Session tokens:    {} prompt, {} completion ({} cached)",
+            self.total_usage.prompt_tokens,
+            self.total_usage.completion_tokens,
+            self.total_usage.cached_tokens
+        );
+        let _ = writeln!(
+            out,
+            "  Modes:             plan={}  verify={}  confine={}  sandbox={}  shell={}",
+            if self.plan_mode { "on" } else { "off" },
+            if self.verify_enabled { "on" } else { "off" },
+            if self.confine { "on" } else { "off" },
+            if self.is_sandboxed() { "on" } else { "off" },
+            if self.allow_shell { "on" } else { "off" },
+        );
+        out.trim_end().to_string()
+    }
+
+    /// Hot-swap the active model (and provider/endpoint if switching across
+    /// providers) without restarting the session or clearing conversation history.
+    pub async fn switch_model(
+        &mut self,
+        target: crate::catalog::ModelTarget,
+        key_search_root: &std::path::Path,
+        explicit_api_key: Option<&str>,
+    ) -> Result<String> {
+        let mut next_cfg = self.config.clone();
+        let provider_changed = next_cfg.provider != target.provider
+            || next_cfg.api_url != target.api_url;
+
+        next_cfg.provider = target.provider;
+        next_cfg.model = target.model.clone();
+        next_cfg.api_url = target.api_url.clone();
+        next_cfg.light_model = target.light_model.clone();
+        next_cfg.num_ctx = target.num_ctx.or(next_cfg.num_ctx);
+
+        if provider_changed {
+            next_cfg.api_key = crate::config::resolve_api_key(
+                next_cfg.provider,
+                explicit_api_key.map(str::to_string),
+                key_search_root,
+            );
+        }
+
+        let next_provider = crate::llm::providers::create_provider(&next_cfg)
+            .await
+            .context("Failed to initialize provider for target model")?;
+
+        self.config = next_cfg;
+        self.llm_provider = next_provider;
+        self.router = ModelRouter::new(
+            self.config.provider,
+            self.config.model.clone(),
+            self.config.light_model.clone(),
+        );
+        if let Some(threshold) = target.compact_threshold {
+            self.apply_default_compact_threshold(threshold);
+        }
+        self.session.model = self.config.model.clone();
+        self.refresh_offloader();
+
+        let mut summary = format!(
+            "Switched to {} ({})",
+            self.config.model,
+            target.catalog_provider.display_name()
+        );
+        if self.router.light_model() != self.config.model {
+            summary.push_str(&format!(" | light: {}", self.router.light_model()));
+        }
+        summary.push_str(&format!(" | compact: {} tokens", self.compact_threshold));
+        if let Some(nc) = self.config.num_ctx {
+            summary.push_str(&format!(" | num_ctx: {nc}"));
+        }
+        if self.config.provider != crate::Provider::Ollama && self.config.api_key.is_none() {
+            summary.push_str("\nWarning: no API key resolved for this provider (see /auth status).");
+        }
+        Ok(summary)
+    }
+
+    /// Execute a direct `! <cmd>` user shell command anchored to `-p`,
+    /// honoring `--no-shell` and `--sandbox`, without invoking the LLM.
+    pub async fn run_user_shell(&self, command: &str) -> Result<(i32, String)> {
+        if !self.allow_shell {
+            anyhow::bail!("Shell execution is disabled under --no-shell.");
+        }
+        let active_sandbox = self.os_sandbox.read().ok().and_then(|g| g.clone());
+        crate::tools::shell_tools::execute_user_shell(
+            command,
+            60,
+            &self.config.codebase_path,
+            active_sandbox.as_ref(),
+            self.config.api_key.as_deref(),
+        )
+        .await
     }
 
     /// Enter/leave read-only plan mode
@@ -7904,6 +8074,121 @@ for line in sys.stdin:
         allow_perms.add_allow_rule("mcp__mock__echo").unwrap();
         agent.set_permissions(allow_perms);
         assert_eq!(agent.run_tool_call(&echo_call).await.unwrap(), "hi");
+    }
+
+    #[tokio::test]
+    async fn switch_model_hot_swaps_settings_and_preserves_conversation_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config {
+            codebase_path: dir.path().to_path_buf(),
+            provider: crate::Provider::Mistral,
+            model: "mistral-small-latest".to_string(),
+            api_key: Some("dummy-mistral-key".to_string()),
+            ..Default::default()
+        };
+        let provider = Arc::new(MockProvider {
+            responses: Mutex::new(VecDeque::new()),
+            seen: Mutex::new(Vec::new()),
+        });
+        let mut agent = Agent::new(config, provider).unwrap();
+        agent.conversation.add_message("user", "keep this history");
+        agent.conversation.add_message("assistant", "acknowledged");
+        let original_sid = agent.session_id().to_string();
+
+        // Hot-swap within Mistral to a curated preset: unpinned compact_threshold scales.
+        let devstral = crate::catalog::resolve_model_target(
+            "devstral-small-latest",
+            agent.config().provider,
+            agent.config().api_url.as_deref(),
+        )
+        .unwrap();
+        let msg = agent
+            .switch_model(devstral, dir.path(), Some("dummy-mistral-key"))
+            .await
+            .unwrap();
+        assert!(msg.contains("devstral-small-latest"));
+        assert_eq!(agent.config().model, "devstral-small-latest");
+        assert_eq!(agent.session.model, "devstral-small-latest");
+        assert_eq!(agent.session_id(), original_sid);
+        assert_eq!(agent.compact_threshold(), 24_000);
+        assert_eq!(agent.router().light_model(), "ministral-3b-2512");
+        assert_eq!(agent.conversation.get_messages().len(), 2);
+        assert_eq!(agent.conversation.get_messages()[0].content, "keep this history");
+
+        // Pin compact_threshold, then hot-swap across providers to Ollama.
+        agent.set_compact_threshold(9_000);
+        let ollama = crate::catalog::resolve_model_target(
+            "qwen2.5-coder:7b",
+            agent.config().provider,
+            agent.config().api_url.as_deref(),
+        )
+        .unwrap();
+        agent.switch_model(ollama, dir.path(), None).await.unwrap();
+        assert_eq!(agent.config().provider, crate::Provider::Ollama);
+        assert_eq!(agent.config().model, "qwen2.5-coder:7b");
+        assert_eq!(agent.config().num_ctx, Some(16_384));
+        assert_eq!(agent.compact_threshold(), 9_000, "pinned compact_threshold must be preserved");
+        assert_eq!(agent.conversation.get_messages().len(), 2, "history must survive cross-provider swap");
+    }
+
+    #[tokio::test]
+    async fn run_user_shell_anchors_to_project_root_redacts_secrets_and_respects_no_shell() {
+        let dir = tempfile::tempdir().unwrap();
+        let canon = std::fs::canonicalize(dir.path()).unwrap();
+        let secret = "sk-user-shell-secret-999";
+        let config = Config {
+            codebase_path: dir.path().to_path_buf(),
+            api_key: Some(secret.to_string()),
+            ..Default::default()
+        };
+        let provider = Arc::new(MockProvider {
+            responses: Mutex::new(VecDeque::new()),
+            seen: Mutex::new(Vec::new()),
+        });
+        let mut agent = Agent::new(config, provider).unwrap();
+
+        let (code, out) = agent
+            .run_user_shell(&format!("pwd && printf 'leak={secret}\\n'"))
+            .await
+            .unwrap();
+        assert_eq!(code, 0);
+        assert!(out.contains(&canon.display().to_string()), "got: {out}");
+        assert!(!out.contains(secret), "secret leaked: {out}");
+        assert!(out.contains("leak=<redacted>"), "got: {out}");
+
+        // Under --no-shell, direct `! <cmd>` must fail closed.
+        agent.set_allow_shell(false);
+        let err = agent.run_user_shell("echo hi").await.unwrap_err().to_string();
+        assert!(err.contains("--no-shell"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn status_and_permissions_reports_reflect_active_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config {
+            codebase_path: dir.path().to_path_buf(),
+            model: "devstral-small-latest".to_string(),
+            ..Default::default()
+        };
+        let provider = Arc::new(MockProvider {
+            responses: Mutex::new(VecDeque::new()),
+            seen: Mutex::new(Vec::new()),
+        });
+        let mut agent = Agent::new(config, provider).unwrap();
+        agent.set_plan_mode(true);
+        agent.set_confine(true);
+        agent.add_allow_rule("bash(cargo test:*)").unwrap();
+        agent.add_deny_rule("bash(rm -rf*)").unwrap();
+
+        let status = agent.status_report();
+        assert!(status.contains("devstral-small-latest"));
+        assert!(status.contains("plan=on"));
+        assert!(status.contains("confine=on"));
+
+        let perms = agent.permissions_report();
+        assert!(perms.contains("bash(cargo test:*)"));
+        assert!(perms.contains("bash(rm -rf*)"));
+        assert!(perms.contains("on (--confine)"));
     }
 }
 

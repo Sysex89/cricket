@@ -334,6 +334,43 @@ async fn execute_command_checked_with_sandbox(
     }
 }
 
+/// Execute a direct user `! <cmd>` shell invocation anchored to `cwd`,
+/// reusing the same process-group cleanup, environment allowlist, and optional
+/// `bwrap` OS sandbox as `bash`, without passing through the LLM.
+pub async fn execute_user_shell(
+    command: &str,
+    timeout: u64,
+    cwd: &std::path::Path,
+    sandbox: Option<&OsSandboxConfig>,
+    explicit_key: Option<&str>,
+) -> Result<(i32, String)> {
+    let timeout = timeout.clamp(1, MAX_TIMEOUT_SECS);
+    let cwd_str = cwd.to_string_lossy();
+    let Some(output) = run_with_timeout(command, timeout, Some(cwd_str.as_ref()), sandbox).await?
+    else {
+        anyhow::bail!(
+            "Command timed out after {}s and was killed: {}",
+            timeout,
+            redact(command, explicit_key)
+        );
+    };
+
+    let stdout_str = String::from_utf8_lossy(&output.stdout);
+    let stderr_str = String::from_utf8_lossy(&output.stderr);
+    let mut combined = String::new();
+    if !stdout_str.is_empty() {
+        combined.push_str(&stdout_str);
+    }
+    if !stderr_str.is_empty() {
+        if !combined.is_empty() && !combined.ends_with('\n') {
+            combined.push('\n');
+        }
+        combined.push_str(&stderr_str);
+    }
+    let exit_code = output.status.code().unwrap_or(-1);
+    Ok((exit_code, redact(&combined, explicit_key)))
+}
+
 /// Default grace period for a smoke run: long enough for a GUI/server to finish
 /// starting up, short enough not to stall the agent.
 const SMOKE_DEFAULT_TIMEOUT_SECS: u64 = 5;

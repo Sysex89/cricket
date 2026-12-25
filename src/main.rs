@@ -1,14 +1,17 @@
 use anyhow::{Context, Result};
-use clap::{Parser, ValueEnum};
+use clap::{Parser, Subcommand, ValueEnum};
 use dirs;
 use env_logger;
 use log::{debug, error, info, warn};
 use rustyline::{DefaultEditor, Result as RLResult};
-use std::io::IsTerminal;
-use std::path::PathBuf;
+use std::io::{IsTerminal, Write as _};
+use std::path::{Path, PathBuf};
 
 mod agent;
+mod banner;
 mod cache_audit;
+mod catalog;
+mod commands;
 mod config;
 mod hooks;
 mod judge;
@@ -27,7 +30,11 @@ mod tools;
 mod worktree;
 
 use agent::Agent;
-use config::Config;
+use catalog::CatalogProvider;
+use commands::{
+    AuthAction, LocalTarget, ModelAction, PlanAction, ReplInput, SetupAction, SlashCommand,
+};
+use config::{Config, UserConfig};
 use receipt::ReceiptFormat;
 
 /// Cricket - A CLI coding agent for codebase operations
@@ -37,17 +44,20 @@ use receipt::ReceiptFormat;
 #[command(version = "0.1.0")]
 #[command(about = "A CLI coding agent that helps you navigate and modify codebases", long_about = None)]
 struct Args {
+    #[command(subcommand)]
+    subcommand: Option<CliCommand>,
+
     /// Path to the codebase directory (default: current directory)
     #[arg(short, long, value_name = "DIRECTORY")]
     path: Option<PathBuf>,
 
-    /// LLM provider to use
-    #[arg(long, value_enum, default_value = "mistral")]
-    provider: Provider,
+    /// LLM provider to use [default: mistral]
+    #[arg(long, value_enum, env = "CRICKET_PROVIDER")]
+    provider: Option<Provider>,
 
-    /// Model to use
-    #[arg(long, default_value = "mistral-small-latest")]
-    model: String,
+    /// Model to use [default: mistral-small-latest]
+    #[arg(long, env = "CRICKET_MODEL")]
+    model: Option<String>,
 
     /// Smaller model for light tasks like compaction summaries
     /// (default: ministral-3b-2512 on Mistral)
@@ -62,18 +72,18 @@ struct Args {
     #[arg(long, env = "LLM_API_URL")]
     api_url: Option<String>,
 
-    /// Maximum tokens in response
-    #[arg(long, default_value_t = 4096)]
-    max_tokens: usize,
+    /// Maximum tokens in response [default: 4096]
+    #[arg(long)]
+    max_tokens: Option<usize>,
 
-    /// Temperature for sampling. Low by default for consistent tool-use
-    /// decisions; raise it for more varied prose.
-    #[arg(long, default_value_t = 0.2)]
-    temperature: f32,
+    /// Temperature for sampling [default: 0.2]. Low by default for consistent
+    /// tool-use decisions; raise it for more varied prose.
+    #[arg(long)]
+    temperature: Option<f32>,
 
-    /// Timeout for LLM API requests in seconds
-    #[arg(long, value_name = "SECS", default_value_t = 30)]
-    timeout: u64,
+    /// Timeout for LLM API requests in seconds [default: 30]
+    #[arg(long, value_name = "SECS")]
+    timeout: Option<u64>,
 
     /// Enable verbose logging
     #[arg(short, long)]
@@ -87,9 +97,9 @@ struct Args {
     #[arg(short, long, value_name = "COMMAND")]
     command: Option<String>,
 
-    /// Maximum LLM<->tool round trips per user turn
-    #[arg(long, default_value_t = 10)]
-    max_iterations: usize,
+    /// Maximum LLM<->tool round trips per user turn [default: 10]
+    #[arg(long)]
+    max_iterations: Option<usize>,
 
     /// Auto-approve destructive tool calls without prompting
     #[arg(short = 'y', long)]
@@ -184,9 +194,9 @@ struct Args {
     verify_cmd: Option<String>,
 
     /// How to print the per-turn receipt: what the harness saw change, which
-    /// checks ran, what is still unverified, and token use.
-    #[arg(long, value_enum, value_name = "FORMAT", default_value = "text")]
-    receipt: ReceiptFormat,
+    /// checks ran, what is still unverified, and token use [default: text].
+    #[arg(long, value_enum, value_name = "FORMAT")]
+    receipt: Option<ReceiptFormat>,
 
     /// Optional TypeSafe Jev receipt claim checker mode
     #[arg(long, value_enum, default_value = "off")]
@@ -221,6 +231,57 @@ struct Args {
     list_tools: bool,
 }
 
+#[derive(Subcommand, Debug, Clone, PartialEq, Eq)]
+enum CliCommand {
+    /// Manage provider authentication and inspect key resolution
+    Auth {
+        #[command(subcommand)]
+        action: AuthCliAction,
+    },
+    /// Probe local Ollama and llama.cpp (llama-server) runtimes
+    Local {
+        /// Runtime target to probe [default: status]
+        #[arg(value_enum, default_value = "status")]
+        target: LocalCliTarget,
+    },
+}
+
+#[derive(Subcommand, Debug, Clone, PartialEq, Eq)]
+enum AuthCliAction {
+    /// Log in to a provider (OAuth PKCE / guided key setup)
+    Login {
+        /// Provider name (mistral, openai, openrouter, ollama, llamacpp)
+        provider: Option<String>,
+        /// Avoid opening a browser (use manual code paste for SSH/headless)
+        #[arg(long)]
+        no_browser: bool,
+    },
+    /// Show configured providers and API key resolution sources
+    Status,
+    /// Remove stored credentials for a provider
+    Logout {
+        /// Provider name (mistral, openai, openrouter)
+        provider: String,
+    },
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
+enum LocalCliTarget {
+    Status,
+    Ollama,
+    Llamacpp,
+}
+
+impl From<LocalCliTarget> for LocalTarget {
+    fn from(t: LocalCliTarget) -> Self {
+        match t {
+            LocalCliTarget::Status => LocalTarget::Status,
+            LocalCliTarget::Ollama => LocalTarget::Ollama,
+            LocalCliTarget::Llamacpp => LocalTarget::Llamacpp,
+        }
+    }
+}
+
 #[derive(
     Copy,
     Clone,
@@ -233,7 +294,7 @@ struct Args {
     serde::Serialize,
     serde::Deserialize,
 )]
-enum Provider {
+pub(crate) enum Provider {
     /// Mistral AI API
     Mistral,
     /// OpenAI-compatible API
@@ -252,6 +313,148 @@ impl std::fmt::Display for Provider {
     }
 }
 
+/// Merged runtime settings resolved with strict precedence:
+/// CLI flags > env vars > `~/.cricket/config.toml` > compiled defaults.
+#[derive(Debug, Clone)]
+struct EffectiveSettings {
+    provider: Provider,
+    model: String,
+    light_model: Option<String>,
+    api_url: Option<String>,
+    max_tokens: usize,
+    temperature: f32,
+    timeout: u64,
+    max_iterations: usize,
+    stream: bool,
+    strict_tools: bool,
+    prompt_cache_key: Option<String>,
+    num_ctx: Option<usize>,
+    auto_save: bool,
+    compact: bool,
+    pinned_compact_threshold: Option<usize>,
+    default_compact_threshold: Option<usize>,
+    verify: bool,
+    verify_cmd: Option<String>,
+    receipt: ReceiptFormat,
+}
+
+fn parse_receipt_format(raw: &str) -> Result<ReceiptFormat> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "text" => Ok(ReceiptFormat::Text),
+        "json" => Ok(ReceiptFormat::Json),
+        "off" => Ok(ReceiptFormat::Off),
+        other => anyhow::bail!(
+            "Invalid receipt format '{other}' in config.toml (expected: text, json, off)"
+        ),
+    }
+}
+
+fn resolve_effective_settings(args: &Args, user_cfg: &UserConfig) -> Result<EffectiveSettings> {
+    let config_catalog_provider = match user_cfg.provider.as_deref() {
+        Some(raw) => Some(CatalogProvider::parse(raw).ok_or_else(|| {
+            anyhow::anyhow!(
+                "Invalid provider '{raw}' in config.toml (expected: mistral, openai, openrouter, ollama, llamacpp)"
+            )
+        })?),
+        None => None,
+    };
+
+    let provider = args
+        .provider
+        .or_else(|| config_catalog_provider.map(CatalogProvider::to_runtime_provider))
+        .unwrap_or(Provider::Mistral);
+
+    let api_url = args
+        .api_url
+        .clone()
+        .or_else(|| user_cfg.api_url.clone())
+        .or_else(|| {
+            // If `config.toml` selected `openrouter` or `llamacpp` and CLI did
+            // not override `--provider`, populate its canonical endpoint.
+            if args.provider.is_none() {
+                match config_catalog_provider {
+                    Some(cp @ (CatalogProvider::OpenRouter | CatalogProvider::Llamacpp)) => {
+                        Some(cp.default_api_url().to_string())
+                    }
+                    _ => None,
+                }
+            } else {
+                None
+            }
+        });
+
+    let model = args
+        .model
+        .clone()
+        .or_else(|| user_cfg.model.clone())
+        .unwrap_or_else(|| "mistral-small-latest".to_string());
+
+    let catalog_provider = CatalogProvider::from_config(provider, api_url.as_deref());
+    let preset = catalog::find_preset_for_provider(catalog_provider, &model);
+
+    let light_model = args
+        .light_model
+        .clone()
+        .or_else(|| user_cfg.light_model.clone());
+
+    let pinned_compact_threshold = args.compact_threshold.or(user_cfg.compact_threshold);
+    let default_compact_threshold = preset.map(|p| p.compact_threshold);
+
+    let num_ctx = user_cfg.num_ctx.or_else(|| preset.and_then(|p| p.num_ctx));
+
+    let receipt = match args.receipt {
+        Some(fmt) => fmt,
+        None => match user_cfg.receipt.as_deref() {
+            Some(raw) => parse_receipt_format(raw)?,
+            None => ReceiptFormat::Text,
+        },
+    };
+
+    Ok(EffectiveSettings {
+        provider,
+        model,
+        light_model,
+        api_url,
+        max_tokens: args.max_tokens.or(user_cfg.max_tokens).unwrap_or(4096),
+        temperature: args.temperature.or(user_cfg.temperature).unwrap_or(0.2),
+        timeout: args.timeout.or(user_cfg.timeout).unwrap_or(30),
+        max_iterations: args.max_iterations.or(user_cfg.max_iterations).unwrap_or(10),
+        stream: if args.no_stream {
+            false
+        } else {
+            user_cfg.stream.unwrap_or(true)
+        },
+        strict_tools: args.strict_tools || user_cfg.strict_tools.unwrap_or(false),
+        prompt_cache_key: args
+            .prompt_cache_key
+            .clone()
+            .or_else(|| user_cfg.prompt_cache_key.clone()),
+        num_ctx,
+        auto_save: if args.no_save {
+            false
+        } else {
+            user_cfg.auto_save.unwrap_or(true)
+        },
+        compact: if args.no_compact {
+            false
+        } else {
+            user_cfg.compact.unwrap_or(true)
+        },
+        pinned_compact_threshold,
+        default_compact_threshold,
+        verify: if args.no_verify {
+            false
+        } else {
+            user_cfg.verify.unwrap_or(true)
+        },
+        verify_cmd: args
+            .verify_cmd
+            .clone()
+            .or_else(|| user_cfg.verify_cmd.clone()),
+        receipt,
+    })
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = Args::parse();
@@ -267,13 +470,24 @@ async fn main() -> Result<()> {
             .init();
     }
 
-    info!("Starting Cricket CLI Agent");
-    debug!("Provider: {}, model: {}", args.provider, args.model);
-
-    // Build configuration. Resolve the API key first against the original
-    // codebase root (gitignored key.<provider> files are not in fresh worktrees).
+    // Load optional persistent defaults from $CRICKET_HOME/config.toml (rejecting symlinks).
+    let user_cfg = config::load_user_config().context("Failed to load config.toml")?;
+    let effective = resolve_effective_settings(&args, &user_cfg)?;
     let original_path = args.path.clone().unwrap_or_else(|| PathBuf::from("."));
-    let api_key = config::resolve_api_key(args.provider, args.api_key.clone(), &original_path);
+
+    // Handle setup/diagnostic subcommands early without creating worktrees,
+    // initializing an LLM client, or printing the banner.
+    if let Some(sub) = &args.subcommand {
+        return handle_cli_subcommand(sub, &args, &effective, &original_path).await;
+    }
+
+    info!("Starting Cricket CLI Agent");
+    debug!("Provider: {}, model: {}", effective.provider, effective.model);
+
+    // Resolve the API key against the original codebase root (gitignored
+    // key.<provider> files are not present in fresh worktrees).
+    let api_key =
+        config::resolve_api_key(effective.provider, args.api_key.clone(), &original_path);
 
     let active_worktree = if let Some(ref wt_name) = args.worktree {
         let wt = worktree::WorktreeSession::create(&original_path, Some(wt_name.as_str()))
@@ -290,20 +504,21 @@ async fn main() -> Result<()> {
     let codebase_path = active_worktree
         .as_ref()
         .map(|wt| wt.worktree_path.clone())
-        .unwrap_or(original_path);
+        .unwrap_or_else(|| original_path.clone());
 
     let config = Config {
         codebase_path,
-        provider: args.provider,
-        model: args.model.clone(),
-        light_model: args.light_model.clone(),
+        provider: effective.provider,
+        model: effective.model.clone(),
+        light_model: effective.light_model.clone(),
         api_key,
-        api_url: args.api_url.clone(),
-        max_tokens: args.max_tokens,
-        temperature: args.temperature,
-        timeout: args.timeout,
-        strict_tools: args.strict_tools,
-        prompt_cache_key: args.prompt_cache_key.clone(),
+        api_url: effective.api_url.clone(),
+        max_tokens: effective.max_tokens,
+        temperature: effective.temperature,
+        timeout: effective.timeout,
+        strict_tools: effective.strict_tools,
+        prompt_cache_key: effective.prompt_cache_key.clone(),
+        num_ctx: effective.num_ctx,
         ..Default::default()
     };
 
@@ -319,13 +534,15 @@ async fn main() -> Result<()> {
 
     // Create agent
     let mut agent = Agent::new(config.clone(), llm_provider)?;
-    agent.set_max_iterations(args.max_iterations);
+    agent.set_max_iterations(effective.max_iterations);
     agent.set_auto_approve(args.yes);
-    agent.set_stream(!args.no_stream);
-    agent.set_auto_save(!args.no_save);
-    agent.set_compaction(!args.no_compact);
-    if let Some(tokens) = args.compact_threshold {
+    agent.set_stream(effective.stream);
+    agent.set_auto_save(effective.auto_save);
+    agent.set_compaction(effective.compact);
+    if let Some(tokens) = effective.pinned_compact_threshold {
         agent.set_compact_threshold(tokens);
+    } else if let Some(tokens) = effective.default_compact_threshold {
+        agent.apply_default_compact_threshold(tokens);
     }
     agent.set_plan_mode(args.plan);
     agent.set_force_first_tool(!args.no_force_first_tool);
@@ -334,7 +551,10 @@ async fn main() -> Result<()> {
         agent
             .enable_os_sandbox(args.sandbox_allow_network)
             .context("Failed to initialize OS sandbox")?;
-        if let Some(common_dir) = active_worktree.as_ref().and_then(|wt| wt.git_common_dir.clone()) {
+        if let Some(common_dir) = active_worktree
+            .as_ref()
+            .and_then(|wt| wt.git_common_dir.clone())
+        {
             agent
                 .add_sandbox_writable_path(common_dir)
                 .context("Failed to mount git metadata for sandboxed worktree")?;
@@ -355,8 +575,8 @@ async fn main() -> Result<()> {
             .context("Failed to connect MCP servers")?;
     }
     agent.set_reprompt(args.reprompt);
-    agent.set_verify(!args.no_verify);
-    agent.set_verify_cmd(args.verify_cmd.clone());
+    agent.set_verify(effective.verify);
+    agent.set_verify_cmd(effective.verify_cmd.clone());
     for rule in &args.allow {
         agent
             .add_allow_rule(rule)
@@ -368,7 +588,7 @@ async fn main() -> Result<()> {
             .with_context(|| format!("Invalid --deny rule '{}'", rule))?;
     }
 
-    // List sessions and exit if requested
+    // List sessions and exit if requested (banner strictly suppressed).
     if args.list_sessions {
         let sessions = session::list_sessions().context("Failed to list sessions")?;
         if sessions.is_empty() {
@@ -376,13 +596,16 @@ async fn main() -> Result<()> {
         } else {
             println!("Saved sessions (most recent first):");
             for meta in sessions {
-                println!("  {}  ({} msgs)  {}", meta.id, meta.message_count, meta.preview);
+                println!(
+                    "  {}  ({} msgs)  {}",
+                    meta.id, meta.message_count, meta.preview
+                );
             }
         }
         return Ok(());
     }
 
-    // List tools and exit if requested
+    // List tools and exit if requested (banner strictly suppressed).
     if args.list_tools {
         println!("Available tools:");
         for (name, description) in agent.list_tools() {
@@ -392,10 +615,13 @@ async fn main() -> Result<()> {
     }
 
     // Resume a session if requested (explicit id wins over --continue).
-    let resume_id = args
-        .resume
-        .clone()
-        .or_else(|| if args.continue_last { session::latest_session_id() } else { None });
+    let resume_id = args.resume.clone().or_else(|| {
+        if args.continue_last {
+            session::latest_session_id()
+        } else {
+            None
+        }
+    });
     if let Some(id) = resume_id {
         let loaded = session::Session::load(&id)
             .with_context(|| format!("Could not resume session {}", id))?;
@@ -404,9 +630,12 @@ async fn main() -> Result<()> {
         info!("Resumed session {} ({} messages)", id, count);
     }
 
-    // Handle single command mode
+    // Handle single command mode (banner strictly suppressed).
     if let Some(command) = args.command {
-        info!("Executing command: {}", security::redact(&command, config.api_key.as_deref()));
+        info!(
+            "Executing command: {}",
+            security::redact(&command, config.api_key.as_deref())
+        );
         let result = agent.execute_command(&command).await;
         match result {
             // Streamed answers are already on stdout and come back empty.
@@ -419,17 +648,16 @@ async fn main() -> Result<()> {
                 // Error first, then the receipt of what the harness saw happen.
                 // Exit directly so anyhow doesn't print a second "Error:" line.
                 eprintln!("Error: {:#}", e);
-                emit_receipt(&mut agent, args.receipt);
+                emit_receipt(&mut agent, effective.receipt);
                 drop(agent);
                 if let Some(wt) = &active_worktree {
                     eprintln!("{}", wt.finish());
                 }
-                use std::io::Write;
                 let _ = std::io::stdout().flush();
                 std::process::exit(1);
             }
         }
-        emit_receipt(&mut agent, args.receipt);
+        emit_receipt(&mut agent, effective.receipt);
         let unverified = agent.last_turn_unverified();
         drop(agent);
         if let Some(wt) = &active_worktree {
@@ -440,10 +668,16 @@ async fn main() -> Result<()> {
         }
         return Ok(());
     }
+
     let interactive = args.interactive || args.command.is_none();
-    // Interactive mode
     if interactive {
-        let res = run_interactive_mode(&mut agent, args.receipt).await;
+        let res = run_interactive_mode(
+            &mut agent,
+            effective.receipt,
+            &original_path,
+            args.api_key.as_deref(),
+        )
+        .await;
         drop(agent);
         if let Some(wt) = &active_worktree {
             eprintln!("{}", wt.finish());
@@ -454,9 +688,91 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-async fn run_interactive_mode(agent: &mut Agent, receipt_format: ReceiptFormat) -> Result<()> {
-    info!("Starting interactive mode. Type 'exit', 'quit', or 'q' to exit.");
-    info!("Type 'help' for available commands.");
+async fn handle_cli_subcommand(
+    subcommand: &CliCommand,
+    args: &Args,
+    effective: &EffectiveSettings,
+    original_path: &Path,
+) -> Result<()> {
+    match subcommand {
+        CliCommand::Auth { action } => {
+            let mapped = match action {
+                AuthCliAction::Login {
+                    provider,
+                    no_browser,
+                } => AuthAction::Login {
+                    provider: provider.clone(),
+                    no_browser: *no_browser,
+                },
+                AuthCliAction::Status => AuthAction::Status,
+                AuthCliAction::Logout { provider } => AuthAction::Logout {
+                    provider: provider.clone(),
+                },
+            };
+            let output = commands::handle_auth_action(
+                &mapped,
+                effective.provider,
+                original_path,
+                &session::cricket_home(),
+                args.api_key.as_deref(),
+            )?;
+            println!("{output}");
+            Ok(())
+        }
+        CliCommand::Local { target } => {
+            let ollama_base = if effective.provider == Provider::Ollama {
+                effective
+                    .api_url
+                    .as_deref()
+                    .unwrap_or("http://127.0.0.1:11434")
+            } else {
+                "http://127.0.0.1:11434"
+            };
+            let llamacpp_base = if CatalogProvider::from_config(
+                effective.provider,
+                effective.api_url.as_deref(),
+            ) == CatalogProvider::Llamacpp
+            {
+                effective
+                    .api_url
+                    .as_deref()
+                    .unwrap_or("http://127.0.0.1:8080")
+            } else {
+                "http://127.0.0.1:8080"
+            };
+            let report =
+                commands::handle_local_action((*target).into(), ollama_base, llamacpp_base).await;
+            println!("{report}");
+            Ok(())
+        }
+    }
+}
+
+async fn run_interactive_mode(
+    agent: &mut Agent,
+    receipt_format: ReceiptFormat,
+    original_root: &Path,
+    explicit_api_key: Option<&str>,
+) -> Result<()> {
+    let stdout_is_tty = std::io::stdout().is_terminal();
+    if banner::should_show_banner(stdout_is_tty, false, false, false, receipt_format) {
+        let width = banner::terminal_width();
+        let use_color = std::env::var_os("NO_COLOR").is_none();
+        println!(
+            "{}",
+            banner::render_startup_banner(width, use_color, true)
+        );
+        let cp = CatalogProvider::from_config(
+            agent.config().provider,
+            agent.config().api_url.as_deref(),
+        );
+        println!(
+            "Cricket v{}  |  {} ({})  |  /help for commands, ! <cmd> for shell, Ctrl-D to exit\n",
+            env!("CARGO_PKG_VERSION"),
+            agent.config().model,
+            cp.display_name()
+        );
+    }
 
     let mut rl = DefaultEditor::new()?;
     let history_file = dirs::home_dir()
@@ -479,127 +795,86 @@ async fn run_interactive_mode(agent: &mut Agent, receipt_format: ReceiptFormat) 
                     warn!("Could not save history: {}", e);
                 }
 
-                if line.trim().is_empty() {
-                    continue;
-                }
-
-                match line.trim() {
-                    "exit" | "quit" | "q" => {
-                        info!("Goodbye!");
-                        break;
-                    }
-                    "help" | "?" => {
-                        print_help();
+                match commands::parse_repl_input(&line) {
+                    ReplInput::Empty => continue,
+                    ReplInput::UnknownCommand { name, suggestions } => {
+                        println!("{}", commands::format_unknown_command(&name, &suggestions));
                         continue;
                     }
-                    "clear" | "cls" => {
-                        // Clear screen - simple approach
-                        println!("\x1bc");
+                    ReplInput::InvalidUsage { message, .. } => {
+                        println!("{message}");
                         continue;
                     }
-                    "tools" | "list-tools" => {
-                        println!("Available tools:");
-                        for (name, description) in agent.list_tools() {
-                            println!("  {}: {}", name, description);
-                        }
-                        continue;
-                    }
-                    "sessions" => {
-                        match session::list_sessions() {
-                            Ok(sessions) if sessions.is_empty() => println!("No saved sessions."),
-                            Ok(sessions) => {
-                                for meta in sessions {
-                                    println!(
-                                        "  {}  ({} msgs)  {}",
-                                        meta.id, meta.message_count, meta.preview
-                                    );
+                    ReplInput::Shell(shell_cmd) => {
+                        match run_user_shell_cancellable(agent, &shell_cmd).await {
+                            Ok((code, output)) => {
+                                if !output.is_empty() {
+                                    print!("{output}");
+                                    if !output.ends_with('\n') {
+                                        println!();
+                                    }
+                                }
+                                if code != 0 {
+                                    println!("[exit status {code}]");
                                 }
                             }
-                            Err(e) => error!("Could not list sessions: {}", e),
+                            Err(e) => error!("Shell error: {:#}", e),
                         }
                         continue;
                     }
-                    "save" => {
-                        match agent.save_session() {
-                            Ok(path) => println!("Saved session to {}", path.display()),
-                            Err(e) => error!("Could not save session: {}", e),
+                    ReplInput::Command(cmd) => {
+                        if handle_slash_command(
+                            cmd,
+                            agent,
+                            original_root,
+                            explicit_api_key,
+                            stdout_is_tty,
+                        )
+                        .await?
+                        {
+                            break;
                         }
                         continue;
                     }
-                    "new" => {
-                        agent.new_session()?;
-                        println!("Started new session {}", agent.session_id());
-                        continue;
-                    }
-                    "compact" | "/compact" => {
-                        match agent.compact_now().await {
-                            Ok(msg) => println!("{}", msg),
-                            Err(e) => error!("Could not compact conversation: {}", e),
-                        }
-                        continue;
-                    }
-                    "undo" | "/undo" => {
-                        match agent.undo_last_turn() {
-                            Ok(msg) => println!("{}", msg),
-                            Err(e) => error!("Could not undo: {}", e),
-                        }
-                        continue;
-                    }
-                    "cache" | "/cache" => {
-                        println!("{}", agent.cache_report());
-                        continue;
-                    }
-                    "plan" => {
-                        agent.set_plan_mode(true);
-                        println!("Plan mode ON - read-only. Describe the task; I'll propose a plan.");
-                        continue;
-                    }
-                    "plan off" | "execute" => {
-                        agent.set_plan_mode(false);
-                        println!("Plan mode OFF - changes are now allowed.");
-                        continue;
-                    }
-                    _ => {}
-                }
-
-                // Process the command
-                let was_plan = agent.plan_mode();
-                let response = run_command_cancellable(agent, &line).await;
-                let turn_succeeded = match response {
-                    Ok(output) => {
-                        // Streamed answers are already printed and return empty.
-                        if !output.is_empty() {
-                            println!("{}", output);
-                        }
-                        true
-                    }
-                    Err(e) => {
-                        error!("Error: {}", e);
-                        false
-                    }
-                };
-                emit_receipt(agent, receipt_format);
-
-                // After producing a plan, offer to carry it out.
-                if should_offer_plan_execution(was_plan, agent.plan_mode(), turn_succeeded)
-                    && prompt_yes_no("\nExecute this plan now?")
-                {
-                    agent.set_plan_mode(false);
-                    println!("Switching to execution mode...");
-                    match run_command_cancellable(
-                        agent,
-                        "Proceed with the implementation as planned.",
-                    )
-                    .await
-                    {
-                        Ok(output) => {
-                            if !output.is_empty() {
-                                println!("{}", output);
+                    ReplInput::Prompt(prompt_text) => {
+                        let was_plan = agent.plan_mode();
+                        let response = run_command_cancellable(agent, &prompt_text).await;
+                        let turn_succeeded = match response {
+                            Ok(output) => {
+                                if !output.is_empty() {
+                                    println!("{}", output);
+                                }
+                                true
                             }
+                            Err(e) => {
+                                error!("Error: {}", e);
+                                false
+                            }
+                        };
+                        emit_receipt(agent, receipt_format);
+
+                        // After producing a plan, offer to carry it out.
+                        if should_offer_plan_execution(was_plan, agent.plan_mode(), turn_succeeded)
+                            && prompt_yes_no("\nExecute this plan now?")
+                        {
+                            agent.set_plan_mode(false);
+                            println!("Switching to execution mode...");
+                            match run_command_cancellable(
+                                agent,
+                                "Proceed with the implementation as planned.",
+                            )
+                            .await
+                            {
+                                Ok(output) => {
+                                    if !output.is_empty() {
+                                        println!("{}", output);
+                                    }
+                                }
+                                Err(e) => error!("Error: {}", e),
+                            }
+                            emit_receipt(agent, receipt_format);
                         }
-                        Err(e) => error!("Error: {}", e),
                     }
-                    emit_receipt(agent, receipt_format);
                 }
             }
             RLResult::Err(rustyline::error::ReadlineError::Interrupted) => {
@@ -620,6 +895,279 @@ async fn run_interactive_mode(agent: &mut Agent, receipt_format: ReceiptFormat) 
     Ok(())
 }
 
+/// Handle a parsed `/` command inside the REPL. Returns `Ok(true)` to exit.
+async fn handle_slash_command(
+    cmd: SlashCommand,
+    agent: &mut Agent,
+    original_root: &Path,
+    explicit_api_key: Option<&str>,
+    stdout_is_tty: bool,
+) -> Result<bool> {
+    match cmd {
+        SlashCommand::Quit => {
+            info!("Goodbye!");
+            return Ok(true);
+        }
+        SlashCommand::Help => {
+            print!("{}", commands::format_help());
+        }
+        SlashCommand::About => {
+            let width = banner::terminal_width();
+            let use_color = stdout_is_tty && std::env::var_os("NO_COLOR").is_none();
+            println!("{}", banner::render_ansi_banner(width, use_color));
+            println!();
+            println!(
+                "Cricket v{} — CLI coding agent tuned for small & open-weights LLMs",
+                env!("CARGO_PKG_VERSION")
+            );
+            println!(
+                "Active: {} ({})  |  Workspace: {}",
+                agent.config().model,
+                agent.config().provider,
+                agent.config().codebase_path.display()
+            );
+            println!("Wordmark typeface: Orbitron ExtraBold (SIL Open Font License 1.1)");
+        }
+        SlashCommand::Clear => {
+            print!("\x1b[2J\x1b[H");
+            let _ = std::io::stdout().flush();
+        }
+        SlashCommand::Tools => {
+            println!("Available tools:");
+            for (name, description) in agent.list_tools() {
+                println!("  {}: {}", name, description);
+            }
+        }
+        SlashCommand::Sessions => match session::list_sessions() {
+            Ok(sessions) if sessions.is_empty() => println!("No saved sessions."),
+            Ok(sessions) => {
+                for meta in sessions {
+                    println!(
+                        "  {}  ({} msgs)  {}",
+                        meta.id, meta.message_count, meta.preview
+                    );
+                }
+            }
+            Err(e) => error!("Could not list sessions: {}", e),
+        },
+        SlashCommand::Resume(target) => {
+            let id = if target.eq_ignore_ascii_case("latest") {
+                match session::latest_session_id() {
+                    Some(id) => id,
+                    None => {
+                        println!("No saved sessions to resume.");
+                        return Ok(false);
+                    }
+                }
+            } else {
+                target
+            };
+            match session::Session::load(&id) {
+                Ok(loaded) => {
+                    let count = loaded.messages.len();
+                    match agent.resume(loaded) {
+                        Ok(()) => println!("Resumed session {} ({} messages).", id, count),
+                        Err(e) => error!("Could not resume session {}: {}", id, e),
+                    }
+                }
+                Err(e) => error!("Could not load session {}: {}", id, e),
+            }
+        }
+        SlashCommand::Save => match agent.save_session() {
+            Ok(path) => println!("Saved session to {}", path.display()),
+            Err(e) => error!("Could not save session: {}", e),
+        },
+        SlashCommand::New => {
+            agent.new_session()?;
+            println!("Started new session {}", agent.session_id());
+        }
+        SlashCommand::Compact => match agent.compact_now().await {
+            Ok(msg) => println!("{}", msg),
+            Err(e) => error!("Could not compact conversation: {}", e),
+        },
+        SlashCommand::Undo => match agent.undo_last_turn() {
+            Ok(msg) => println!("{}", msg),
+            Err(e) => error!("Could not undo: {}", e),
+        },
+        SlashCommand::Cache => {
+            println!("{}", agent.cache_report());
+        }
+        SlashCommand::Status => {
+            println!("{}", agent.status_report());
+        }
+        SlashCommand::Permissions => {
+            println!("{}", agent.permissions_report());
+        }
+        SlashCommand::Plan(action) => match action {
+            PlanAction::On => {
+                agent.set_plan_mode(true);
+                println!("Plan mode ON - read-only. Describe the task; I'll propose a plan.");
+            }
+            PlanAction::Off => {
+                agent.set_plan_mode(false);
+                println!("Plan mode OFF - changes are now allowed.");
+            }
+            PlanAction::Status => {
+                println!(
+                    "Plan mode is currently {}.",
+                    if agent.plan_mode() { "ON" } else { "OFF" }
+                );
+            }
+        },
+        SlashCommand::Model(action) => match action {
+            ModelAction::Show => {
+                let cp = CatalogProvider::from_config(
+                    agent.config().provider,
+                    agent.config().api_url.as_deref(),
+                );
+                println!("Active model:      {}", agent.config().model);
+                println!("Provider:          {} ({})", cp.display_name(), agent.config().provider);
+                println!("Light model:       {}", agent.router().light_model());
+                println!("Compact threshold: {} tokens", agent.compact_threshold());
+                if let Some(nc) = agent.config().num_ctx {
+                    println!("num_ctx:           {} tokens", nc);
+                }
+                println!(
+                    "Endpoint:          {}",
+                    config::redact_url_for_debug(&agent.config().get_api_url())
+                );
+                let presets = catalog::presets_for_provider(cp);
+                if !presets.is_empty() {
+                    println!("\nCurated presets for {}:", cp.display_name());
+                    for p in presets {
+                        let mark = if p.id == agent.config().model { "*" } else { " " };
+                        println!(
+                            " {mark} {:<30} ctx {:>4}k  ({})",
+                            p.id,
+                            p.context_window / 1000,
+                            p.notes
+                        );
+                    }
+                }
+                println!("\nUse /model <id> to hot-swap, /model list for all presets, or /model discover to query the server.");
+            }
+            ModelAction::List => {
+                let cp = CatalogProvider::from_config(
+                    agent.config().provider,
+                    agent.config().api_url.as_deref(),
+                );
+                println!("{}", catalog::format_presets_table(cp, &agent.config().model));
+            }
+            ModelAction::Discover => {
+                let endpoint = catalog::models_endpoint_for(
+                    agent.config().provider,
+                    agent.config().api_url.as_deref(),
+                );
+                match catalog::discover_models(agent.config()).await {
+                    Ok(models) => {
+                        println!(
+                            "{}",
+                            catalog::format_discovered_models(
+                                &endpoint,
+                                &models,
+                                &agent.config().model
+                            )
+                        );
+                    }
+                    Err(e) => error!("Model discovery failed: {:#}", e),
+                }
+            }
+            ModelAction::Select(spec) => {
+                match catalog::resolve_model_target(
+                    &spec,
+                    agent.config().provider,
+                    agent.config().api_url.as_deref(),
+                ) {
+                    Ok(target) => match agent
+                        .switch_model(target, original_root, explicit_api_key)
+                        .await
+                    {
+                        Ok(msg) => println!("{msg}"),
+                        Err(e) => error!("Could not switch model: {:#}", e),
+                    },
+                    Err(e) => println!("{e}"),
+                }
+            }
+        },
+        SlashCommand::Auth(action) => {
+            match commands::handle_auth_action(
+                &action,
+                agent.config().provider,
+                original_root,
+                &session::cricket_home(),
+                explicit_api_key,
+            ) {
+                Ok(msg) => println!("{msg}"),
+                Err(e) => error!("Auth error: {:#}", e),
+            }
+        }
+        SlashCommand::Local(target) => {
+            let ollama_base = if agent.config().provider == Provider::Ollama {
+                agent
+                    .config()
+                    .api_url
+                    .as_deref()
+                    .unwrap_or("http://127.0.0.1:11434")
+            } else {
+                "http://127.0.0.1:11434"
+            };
+            let llamacpp_base = if CatalogProvider::from_config(
+                agent.config().provider,
+                agent.config().api_url.as_deref(),
+            ) == CatalogProvider::Llamacpp
+            {
+                agent
+                    .config()
+                    .api_url
+                    .as_deref()
+                    .unwrap_or("http://127.0.0.1:8080")
+            } else {
+                "http://127.0.0.1:8080"
+            };
+            let report = commands::handle_local_action(target, ollama_base, llamacpp_base).await;
+            println!("{report}");
+        }
+        SlashCommand::Setup(action) => match action {
+            SetupAction::Show => {
+                let loaded = config::load_user_config().ok();
+                let path = config::user_config_path();
+                println!(
+                    "{}",
+                    commands::format_setup_summary(
+                        agent.config(),
+                        agent.compact_threshold(),
+                        loaded.as_ref(),
+                        &path,
+                        original_root,
+                        explicit_api_key,
+                    )
+                );
+            }
+            SetupAction::Save => {
+                let mut next = config::load_user_config().unwrap_or_default();
+                let cp = CatalogProvider::from_config(
+                    agent.config().provider,
+                    agent.config().api_url.as_deref(),
+                );
+                next.provider = Some(cp.as_str().to_string());
+                next.model = Some(agent.config().model.clone());
+                next.light_model = agent.config().light_model.clone();
+                next.api_url = agent.config().api_url.clone();
+                next.compact_threshold = Some(agent.compact_threshold());
+                next.num_ctx = agent.config().num_ctx;
+                next.max_tokens = Some(agent.config().max_tokens);
+                next.temperature = Some(agent.config().temperature);
+                next.timeout = Some(agent.config().timeout);
+                match config::save_user_config(&next) {
+                    Ok(path) => println!("Saved defaults to {} (0o600).", path.display()),
+                    Err(e) => error!("Could not save config.toml: {:#}", e),
+                }
+            }
+        },
+    }
+    Ok(false)
+}
+
 /// Run an interactive command with a scoped Ctrl-C watcher that cancels the
 /// agent's turn token instead of killing the REPL process.
 async fn run_command_cancellable(agent: &mut Agent, input: &str) -> Result<String> {
@@ -635,9 +1183,24 @@ async fn run_command_cancellable(agent: &mut Agent, input: &str) -> Result<Strin
     result
 }
 
+/// Run a direct `! <cmd>` user shell command with Ctrl-C cancellation support.
+async fn run_user_shell_cancellable(agent: &Agent, command: &str) -> Result<(i32, String)> {
+    tokio::select! {
+        res = agent.run_user_shell(command) => res,
+        ctrl = tokio::signal::ctrl_c() => {
+            if ctrl.is_ok() {
+                anyhow::bail!("Shell command interrupted (^C)");
+            }
+            agent.run_user_shell(command).await
+        }
+    }
+}
+
 /// Print the last command's receipt in the chosen format and log it to obs.
 fn emit_receipt(agent: &mut Agent, format: ReceiptFormat) {
-    let Some(receipt) = agent.take_receipt() else { return };
+    let Some(receipt) = agent.take_receipt() else {
+        return;
+    };
     let json = receipt.to_json();
     obs::log_receipt(&json);
     match format {
@@ -660,7 +1223,7 @@ fn should_offer_plan_execution(was_plan: bool, is_plan: bool, turn_succeeded: bo
 
 /// Prompt the user for a yes/no answer, defaulting to no.
 fn prompt_yes_no(question: &str) -> bool {
-    use std::io::{self, Write};
+    use std::io;
     print!("{} [y/N] ", question);
     let _ = io::stdout().flush();
     let mut line = String::new();
@@ -670,44 +1233,9 @@ fn prompt_yes_no(question: &str) -> bool {
     matches!(line.trim().to_lowercase().as_str(), "y" | "yes")
 }
 
-fn print_help() {
-    println!("Cricket CLI Agent - Interactive Mode");
-    println!();
-    println!("Commands:");
-    println!("  help, ?          - Show this help message");
-    println!("  exit, quit, q    - Exit the agent");
-    println!("  clear, cls       - Clear the screen");
-    println!("  tools            - List available tools");
-    println!("  sessions         - List saved sessions");
-    println!("  save             - Save the current session to disk");
-    println!("  new              - Start a fresh session");
-    println!("  compact, /compact - Mask stale tool outputs and summarize older history");
-    println!("  undo, /undo      - Revert file edits made in the last turn");
-    println!("  cache, /cache    - Show KV-cache prefix stability and hit rate");
-    println!("  plan             - Enter read-only plan mode");
-    println!("  plan off         - Leave plan mode (allow changes)");
-    println!("  <command>        - Execute a command or natural language request");
-    println!();
-    println!("Tool Usage:");
-    println!("  Use natural language to request operations:");
-    println!("    - 'read src/main.rs'");
-    println!("    - 'search for TODO comments'");
-    println!("    - 'run git status'");
-    println!("    - 'list files in src/'");
-    println!("  Or use explicit tool calls:");
-    println!("    - 'read_file(path=\"src/main.rs\")'");
-    println!("    - 'grep(pattern=\"TODO\", path=\"src/\")'");
-    println!("    - 'bash(command=\"git status\")'");
-    println!();
-    println!("After each request a receipt shows what the harness saw: files changed,");
-    println!("checks run (ok/FAIL), files still unverified, and tokens used.");
-    println!("Choose its format at startup with --receipt text|json|off.");
-    println!();
-}
-
 #[cfg(test)]
 mod tests {
-    use super::should_offer_plan_execution;
+    use super::*;
 
     #[test]
     fn offers_plan_execution_only_when_plan_turn_succeeded() {
@@ -717,5 +1245,159 @@ mod tests {
         assert!(!should_offer_plan_execution(false, true, true));
         assert!(!should_offer_plan_execution(false, false, true));
         assert!(!should_offer_plan_execution(false, false, false));
+    }
+
+    #[test]
+    fn cli_subcommands_coexist_with_default_and_single_command_invocations() {
+        // Default interactive invocation
+        let bare = Args::try_parse_from(["cricket"]).unwrap();
+        assert!(bare.subcommand.is_none());
+        assert!(bare.command.is_none());
+
+        // Single command & eval runner flags
+        let eval_args = Args::try_parse_from([
+            "cricket",
+            "-y",
+            "--no-save",
+            "--confine",
+            "--receipt",
+            "json",
+            "-c",
+            "list_files(path='src')",
+        ])
+        .unwrap();
+        assert!(eval_args.subcommand.is_none());
+        assert_eq!(eval_args.command.as_deref(), Some("list_files(path='src')"));
+        assert_eq!(eval_args.receipt, Some(ReceiptFormat::Json));
+
+        // --list-tools
+        let lt = Args::try_parse_from(["cricket", "--list-tools"]).unwrap();
+        assert!(lt.subcommand.is_none());
+        assert!(lt.list_tools);
+
+        // cricket auth login [<provider>] [--no-browser]
+        let login = Args::try_parse_from([
+            "cricket",
+            "auth",
+            "login",
+            "openrouter",
+            "--no-browser",
+        ])
+        .unwrap();
+        assert_eq!(
+            login.subcommand,
+            Some(CliCommand::Auth {
+                action: AuthCliAction::Login {
+                    provider: Some("openrouter".to_string()),
+                    no_browser: true,
+                }
+            })
+        );
+
+        let login_default = Args::try_parse_from(["cricket", "auth", "login"]).unwrap();
+        assert_eq!(
+            login_default.subcommand,
+            Some(CliCommand::Auth {
+                action: AuthCliAction::Login {
+                    provider: None,
+                    no_browser: false,
+                }
+            })
+        );
+
+        // cricket auth status & logout
+        let status = Args::try_parse_from(["cricket", "auth", "status"]).unwrap();
+        assert_eq!(
+            status.subcommand,
+            Some(CliCommand::Auth {
+                action: AuthCliAction::Status
+            })
+        );
+        let logout = Args::try_parse_from(["cricket", "auth", "logout", "mistral"]).unwrap();
+        assert_eq!(
+            logout.subcommand,
+            Some(CliCommand::Auth {
+                action: AuthCliAction::Logout {
+                    provider: "mistral".to_string()
+                }
+            })
+        );
+
+        // cricket local [status | ollama | llamacpp]
+        let local_default = Args::try_parse_from(["cricket", "local"]).unwrap();
+        assert_eq!(
+            local_default.subcommand,
+            Some(CliCommand::Local {
+                target: LocalCliTarget::Status
+            })
+        );
+        let local_ollama = Args::try_parse_from(["cricket", "local", "ollama"]).unwrap();
+        assert_eq!(
+            local_ollama.subcommand,
+            Some(CliCommand::Local {
+                target: LocalCliTarget::Ollama
+            })
+        );
+        let local_llama = Args::try_parse_from(["cricket", "local", "llamacpp"]).unwrap();
+        assert_eq!(
+            local_llama.subcommand,
+            Some(CliCommand::Local {
+                target: LocalCliTarget::Llamacpp
+            })
+        );
+    }
+
+    #[test]
+    fn config_precedence_cli_beats_config_toml_beats_defaults() {
+        let user_cfg = UserConfig {
+            provider: Some("openrouter".to_string()),
+            model: Some("qwen/qwen3-coder".to_string()),
+            max_tokens: Some(8192),
+            temperature: Some(0.5),
+            timeout: Some(60),
+            compact_threshold: Some(12_000),
+            stream: Some(false),
+            receipt: Some("off".to_string()),
+            ..Default::default()
+        };
+
+        // Without CLI overrides, config.toml beats compiled defaults.
+        let args_from_cfg = Args::try_parse_from(["cricket"]).unwrap();
+        let eff = resolve_effective_settings(&args_from_cfg, &user_cfg).unwrap();
+        assert_eq!(eff.provider, Provider::Openai);
+        assert_eq!(
+            eff.api_url.as_deref(),
+            Some("https://openrouter.ai/api/v1/chat/completions")
+        );
+        assert_eq!(eff.model, "qwen/qwen3-coder");
+        assert_eq!(eff.max_tokens, 8192);
+        assert!((eff.temperature - 0.5).abs() < 1e-6);
+        assert_eq!(eff.timeout, 60);
+        assert_eq!(eff.pinned_compact_threshold, Some(12_000));
+        assert!(!eff.stream);
+        assert_eq!(eff.receipt, ReceiptFormat::Off);
+
+        // Explicit CLI flags beat config.toml.
+        let args_override = Args::try_parse_from([
+            "cricket",
+            "--provider",
+            "ollama",
+            "--model",
+            "qwen2.5-coder:7b",
+            "--max-tokens",
+            "2048",
+            "--compact-threshold",
+            "9000",
+            "--receipt",
+            "json",
+        ])
+        .unwrap();
+        let eff2 = resolve_effective_settings(&args_override, &user_cfg).unwrap();
+        assert_eq!(eff2.provider, Provider::Ollama);
+        assert_eq!(eff2.api_url, None);
+        assert_eq!(eff2.model, "qwen2.5-coder:7b");
+        assert_eq!(eff2.max_tokens, 2048);
+        assert_eq!(eff2.pinned_compact_threshold, Some(9000));
+        assert_eq!(eff2.receipt, ReceiptFormat::Json);
     }
 }

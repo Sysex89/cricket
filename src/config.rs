@@ -1,10 +1,230 @@
-use anyhow::Result;
+use anyhow::{Context, Result};
 use log::debug;
 use serde::{Deserialize, Serialize};
 use std::fmt;
+use std::fs::{self, File};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use crate::Provider;
+
+/// Persistent user configuration loaded from `$CRICKET_HOME/config.toml`
+/// (default `~/.cricket/config.toml`).
+///
+/// Precedence is strictly: CLI flags > env vars > `config.toml` > compiled defaults.
+/// Never store API keys in `config.toml` — credentials live in env vars,
+/// `~/.cricket/auth.json` (Phase 2), or `key.<provider>` files.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct UserConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub light_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_tokens: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temperature: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_iterations: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compact_threshold: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub num_ctx: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strict_tools: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_cache_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_save: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compact: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verify: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verify_cmd: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receipt: Option<String>,
+}
+
+/// Path to the user configuration file (`$CRICKET_HOME/config.toml`).
+pub fn user_config_path() -> PathBuf {
+    crate::session::cricket_home().join("config.toml")
+}
+
+/// Load `$CRICKET_HOME/config.toml` if present, rejecting symlinks.
+pub fn load_user_config() -> Result<UserConfig> {
+    load_user_config_from(&crate::session::cricket_home())
+}
+
+/// Load `config.toml` from an explicit directory (rejecting symlinks).
+pub fn load_user_config_from(dir: &Path) -> Result<UserConfig> {
+    let path = dir.join("config.toml");
+    let meta = match fs::symlink_metadata(&path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(UserConfig::default()),
+        Err(e) => {
+            return Err(anyhow::anyhow!(e))
+                .with_context(|| format!("Failed to inspect config file {}", path.display()));
+        }
+    };
+
+    if meta.file_type().is_symlink() {
+        anyhow::bail!(
+            "Refusing to load symlinked config file: {}",
+            path.display()
+        );
+    }
+    if !meta.file_type().is_file() {
+        anyhow::bail!(
+            "Config path is not a regular file: {}",
+            path.display()
+        );
+    }
+
+    let raw = fs::read_to_string(&path)
+        .with_context(|| format!("Failed to read config file {}", path.display()))?;
+    let parsed: UserConfig = toml::from_str(&raw)
+        .with_context(|| format!("Failed to parse TOML config file {}", path.display()))?;
+    Ok(parsed)
+}
+
+/// Atomically save `$CRICKET_HOME/config.toml` with private `0o600` permissions,
+/// rejecting symlink destinations.
+pub fn save_user_config(cfg: &UserConfig) -> Result<PathBuf> {
+    save_user_config_in(&crate::session::cricket_home(), cfg)
+}
+
+/// Atomically save `config.toml` in an explicit directory with `0o600` permissions,
+/// rejecting symlink destinations.
+pub fn save_user_config_in(dir: &Path, cfg: &UserConfig) -> Result<PathBuf> {
+    fs::create_dir_all(dir)
+        .with_context(|| format!("Failed to create config directory {}", dir.display()))?;
+    let path = dir.join("config.toml");
+    if let Ok(meta) = fs::symlink_metadata(&path) {
+        if meta.file_type().is_symlink() {
+            anyhow::bail!(
+                "Refusing to overwrite symlinked config file: {}",
+                path.display()
+            );
+        }
+        if !meta.file_type().is_file() {
+            anyhow::bail!(
+                "Refusing to overwrite non-file config path: {}",
+                path.display()
+            );
+        }
+    }
+
+    let serialized =
+        toml::to_string_pretty(cfg).context("Failed to serialize config.toml")?;
+
+    let mut temp = tempfile::Builder::new()
+        .prefix(".config-")
+        .suffix(".tmp")
+        .tempfile_in(dir)
+        .with_context(|| format!("Failed to create temp file in {}", dir.display()))?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o600))
+            .context("Failed to set 0o600 permissions on config.toml temp file")?;
+    }
+
+    temp.as_file_mut()
+        .write_all(serialized.as_bytes())
+        .context("Failed to write config.toml")?;
+    temp.as_file()
+        .sync_all()
+        .context("Failed to sync config.toml")?;
+    temp.persist(&path)
+        .map_err(|e| e.error)
+        .with_context(|| format!("Failed to persist config file {}", path.display()))?;
+
+    #[cfg(unix)]
+    {
+        let _ = File::open(dir).and_then(|d| d.sync_all());
+    }
+
+    Ok(path)
+}
+
+/// Describes where an active API key was resolved from (never contains the secret).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ApiKeySource {
+    ExplicitFlagOrEnv,
+    ProjectKeyFile(PathBuf),
+    HomeKeyFile(PathBuf),
+    None,
+}
+
+impl fmt::Display for ApiKeySource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ApiKeySource::ExplicitFlagOrEnv => write!(f, "--api-key / LLM_API_KEY"),
+            ApiKeySource::ProjectKeyFile(p) => write!(f, "project file ({})", p.display()),
+            ApiKeySource::HomeKeyFile(p) => write!(f, "home file ({})", p.display()),
+            ApiKeySource::None => write!(f, "not configured"),
+        }
+    }
+}
+
+/// Resolve the API key along with its non-secret source description.
+pub fn resolve_api_key_with_source(
+    provider: Provider,
+    explicit: Option<String>,
+    codebase_path: &Path,
+) -> (Option<String>, ApiKeySource) {
+    resolve_api_key_with_source_in(
+        provider,
+        explicit,
+        codebase_path,
+        &crate::session::cricket_home(),
+    )
+}
+
+pub(crate) fn resolve_api_key_with_source_in(
+    provider: Provider,
+    explicit: Option<String>,
+    codebase_path: &Path,
+    cricket_home: &Path,
+) -> (Option<String>, ApiKeySource) {
+    if let Some(key) = explicit {
+        let key = key.trim();
+        if !key.is_empty() {
+            return (Some(key.to_string()), ApiKeySource::ExplicitFlagOrEnv);
+        }
+    }
+
+    let provider_file = format!("key.{}", provider);
+    for (root, is_home) in [(codebase_path, false), (cricket_home, true)] {
+        for name in [provider_file.as_str(), "key"] {
+            let path = root.join(name);
+            if let Ok(content) = std::fs::read_to_string(&path) {
+                let key = content.trim();
+                if !key.is_empty() {
+                    debug!("Loaded API key from {}", path.display());
+                    let source = if is_home {
+                        ApiKeySource::HomeKeyFile(path)
+                    } else {
+                        ApiKeySource::ProjectKeyFile(path)
+                    };
+                    return (Some(key.to_string()), source);
+                }
+            }
+        }
+    }
+
+    (None, ApiKeySource::None)
+}
 
 /// Resolve the API key for a provider.
 ///
@@ -87,6 +307,9 @@ pub struct Config {
     /// Optional opt-in prompt cache routing key for OpenAI-compatible servers
     #[serde(default)]
     pub prompt_cache_key: Option<String>,
+    /// Optional context window size override (e.g. Ollama `num_ctx` / llama.cpp)
+    #[serde(default)]
+    pub num_ctx: Option<usize>,
     /// Additional headers for API requests
     pub extra_headers: Vec<(String, String)>,
 }
@@ -110,6 +333,7 @@ impl fmt::Debug for Config {
             .field("stream", &self.stream)
             .field("strict_tools", &self.strict_tools)
             .field("prompt_cache_key", &self.prompt_cache_key)
+            .field("num_ctx", &self.num_ctx)
             .field(
                 "extra_headers",
                 &self
@@ -159,6 +383,7 @@ impl Default for Config {
             stream: false,
             strict_tools: false,
             prompt_cache_key: None,
+            num_ctx: None,
             extra_headers: Vec::new(),
         }
     }
@@ -894,6 +1119,80 @@ mod tests {
         assert!(!scoped[1].1.contains(&"b".repeat(501)));
         assert!(scoped[1].1.contains("instructions truncated"));
 
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn user_config_missing_file_returns_default() {
+        let dir = temp_dir("toml-missing");
+        let cfg = load_user_config_from(&dir).unwrap();
+        assert_eq!(cfg, UserConfig::default());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn user_config_round_trip_and_private_permissions() {
+        let dir = temp_dir("toml-roundtrip");
+        let original = UserConfig {
+            provider: Some("ollama".to_string()),
+            model: Some("qwen2.5-coder:7b".to_string()),
+            light_model: Some("qwen2.5-coder:3b".to_string()),
+            api_url: Some("http://127.0.0.1:11434/api/chat".to_string()),
+            max_tokens: Some(2048),
+            temperature: Some(0.15),
+            timeout: Some(45),
+            max_iterations: Some(12),
+            compact_threshold: Some(8000),
+            num_ctx: Some(16384),
+            strict_tools: Some(true),
+            prompt_cache_key: Some("proj-a".to_string()),
+            stream: Some(true),
+            auto_save: Some(false),
+            compact: Some(true),
+            verify: Some(true),
+            verify_cmd: Some("cargo test".to_string()),
+            receipt: Some("text".to_string()),
+        };
+
+        let saved_path = save_user_config_in(&dir, &original).unwrap();
+        assert_eq!(saved_path, dir.join("config.toml"));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&saved_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "config.toml must be written with 0o600 permissions");
+        }
+
+        let loaded = load_user_config_from(&dir).unwrap();
+        assert_eq!(loaded, original);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn user_config_rejects_symlinks_on_load_and_save() {
+        let dir = temp_dir("toml-symlink");
+        let target = dir.join("real.toml");
+        std::fs::write(&target, "model = \"mistral-small-latest\"\n").unwrap();
+        std::os::unix::fs::symlink(&target, dir.join("config.toml")).unwrap();
+
+        let load_err = load_user_config_from(&dir).unwrap_err().to_string();
+        assert!(load_err.contains("symlink"), "unexpected error: {load_err}");
+
+        let save_err = save_user_config_in(&dir, &UserConfig::default())
+            .unwrap_err()
+            .to_string();
+        assert!(save_err.contains("symlink"), "unexpected error: {save_err}");
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn user_config_reports_invalid_toml() {
+        let dir = temp_dir("toml-invalid");
+        std::fs::write(dir.join("config.toml"), "provider = [unclosed").unwrap();
+        assert!(load_user_config_from(&dir).is_err());
         std::fs::remove_dir_all(&dir).ok();
     }
 }
