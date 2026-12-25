@@ -1,157 +1,169 @@
 # Cricket roadmap
 
-Reviewed 2026-11-01. Status describes the compiled application, not proposed features.
+Reviewed 2026-12-25. "Completed foundations" describes the compiled application
+at `HEAD` (422 Rust tests + 13 offline eval-runner tests passing); the numbered
+phases below define the next implementation roadmap.
 
 ## Completed foundations
 
-- Git commands use argv without a shell, an allowlist, and destructive-operation
-  approvals. `--no-shell` blocks all Git helpers; plan mode permits specialized
-  read-only queries.
-- Recursive file tools skip symlinks; confinement and disabled-tool rules are
-  enforced at dispatch.
-- Credential-file guards, known-key redaction, and child environment filtering
-  close the reproduced leaks. Approved code can still read host credentials.
-- Verification tracks covered source files and project manifests, including changes
-  made by shell/Git commands inside the project. Arbitrary smoke output cannot
-  clear pending changes.
-- Evals use disposable task copies, setup/reset, strict JSON grading, protected
-  graders, transcripts, timeout cleanup, and failure exit statuses.
-- README and AGENTS.md reflect the compiled code. The previously named dormant
-  RAG/harness modules are absent; do not plan around reviving them.
+- **Session storage & durable verification (`src/session.rs`, `src/agent.rs`):**
+  128-bit OS-random session IDs, private `0o600` atomic writes, process-lifetime
+  writer locks, and v2 verification state with pre-operation crash checkpoints,
+  SHA-256 workspace source snapshots (covering file tools and shell/Git changes),
+  interrupted-call repair without auto-replay, and rescan + fresh-check recovery.
+  Verifier ladder: `--verify-cmd` > `CRICKET_VERIFY` > `.cricket/verify` >
+  auto-detect (`cargo check`, `make`, `go build ./...`, `tsc --noEmit`, Godot,
+  per-file Python/shell/JS).
+- **Provider resilience & schema handling (`src/llm/providers.rs`):** Typed
+  HTTP/transport retry classification across Mistral, OpenAI-compatible, and
+  Ollama endpoints with `Retry-After` / `retry-after-ms` parsing, jitter,
+  overall retry deadlines, pre-stream setup retries, `--strict-tools` JSON
+  Schema conversion, `--prompt-cache-key`, and stream-gated text-fallback tool
+  parsing (`TextStreamGate`).
+- **Small-LLM edit & AST navigation ACI (`src/tools/`):** `LINE:HASH|content`
+  file reads, `start_anchor`/`end_anchor` + prefix-stripping + indent-delta
+  whitespace-normalized `edit_file`, read-before-edit SHA-256 staleness guard,
+  parallel read-only tool batching (max 4), per-turn `/undo` for file tools, and
+  Tree-sitter AST parsing (`src/tools/ast.rs`) backing reference-ranked
+  `repo_map` and `find_symbol` (definitions with `LINE:HASH` anchors and AST
+  identifier references across Rust, Python, JS/TS, Go, C/C++, plus GDScript).
+- **Context scaling & KV-cache auditing (`src/agent.rs`, `src/tools/offload.rs`,
+  `src/cache_audit.rs`, `src/config.rs`):** Two-stage hybrid compaction (Stage 1
+  deterministic observation masking at 75% of `--compact-threshold` + Stage 2
+  `--light-model` summarization with pinned initial user task), redacted `0o600`
+  `.cricket/scratch/<sid>/` spill files for oversized tool outputs, nested
+  subdirectory `CRICKET.md`/`AGENTS.md`/`.cricket.md` injection via tool outputs
+  (preserving the cached system-prompt prefix), and `PrefixAuditor` (`/cache`
+  and receipt `cache_busts`).
+- **Isolation, permissions, hooks, skills & MCP (`src/sandbox.rs`,
+  `src/worktree.rs`, `src/permissions.rs`, `src/hooks.rs`, `src/skills.rs`,
+  `src/mcp.rs`, `src/security.rs`):** `--confine` path/symlink guards, Linux
+  `bubblewrap` OS sandbox (`--sandbox`, `--sandbox-allow-network`, isolated
+  `/sandbox-home`, top-level project secret masking, fail-closed probe),
+  `--worktree [<name>]` isolated git worktrees on `cricket/<slug>`, O(P×T)
+  deny-first glob permission rules (`--allow`, `--deny`, global
+  `permissions.json`, deny-only repo `.cricket/permissions.json`), global-only
+  `pre_tool_use`/`post_tool_use` hooks (`~/.cricket/hooks.json`), progressive
+  instruction-only `SKILL.md` skills (`load_skill`), and allowlisted stdio MCP
+  client (`~/.cricket/mcp.json`, `--mcp`) with deferred `mcp_search` unlocking.
+- **Receipts, claim checking, telemetry & CI (`src/receipt.rs`, `src/judge.rs`,
+  `src/obs/mod.rs`, `evals/runner.py`, `.github/workflows/ci.yml`):**
+  Unified diff/command approval previews (`src/preview.rs`), per-turn receipts
+  (`--receipt text|json|off`), optional fail-open TypeSafe Jev (`jev-1.14.0`)
+  prose claim checker (`--judge off|shadow|on`), `CRICKET_OBS` JSONL spans with
+  session/turn/request trace IDs, 16-task disposable eval runner with `--jobs`
+  and `--trials` (`pass@1`, `pass@k`, `pass^k`), and GitHub Actions CI enforcing
+  `RUSTFLAGS="-D warnings"`.
 
-## Near-term reliability
+---
 
-1. **Reliable session storage — completed 2026-11-01.** Sessions now use
-   OS-random 128-bit IDs, atomic same-directory replacement, synchronized file
-   contents (and directory entries on Unix), and a writer-lifetime session lock.
-   Legacy timestamp IDs remain supported. Invalid IDs, mismatched file identities,
-   and concurrent writers are rejected. Resume/save failures propagate instead of
-   silently starting fresh or dropping writes. Locks release on normal exit and
-   process termination; new session files have private permissions on Unix.
-   Regression tests cover rapid/concurrent creation, partial-write failures,
-   concurrent readers, legacy updates, and cross-process locking/release.
-   Validation: all 157 Rust tests, the build, and isolated CLI checks passed.
-   Building now requires Rust 1.89 or newer.
+## Next roadmap: UX, onboarding, local stack, full TUI & vanguard core
 
-2. **Typed retries — partial; classification completed 2026-11-01.**
-   Non-streaming Mistral, OpenAI-compatible, and Ollama calls now classify typed
-   HTTP/transport failures instead of diagnostic
-   substrings. HTTP status and retry headers survive redaction and context;
-   transient statuses, connect errors, and timeouts use the existing three-attempt
-   policy. Regression tests cover 429/503 recovery, immediate 400/401 failures,
-   attempt exhaustion, malformed successful responses, and credential redaction.
-   Validation: all 163 Rust tests and the build passed.
-   Remaining: honor Retry-After, add jitter and an overall deadline, and share the
-   policy with streaming request setup. Never silently replay streams after
-   content has been emitted. Test interrupted streams when adding that behavior.
+All phases preserve single-command (`-c`), non-TTY pipe, and `evals/runner.py`
+contracts without ANSI/TUI bleed, keep new config/credential files atomic and
+`0o600` under `CRICKET_HOME`, and pass `RUSTFLAGS="-D warnings" cargo test`.
 
-3. **Persistent verification state — checkpoint/recovery integration implemented.**
-   The session record is the agent's verification source of truth. It stores
-   canonical project identity, pending relative paths, stable SHA-256 snapshots,
-   and incomplete-scan state. Version 2 adds interrupted-operation markers and
-   known out-of-scope changes; version-1 records remain readable and are upgraded.
-   Saves/resumes include direct tool calls and failed operations. Resume validates
-   paths/fingerprints and detects source additions, edits, and deletions. Legacy
-   sessions require fresh coverage; new conversations retain workspace obligations.
-   Mutating tools and verifiers publish a checkpoint before execution; failed
-   checkpoint persistence blocks the operation. Post-operation state is saved even
-   after tool failure. Interrupted calls get explicit unknown-result observations
-   and are not automatically replayed. `--no-save` skips disk checkpoints.
-   Recovery from interruptions/incomplete scans requires a complete rescan and
-   fresh checks covering known runnable sources. Failed, missing, unsupported, or
-   disabled checks leave recovery pending. Root-only checks cannot clear known
-   external changes. `--no-verify` bypasses enforcement, not bookkeeping.
-   Validation: all 185 Rust tests, the build, and an isolated killed-process/CLI
-   recovery check pass, including no-replay and checkpoint-failure cases.
-   Remaining: verification-policy change tracking and a separate review workflow
-   for changes outside snapshot coverage. Current configuration selects checks;
-   no stored commands are replayed. Use `.cricket/verify` with `cargo test` for
-   Cricket and keep generic autodetection conservative. Defer automatic test
-   generation/self-review until evals demonstrate a benefit.
+### Phase 1: Strict `/` commands, CLI subcommands, `config.toml`, Model Catalog & Orbitron banner
 
-4. **Offline CI — open.** Run the Rust suite and offline eval-runner regressions
-   on each change. Add checks incrementally, cleaning existing warnings before
-   adopting warnings-as-errors. Keep paid provider evals separate initially.
+1. **Strict `/` command router (`src/commands.rs`):** Move every interactive
+   meta-command strictly behind `/` (`/help`, `/about`, `/model`, `/auth`,
+   `/local`, `/setup`, `/plan [on|off]`, `/tools`, `/sessions`, `/resume <id>`,
+   `/new`, `/save`, `/compact`, `/undo`, `/cache`, `/status`, `/permissions`,
+   `/clear`, `/quit` / `/exit`). Zero bare-word command interception (even bare
+   `quit`/`exit` are treated as user text; `Ctrl-D` EOF still exits). Reject
+   unknown `/foo` locally with nearest-command suggestions instead of sending
+   typos to the LLM. Add `! <cmd>` direct user shell execution anchored to `-p`
+   (respecting `--no-shell` and `--sandbox`).
+2. **CLI setup subcommands (`src/main.rs`):** Add optional `clap` subcommands
+   coexisting with default `cricket [OPTIONS]` runs:
+   - `cricket auth login [<provider>] [--no-browser]`
+   - `cricket auth status`
+   - `cricket auth logout <provider>`
+   - `cricket local [status | ollama | llamacpp]`
+3. **Persistent settings & Model Catalog (`src/catalog.rs`, `config.toml`):**
+   Load optional defaults from `~/.cricket/config.toml` (precedence: CLI flags >
+   env vars > `config.toml` > compiled defaults; reject symlinks). Pair a
+   curated preset registry (Mistral, OpenRouter, Ollama, `llama.cpp` small/coding
+   models with context window, auto-scaled `compact_threshold`, `num_ctx`, tool
+   / strict-schema / reasoning flags, and recommended `light_model`) with live
+   `GET /v1/models` and Ollama `GET /api/tags` discovery and `/model` hot-swap.
+4. **`"Cricket L I"` Orbitron wordmark (`src/banner.rs`, `assets/Orbitron/`):**
+   Embed `assets/Orbitron/static/Orbitron-ExtraBold.ttf` (~24.7 KB, SIL OFL in
+   `assets/Orbitron/OFL.txt`) via `include_bytes!` and rasterize `"Cricket L I"`
+   with pure-Rust `ab_glyph`:
+   - Aspect-corrected 2×2 Unicode quadrant renderer (~65 cols × 6 rows) with
+     two-tone accent highlighting on **`C`** — **`L`** — **`I`**, exposed as
+     both `ratatui::text::Text` (TUI welcome header & `/about`) and ANSI output
+     (`--no-tui` REPL startup), degrading cleanly below 68 columns.
+   - Optional pixel-perfect 32-bit RGBA Kitty Graphics Protocol output on
+     compatible terminals outside alternate-screen mode, plus an outlined
+     `assets/cricket-li.svg` wordmark for `README.md`.
+   - Strictly suppressed in `-c`, subcommands, `--list-*`, `--receipt json`, and
+     non-TTY stdout.
 
-## Measurement and classifier evaluation
+### Phase 2: Auth setup & OpenRouter OAuth 2.0 PKCE (`src/auth.rs`)
 
-5. **Finish existing observability — partial.** JSONL logging exists. Cover
-   streaming model calls and direct tool calls consistently; add session, turn,
-   request, and attempt IDs plus retry, usage, latency, and verification events.
-   Make log failures nonfatal. Begin with transcript inspection; distinguish that
-   from deterministic replay. Defer OpenTelemetry until a consumer needs it.
+5. **Atomic `0o600` credential store (`~/.cricket/auth.json`):** Same-directory
+   atomic writes, symlink rejection, `auth.json` added to `security::is_secret_name`,
+   and active tokens registered with `security::redact`. Key precedence:
+   `--api-key` / env vars (`LLM_API_KEY`, provider-specific env vars) >
+   `~/.cricket/auth.json` > legacy `key.<provider>` / `key` files.
+6. **OpenRouter OAuth 2.0 PKCE & guided masked login:** Client-secret-free
+   `S256` PKCE flow via ephemeral `127.0.0.1:0` loopback callback (plus
+   `--no-browser` manual code-paste fallback for SSH) exchanging authorization
+   codes at `https://openrouter.ai/api/v1/auth/keys`. For Mistral, OpenAI,
+   TypeSafe Jev, and custom endpoints, provide raw-mode masked key paste (never
+   echoed to terminal or history) with live `/v1/models` validation.
 
-6. **Representative agent benchmark — tasks in place 2026-11-05.** Sixteen
-   tasks cover investigation, planted bugs, multi-file edits, verification
-   recovery, Git, and blocked actions; graders can read the agent's output and
-   its final receipt (`EVAL_AGENT_OUTPUT`, `EVAL_RECEIPT`), and results record
-   the receipt summary per task. Not yet run live. Prefer behavioral checks; keep
-   pattern checks supplementary. Establish a budgeted live baseline, repeat runs,
-   and record success rate, latency, tokens, and cost. Pin model/prompt versions.
+### Phase 3: First-class Ollama & `llama.cpp` (`llama-server`) setup (`src/local.rs`)
 
-7. **Jev classifier — recommendations written 2026-11-05.** See
-   `docs/reference/typesafe-jev/RECOMMENDATIONS.md`: shadow-mode plumbing first,
-   then a receipt claim checker, verify-gate failure triage, a reprompt scope
-   guard, and approval risk tiers last. Keep notes and synthetic examples in
-   `docs/reference/typesafe-jev/`; link official docs rather than redistributing
-   them. Define one narrow task and a labeled dataset
-   with held-out and ambiguous examples. Evaluate alongside current behavior
-   before changing routing. Measure accuracy, coverage, latency, cost, and fallback
-   behavior. Classification must never override deterministic tool permissions.
-   Add dedicated credential handling/redaction if a client is implemented.
+7. **Ollama `num_ctx` & capability validation (`src/llm/providers.rs`):** Pass
+   explicit `"num_ctx"` (default `16384` or catalog/model-derived `--num-ctx`)
+   in Ollama `options` so Ollama's 2k–4k default does not silently truncate the
+   system prompt and pinned task. Inspect `POST /api/show` for tool-template
+   support and maximum context length; honor `ToolChoice` hints.
+8. **Dedicated `Provider::Llamacpp` (`llama-server`):** Probe `127.0.0.1:8080`
+   (`/health`, `/props`, `/v1/models`), auto-scale `compact_threshold` from the
+   active slot's real `n_ctx`, pass `"cache_prompt": true` for local LCP KV-cache
+   reuse, and detect missing `--jinja` launch flags with an actionable
+   `llama-server --jinja --ctx-size ...` diagnostic. Expose a concurrent
+   Ollama + `llama-server` discovery wizard via `/local` and `cricket local`.
 
-## Boundary before unattended or untrusted execution
+### Phase 4: Async `AgentEvent` decoupling & full-screen `ratatui` TUI
 
-8. **OS sandbox — open.** Prototype one Linux backend with explicit filesystem,
-   subprocess, and network policy. Expose the project and required toolchains,
-   provide isolated temporary/home directories, and omit host credentials. Fail
-   closed when requested sandboxing is unavailable. Validate build compatibility
-   and escape cases before recommending it for untrusted repositories. Existing
-   `--confine --no-shell` remains an in-process guard, not an OS sandbox.
+9. **Event-driven `Agent` I/O (`src/ui.rs`):** Decouple `agent.rs` from direct
+   `StdoutSink` / `println!` / blocking `stdin().read_line()` via typed async
+   `AgentEvent` messages and a oneshot `ApprovalRequested` channel. Keep
+   `PlainFrontend` active for `-c`, non-TTY pipes, `--no-tui`, and evals.
+10. **Full-screen alternate-buffer `ratatui` TUI (`src/tui/`):** `ratatui` +
+    `crossterm` frontend with panic-safe `TerminalGuard`, Orbitron `"Cricket L I"`
+    welcome card, dirty-gated streaming markdown transcript, collapsible
+    tool-call and reasoning blocks, scrollable diff/command approval modal with
+    single-keystroke `[y/n/e/a]`, filterable `/`-command and `@`-file fuzzy
+    popups, interactive `/model` and `/sessions` pickers, multi-line bracketed-paste
+    composer, and live telemetry footer (model, branch/worktree, sandbox,
+    context %, KV-cache hit %, verification status). Tested headlessly via
+    `ratatui::backend::TestBackend`.
 
-9. **Complete secret isolation — partial; depends on sandboxing.** Keep provider
-   credentials in the host/client boundary and out of executed code. Extend
-   redaction when providers are added. Do not substitute ever-larger filename
-   heuristics for filesystem isolation.
+### Phase 5: Vanguard small-LLM core enhancements
 
-## Focused product improvements
-
-10. **Context scaling — partial.** Root instructions, grep, and compaction exist.
-    Measure context-related failures first. Improve token budgeting using provider
-    usage and conservative estimates, then add nested project instructions with
-    defined precedence and size limits. Add a compact symbol/repository map only
-    if measurements justify it. Defer embeddings and a full RAG subsystem.
-
-11. **Diff previews and structured CLI output — previews and receipts done
-    2026-11-05.** The approval prompt shows a unified diff / new-file body /
-    full command (`src/preview.rs`); `--receipt json` gives a per-turn
-    machine-readable record (`src/receipt.rs`). Remaining: stable status/error
-    fields for the final answer itself. Audit actual unused code and dependencies
-    as routine maintenance; do not perform unrelated broad upgrades.
-
-12. **Structured goals and plans — open.** Persist task state separately from
-    conversation summaries after session/verification persistence is reliable.
-
-13. **Checkpoint/undo — open.** Record session-owned changes and preserve edits
-    that existed before the session. Avoid implementing undo through destructive
-    repository resets.
-
-14. **Parallel read-only tools — deferred.** Establish a strict safe-tool set,
-    bounded concurrency, stable result ordering, and approval/state semantics.
-    Keep writes sequential until there is a demonstrated need otherwise.
-
-15. **Background execution — deferred.** Depends on reliable storage, cancellation,
-    resource ownership, and usable progress reporting.
-
-16. **MCP, skills, and hooks — deferred and separate features.** Start with a
-    concrete integration requirement. MCP tools need the same approval,
-    confinement, timeout, credential, and logging boundaries as built-ins;
-    explicitly approve servers/tool definitions and detect schema changes.
-    Treat executable hooks separately from instruction-only skills.
-
-## Suggested delivery order
-
-Session storage → typed retries → persistent verification → offline CI → complete
-telemetry → live benchmark and Jev evaluation. Build the OS sandbox before
-expanding unattended/untrusted execution. Diff previews and structured output
-precede background sessions and ecosystem expansion.
+11. **Interleaved reasoning preservation:** Retain `reasoning_content` /
+    `thinking` on `Message` across active tool-call loops instead of dropping
+    `LLMResponse.reasoning`, and clear older turns' reasoning blocks during
+    Stage 1 observation masking to protect small context budgets.
+12. **Instant post-edit Tree-sitter syntax sensor:** Check `root_node().has_error()`
+    inside `edit_file` / `write_file` for supported languages and append an
+    immediate line-numbered syntax warning before the turn ends.
+13. **KV-cache-invariant MCP routing & recursive sandbox secret masking:** Route
+    MCP invocations through a static `mcp_call(tool, arguments)` tool so
+    `mcp_search` discoveries never mutate advertised tool schemas mid-session
+    (zero `tools_changed` cache busts), and extend `bwrap` secret masking in
+    `src/sandbox.rs` from top-level files to nested project subdirectories.
+14. **Read-only `explore` subagent, persisted plan checklist & git-tree `/undo`:**
+    Add a bounded depth-1 read-only `explore(question, path?)` subagent to keep
+    multi-file search noise out of the main context, persist active plan
+    checklists across Stage 2 compaction with loop-guarded higher step budgets,
+    and snapshot workspace state via off-index `GIT_INDEX_FILE` + `git write-tree`
+    so `/undo` covers `bash`/codegen mutations and survives session resume.
+    Continue Jev roadmap Candidate #2 (verify-gate failure triage: `code` vs.
+    `environment`) once shadow-mode transcripts are collected.
