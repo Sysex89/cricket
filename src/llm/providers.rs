@@ -687,7 +687,7 @@ pub struct MistralProvider {
 impl LLMProvider for MistralProvider {
     async fn chat(&self, request: LLMRequest) -> Result<LLMResponse> {
         let url = self.config.get_api_url();
-        let payload = build_openai_payload(&request, false, "any");
+        let payload = build_mistral_payload(&request, false);
 
         debug!("Sending request to Mistral API: {}", redact_url_for_debug(&url));
 
@@ -758,7 +758,7 @@ impl LLMProvider for MistralProvider {
         sink: &mut (dyn TokenSink + Send),
     ) -> Result<LLMResponse> {
         let url = self.config.get_api_url();
-        let payload = build_openai_payload(&request, true, "any");
+        let payload = build_mistral_payload(&request, true);
         let model_name = request.model.clone();
         let _request_guard = obs::RequestSpanGuard::start();
         let timer = obs::Timer::start();
@@ -1277,6 +1277,27 @@ fn non_empty_string(s: String) -> Option<String> {
 }
 
 /// Parse Mistral API response
+/// The text and the thinking in a message's `content`. Usually it is a plain
+/// string; Mistral's reasoning models send a list of `text` and `thinking`
+/// parts, where a thinking part holds a list of its own.
+fn split_content(content: Option<&Value>) -> (String, String) {
+    let (mut text, mut thinking) = (String::new(), String::new());
+    match content {
+        Some(Value::String(plain)) => text.push_str(plain),
+        Some(Value::Array(parts)) => {
+            for part in parts {
+                match part.get("type").and_then(Value::as_str) {
+                    Some("text") => text.push_str(part.get("text").and_then(Value::as_str).unwrap_or_default()),
+                    Some("thinking") => thinking.push_str(&split_content(part.get("thinking")).0),
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+    (text, thinking)
+}
+
 fn parse_mistral_response(json: &Value, _request: &LLMRequest) -> Result<LLMResponse> {
     let choices = json
         .get("choices")
@@ -1292,14 +1313,10 @@ fn parse_mistral_response(json: &Value, _request: &LLMRequest) -> Result<LLMResp
         .and_then(|v| v.as_object())
         .ok_or_else(|| anyhow::anyhow!("Invalid Mistral response: missing message"))?;
 
-    let content = message
-        .get("content")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
-
+    let (content, thinking) = split_content(message.get("content"));
     let reasoning = extract_reasoning_field(message, &["reasoning_content", "reasoning"])
-        .map(str::to_string);
+        .map(str::to_string)
+        .or_else(|| non_empty_string(thinking));
 
     let finish_reason = first_choice
         .get("finish_reason")
@@ -1347,14 +1364,10 @@ fn parse_openai_response(json: &Value, _request: &LLMRequest) -> Result<LLMRespo
         .and_then(|v| v.as_object())
         .ok_or_else(|| anyhow::anyhow!("Invalid OpenAI response: missing message"))?;
 
-    let content = message
-        .get("content")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
-
+    let (content, thinking) = split_content(message.get("content"));
     let reasoning = extract_reasoning_field(message, &["reasoning_content", "reasoning"])
-        .map(str::to_string);
+        .map(str::to_string)
+        .or_else(|| non_empty_string(thinking));
 
     let finish_reason = first_choice
         .get("finish_reason")
@@ -1709,6 +1722,18 @@ fn build_openai_payload(request: &LLMRequest, stream: bool, force_token: &str) -
     payload
 }
 
+/// Build the Mistral chat payload. Mistral has no `reasoning_content` field and
+/// rejects messages that carry one, so earlier reasoning is not sent back.
+fn build_mistral_payload(request: &LLMRequest, stream: bool) -> Value {
+    let mut payload = build_openai_payload(request, stream, "any");
+    for message in payload["messages"].as_array_mut().into_iter().flatten() {
+        if let Some(fields) = message.as_object_mut() {
+            fields.remove("reasoning_content");
+        }
+    }
+    payload
+}
+
 /// Build the `llama.cpp` (`llama-server`) chat payload: standard
 /// OpenAI-compatible `/v1/chat/completions` body plus `"cache_prompt": true`
 /// so local LCP KV-cache reuse stays active on both streaming and
@@ -2014,11 +2039,14 @@ impl OpenAiSseDecoder {
                     self.reasoning.push_str(r);
                     sink.on_reasoning(r);
                 }
-                if let Some(text) = delta.get("content").and_then(|v| v.as_str()) {
-                    if !text.is_empty() {
-                        self.content.push_str(text);
-                        self.text_gate.push(text, sink);
-                    }
+                let (text, thinking) = split_content(delta.get("content"));
+                if !thinking.is_empty() {
+                    self.reasoning.push_str(&thinking);
+                    sink.on_reasoning(&thinking);
+                }
+                if !text.is_empty() {
+                    self.content.push_str(&text);
+                    self.text_gate.push(&text, sink);
                 }
                 if let Some(tcs) = delta.get("tool_calls").and_then(|v| v.as_array()) {
                     accumulate_tool_call_deltas(tcs, &mut self.tool_accum);
@@ -4586,6 +4614,86 @@ mod tests {
         assert!(
             crate::llm::estimate_tokens(&with_r) >= crate::llm::estimate_tokens(&without_r) + 90
         );
+    }
+
+    /// Mistral's reasoning models send `content` as a list of typed parts.
+    mod content_parts {
+        use super::*;
+        use crate::llm::BufferSink;
+
+        fn thinking(text: &str) -> Value {
+            json!({ "type": "thinking", "thinking": [{ "type": "text", "text": text }] })
+        }
+
+        #[test]
+        fn text_and_thinking_are_read_from_a_whole_reply() {
+            let reply = json!({ "choices": [{ "message": {
+                "role": "assistant",
+                "content": [thinking("Check the "), thinking("fee."), { "type": "text", "text": "`late_fee` is wrong." }],
+                "tool_calls": [{ "id": "c1", "type": "function",
+                    "function": { "name": "read_file", "arguments": "{\"path\": \"teak.py\"}" } }],
+            }}]});
+            for parse in [parse_mistral_response, parse_openai_response] {
+                let response = parse(&reply, &LLMRequest::default()).unwrap();
+                assert_eq!(response.content, "`late_fee` is wrong.");
+                assert_eq!(response.reasoning.as_deref(), Some("Check the fee."));
+                assert_eq!(response.tool_calls.len(), 1);
+            }
+            let only_thinking = json!({ "choices": [{ "message": { "content": [thinking("Hm.")] } }] });
+            let response = parse_mistral_response(&only_thinking, &LLMRequest::default()).unwrap();
+            assert_eq!((response.content.as_str(), response.reasoning.as_deref()), ("", Some("Hm.")));
+        }
+
+        #[test]
+        fn stream_keeps_the_first_words_that_share_a_chunk_with_thinking() {
+            // Lists while thinking, one list with both, then plain strings.
+            let deltas = [
+                json!([thinking("Check the ")]),
+                json!([thinking("fee."), { "type": "text", "text": "`" }]),
+                json!("late_fee"),
+                json!("` is wrong."),
+            ];
+            let mut decoder = OpenAiSseDecoder::default();
+            let mut sink = BufferSink::default();
+            for content in deltas {
+                let event = json!({ "choices": [{ "delta": { "content": content } }] });
+                decoder.push_chunk(format!("data: {event}\n\n").as_bytes(), &mut sink);
+            }
+            let response = decoder.finish(&mut sink);
+            assert_eq!(response.content, "`late_fee` is wrong.");
+            assert_eq!(response.reasoning.as_deref(), Some("Check the fee."));
+            assert_eq!(sink.text, "`late_fee` is wrong.");
+        }
+
+        #[tokio::test]
+        async fn thinking_is_not_sent_back_to_mistral() {
+            use wiremock::{matchers::method, Mock, MockServer, ResponseTemplate};
+            for (provider, sent_back) in [(Provider::Mistral, false), (Provider::Openai, true)] {
+                let server = MockServer::start().await;
+                Mock::given(method("POST"))
+                    .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                        "choices": [{ "message": { "content": "ok" } }]
+                    })))
+                    .mount(&server).await;
+                let config = Config { provider, api_url: Some(server.uri()), ..Config::default() };
+                let llm = create_provider(&config).await.unwrap();
+                let request = LLMRequest {
+                    messages: vec![
+                        Message::new("user", "hello"),
+                        Message::new("assistant", "hi").with_reasoning(Some("They greeted me.".to_string())),
+                        Message::new("user", "again"),
+                    ],
+                    ..LLMRequest::default()
+                };
+                llm.chat(request.clone()).await.unwrap();
+                llm.chat_stream(request, &mut BufferSink::default()).await.unwrap();
+                for seen in server.received_requests().await.unwrap() {
+                    let body: Value = serde_json::from_slice(&seen.body).unwrap();
+                    assert_eq!(body["messages"][1]["content"], "hi");
+                    assert_eq!(body["messages"][1].get("reasoning_content").is_some(), sent_back, "{provider:?}");
+                }
+            }
+        }
     }
 
     /// Models that insist on their own temperature.
