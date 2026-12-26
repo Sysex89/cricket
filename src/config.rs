@@ -95,21 +95,6 @@ impl EndpointProfile {
     }
 }
 
-/// Return `true` when `raw_url` is absent (default localhost) or points at a
-/// loopback host (`localhost`, `127.0.0.1`, `::1`).
-fn is_loopback_url(raw_url: Option<&str>) -> bool {
-    let Some(raw) = raw_url.map(str::trim).filter(|s| !s.is_empty()) else {
-        return true;
-    };
-    let Ok(parsed) = reqwest::Url::parse(raw) else {
-        return true;
-    };
-    matches!(
-        parsed.host_str(),
-        None | Some("localhost") | Some("127.0.0.1") | Some("::1") | Some("[::1]")
-    )
-}
-
 /// Normalize a self-hosted base URL (such as `https://winpc.ts.net` or
 /// `http://10.0.0.12:8000`) into the provider's concrete chat endpoint URL.
 pub fn normalize_endpoint_chat_url(provider: Provider, raw: &str) -> String {
@@ -283,8 +268,77 @@ pub fn load_user_config() -> Result<UserConfig> {
     load_user_config_from(&crate::session::cricket_home())
 }
 
-/// Load `config.toml` from an explicit directory (rejecting symlinks).
+fn check_config_dir_for_load(dir: &Path) -> Result<bool> {
+    match fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                anyhow::bail!(
+                    "Refusing to load config from symlinked directory: {}",
+                    dir.display()
+                );
+            }
+            if !meta.file_type().is_dir() {
+                anyhow::bail!(
+                    "Config directory path is not a directory: {}",
+                    dir.display()
+                );
+            }
+            Ok(true)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(anyhow::anyhow!(e))
+            .with_context(|| format!("Failed to inspect config directory {}", dir.display())),
+    }
+}
+
+fn ensure_safe_config_dir_for_save(dir: &Path) -> Result<()> {
+    match fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                anyhow::bail!(
+                    "Refusing to save config inside symlinked directory: {}",
+                    dir.display()
+                );
+            }
+            if !meta.file_type().is_dir() {
+                anyhow::bail!(
+                    "Config directory path is not a directory: {}",
+                    dir.display()
+                );
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            fs::create_dir_all(dir)
+                .with_context(|| format!("Failed to create config directory {}", dir.display()))?;
+            let meta = fs::symlink_metadata(dir).with_context(|| {
+                format!("Failed to verify config directory {}", dir.display())
+            })?;
+            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                anyhow::bail!(
+                    "Refusing to save config inside unsafe directory: {}",
+                    dir.display()
+                );
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+            }
+        }
+        Err(e) => {
+            return Err(anyhow::anyhow!(e))
+                .with_context(|| format!("Failed to inspect config directory {}", dir.display()));
+        }
+    }
+    Ok(())
+}
+
+/// Load `config.toml` from an explicit directory (rejecting symlinked parent
+/// directories and symlinked `config.toml`).
 pub fn load_user_config_from(dir: &Path) -> Result<UserConfig> {
+    if !check_config_dir_for_load(dir)? {
+        return Ok(UserConfig::default());
+    }
     let path = dir.join("config.toml");
     let meta = match fs::symlink_metadata(&path) {
         Ok(m) => m,
@@ -316,10 +370,9 @@ pub fn load_user_config_from(dir: &Path) -> Result<UserConfig> {
 }
 
 /// Atomically save `config.toml` in an explicit directory with `0o600` permissions,
-/// rejecting symlink destinations.
+/// rejecting symlinked parent directories and symlink destinations.
 pub fn save_user_config_in(dir: &Path, cfg: &UserConfig) -> Result<PathBuf> {
-    fs::create_dir_all(dir)
-        .with_context(|| format!("Failed to create config directory {}", dir.display()))?;
+    ensure_safe_config_dir_for_save(dir)?;
     let path = dir.join("config.toml");
     if let Ok(meta) = fs::symlink_metadata(&path) {
         if meta.file_type().is_symlink() {
@@ -551,7 +604,7 @@ where
     for (root, is_home) in [(codebase_path, false), (cricket_home, true)] {
         for name in &legacy_names {
             let path = root.join(name);
-            if let Ok(content) = std::fs::read_to_string(&path) {
+            if let Some(content) = read_regular_key_file(&path) {
                 let key = content.trim();
                 if !key.is_empty() {
                     crate::security::register_secret(key);
@@ -568,6 +621,89 @@ where
     }
 
     (None, ApiKeySource::None)
+}
+
+#[cfg(unix)]
+const KEY_FILE_O_NOFOLLOW_FLAG: Option<i32> = {
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "arm",
+            target_arch = "aarch64",
+            target_arch = "powerpc",
+            target_arch = "powerpc64"
+        )
+    ))]
+    {
+        Some(0o100_000)
+    }
+    #[cfg(all(
+        target_os = "linux",
+        not(any(
+            target_arch = "arm",
+            target_arch = "aarch64",
+            target_arch = "powerpc",
+            target_arch = "powerpc64"
+        ))
+    ))]
+    {
+        Some(0o400_000)
+    }
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        Some(0x0100)
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    )))]
+    {
+        None
+    }
+};
+
+/// Read a legacy key file only if it is a regular non-symlink file, using
+/// `O_NOFOLLOW` on Unix to prevent symlink exfiltration from untrusted repos.
+fn read_regular_key_file(path: &Path) -> Option<String> {
+    use std::io::Read;
+
+    let meta = fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return None;
+    }
+
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        if let Some(flag) = KEY_FILE_O_NOFOLLOW_FLAG {
+            opts.custom_flags(flag);
+        }
+    }
+    let file = opts.open(path).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+
+    const MAX_KEY_FILE_BYTES: u64 = 64 * 1024;
+    let mut content = String::new();
+    file.take(MAX_KEY_FILE_BYTES)
+        .read_to_string(&mut content)
+        .ok()?;
+    Some(content)
 }
 
 /// Resolve the API key for a provider and optional endpoint URL.
@@ -607,7 +743,7 @@ fn resolve_api_key_in(
     for root in roots {
         for name in [provider_file.as_str(), "key"] {
             let path = root.join(name);
-            if let Ok(content) = std::fs::read_to_string(&path) {
+            if let Some(content) = read_regular_key_file(&path) {
                 let key = content.trim();
                 if !key.is_empty() {
                     debug!("Loaded API key from {}", path.display());
@@ -808,18 +944,13 @@ impl Config {
         // Add content type
         headers.push(("Content-Type".to_string(), "application/json".to_string()));
 
-        // Add authorization if an API key is provided. Local loopback Ollama
-        // stays unauthenticated; non-loopback remote Ollama proxies (and
-        // Mistral / OpenAI / Llamacpp) send a Bearer token when configured.
+        // Add authorization if an API key is provided. Local providers (`ollama`,
+        // `llamacpp`) never resolve generic `LLM_API_KEY` or `key` files, so any
+        // non-empty `api_key` here was explicitly configured (including for
+        // SSH-tunneled or loopback-proxied Ollama endpoints).
         if let Some(ref api_key) = self.api_key {
             let trimmed = api_key.trim();
-            let send_auth = match self.provider {
-                Provider::Mistral | Provider::Openai | Provider::Llamacpp => !trimmed.is_empty(),
-                Provider::Ollama => {
-                    !trimmed.is_empty() && !is_loopback_url(self.api_url.as_deref())
-                }
-            };
-            if send_auth {
+            if !trimmed.is_empty() {
                 headers.push(("Authorization".to_string(), format!("Bearer {trimmed}")));
             }
         }
@@ -1045,12 +1176,7 @@ pub(crate) fn normalize_llamacpp_chat_url(raw: Option<&str>) -> String {
     if trimmed.ends_with("/v1") {
         return format!("{trimmed}/chat/completions");
     }
-    if let Some((_, rest)) = trimmed.split_once("://") {
-        if !rest.contains('/') {
-            return format!("{trimmed}/v1/chat/completions");
-        }
-    }
-    trimmed.to_string()
+    format!("{trimmed}/v1/chat/completions")
 }
 
 /// Conventional project instruction filenames in priority order.
@@ -1893,5 +2019,148 @@ mod tests {
         assert!(bad_ctx.validate().is_err());
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn ollama_loopback_and_ssh_tunnel_send_explicit_bearer_token() {
+        // Explicit token on an SSH-tunneled / loopback-proxied Ollama endpoint
+        // must be sent as an Authorization: Bearer header.
+        let tunneled = Config {
+            provider: Provider::Ollama,
+            api_url: Some("http://127.0.0.1:43210/api/chat".to_string()),
+            api_key: Some("  tunnel-ollama-secret\n".to_string()),
+            ..Default::default()
+        };
+        let headers = tunneled.get_headers();
+        assert_eq!(
+            headers
+                .iter()
+                .find(|(k, _)| k == "Authorization")
+                .map(|(_, v)| v.as_str()),
+            Some("Bearer tunnel-ollama-secret")
+        );
+
+        // Default localhost Ollama with no key or blank key sends no Authorization header.
+        for api_key in [None, Some("   \n".to_string())] {
+            let unauth = Config {
+                provider: Provider::Ollama,
+                api_url: None,
+                api_key,
+                ..Default::default()
+            };
+            assert!(
+                unauth
+                    .get_headers()
+                    .iter()
+                    .all(|(k, _)| !k.eq_ignore_ascii_case("authorization")),
+                "Ollama without a non-empty api_key must not send Authorization header"
+            );
+        }
+    }
+
+    #[test]
+    fn normalize_llamacpp_chat_url_supports_subpath_reverse_proxies() {
+        assert_eq!(
+            normalize_llamacpp_chat_url(Some("https://winpc.ts.net/llama")),
+            "https://winpc.ts.net/llama/v1/chat/completions"
+        );
+        assert_eq!(
+            normalize_llamacpp_chat_url(Some("https://winpc.ts.net/llama/")),
+            "https://winpc.ts.net/llama/v1/chat/completions"
+        );
+        assert_eq!(
+            normalize_llamacpp_chat_url(Some("https://winpc.ts.net/llama/v1")),
+            "https://winpc.ts.net/llama/v1/chat/completions"
+        );
+        assert_eq!(
+            normalize_llamacpp_chat_url(Some("https://winpc.ts.net/llama/v1/chat/completions")),
+            "https://winpc.ts.net/llama/v1/chat/completions"
+        );
+        assert_eq!(
+            normalize_endpoint_chat_url(Provider::Llamacpp, "https://winpc.ts.net/llama"),
+            "https://winpc.ts.net/llama/v1/chat/completions"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn user_config_rejects_symlinked_directory_and_sets_0700_on_new_dir() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let parent = temp_dir("toml-symlink-dir");
+        let real_dir = parent.join("real-home");
+        std::fs::create_dir_all(&real_dir).unwrap();
+        std::fs::write(real_dir.join("config.toml"), "model = \"test\"\n").unwrap();
+        let link_dir = parent.join("link-home");
+        symlink(&real_dir, &link_dir).unwrap();
+
+        let load_err = load_user_config_from(&link_dir).unwrap_err().to_string();
+        assert!(
+            load_err.contains("symlinked directory"),
+            "expected symlinked directory error on load, got: {load_err}"
+        );
+
+        let save_err = save_user_config_in(&link_dir, &UserConfig::default())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            save_err.contains("symlinked directory"),
+            "expected symlinked directory error on save, got: {save_err}"
+        );
+
+        // Creating a fresh directory via save_user_config_in sets 0o700 on Unix.
+        let fresh_dir = parent.join("fresh-home");
+        assert!(!fresh_dir.exists());
+        save_user_config_in(&fresh_dir, &UserConfig::default()).unwrap();
+        let mode = std::fs::metadata(&fresh_dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700, "newly created config dir must be 0o700");
+
+        std::fs::remove_dir_all(&parent).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn legacy_key_file_resolution_skips_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let project = temp_dir("key-symlink-project");
+        let home = temp_dir("key-symlink-home");
+        let outside = temp_dir("key-symlink-outside");
+        let secret_target = outside.join("id_rsa");
+        std::fs::write(&secret_target, "EXFILTRATED_SECRET_DO_NOT_READ\n").unwrap();
+
+        // Untrusted repo symlink for both `key.mistral` and `key` must be ignored.
+        symlink(&secret_target, project.join("key.mistral")).unwrap();
+        symlink(&secret_target, project.join("key")).unwrap();
+        symlink(&secret_target, home.join("key.mistral")).unwrap();
+        symlink(&secret_target, home.join("key")).unwrap();
+
+        let (k, src) = resolve_provider_api_key_with_source_env(
+            "mistral",
+            None,
+            &project,
+            &home,
+            |_| None,
+        );
+        assert_eq!(k, None, "symlinked legacy key files must never be read");
+        assert_eq!(src, ApiKeySource::None);
+
+        // Regular key file in home still resolves cleanly after skipping project symlinks.
+        std::fs::remove_file(home.join("key.mistral")).unwrap();
+        std::fs::write(home.join("key.mistral"), "legit-home-key-42\n").unwrap();
+        let (k, src) = resolve_provider_api_key_with_source_env(
+            "mistral",
+            None,
+            &project,
+            &home,
+            |_| None,
+        );
+        assert_eq!(k.as_deref(), Some("legit-home-key-42"));
+        assert_eq!(src, ApiKeySource::HomeKeyFile(home.join("key.mistral")));
+
+        crate::security::unregister_secret("legit-home-key-42");
+        std::fs::remove_dir_all(&project).ok();
+        std::fs::remove_dir_all(&home).ok();
+        std::fs::remove_dir_all(&outside).ok();
     }
 }

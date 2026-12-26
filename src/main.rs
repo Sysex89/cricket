@@ -853,7 +853,9 @@ async fn main() -> Result<()> {
                         }
                     }
                     if effective_num_ctx.is_none() {
-                        if let Some(ctx) = probe.n_ctx {
+                        if let Some(ctx) =
+                            probe.effective_n_ctx_for_model(Some(effective_model.as_str()))
+                        {
                             effective_num_ctx = Some(ctx);
                             if effective.pinned_compact_threshold.is_none() {
                                 effective_default_compact =
@@ -1465,13 +1467,14 @@ async fn handle_cli_local_add(
     let chosen_model = model_override
         .map(str::to_string)
         .or_else(|| probe.primary_model_id());
+    let chosen_n_ctx = probe.effective_n_ctx_for_model(chosen_model.as_deref());
 
     let profile = config::EndpointProfile {
         url: Some(probe.base_url.clone()),
         provider: provider_str,
         model: chosen_model.clone(),
         light_model: None,
-        num_ctx: probe.n_ctx,
+        num_ctx: chosen_n_ctx,
         compact_threshold: None,
         ssh: None,
         remote_port: None,
@@ -1488,7 +1491,7 @@ async fn handle_cli_local_add(
         backend.display_label(),
         config::redact_url_for_debug(&probe.base_url)
     );
-    if let Some(ctx) = probe.n_ctx {
+    if let Some(ctx) = chosen_n_ctx {
         println!(
             "  Context window: {} tokens (recommended compact threshold: {})",
             ctx,
@@ -3294,5 +3297,152 @@ mod tests {
             config::resolve_endpoint_api_key_with_source("lan-gpu", None, cricket_home.path());
         assert_eq!(ep_tok, None, "cloud explicit_api_key must not be stored for endpoint");
         security::unregister_secret(cloud_key);
+    }
+
+    #[tokio::test]
+    async fn local_add_and_switch_to_endpoint_clamp_remote_ollama_num_ctx() {
+        use wiremock::matchers::{body_partial_json, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let cricket_home = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let _env = ScopedEnvVars::set(&[(
+            "CRICKET_HOME",
+            Some(cricket_home.path().to_str().unwrap()),
+        )]);
+
+        let ollama = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/tags"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "models": [
+                    { "name": "alpha-huge:70b" },
+                    { "name": "beta-tiny:1b" }
+                ]
+            })))
+            .mount(&ollama)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/api/show"))
+            .and(body_partial_json(serde_json::json!({ "model": "alpha-huge:70b" })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "capabilities": ["completion", "tools"],
+                "model_info": { "llama.context_length": 131072 }
+            })))
+            .mount(&ollama)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/api/show"))
+            .and(body_partial_json(serde_json::json!({ "model": "beta-tiny:1b" })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "capabilities": ["completion", "tools"],
+                "model_info": { "llama.context_length": 4096 }
+            })))
+            .mount(&ollama)
+            .await;
+
+        // 1. `local add` without --model chooses alpha-huge:70b and clamps 131072 -> DEFAULT_OLLAMA_NUM_CTX.
+        let ollama_uri = ollama.uri();
+        handle_cli_local_add(
+            Some(ollama_uri.as_str()),
+            Some("ol-huge"),
+            None,
+            None,
+            None,
+            None,
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+
+        // 2. `local add --model beta-tiny:1b` consults beta-tiny:1b and persists 4096 (not 131072 or 16384).
+        handle_cli_local_add(
+            Some(ollama_uri.as_str()),
+            Some("ol-tiny"),
+            None,
+            Some("beta-tiny:1b"),
+            None,
+            None,
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+
+        let saved_cfg = config::load_user_config_from(cricket_home.path()).unwrap();
+        assert_eq!(
+            saved_cfg.endpoints["ol-huge"].num_ctx,
+            Some(llm::providers::DEFAULT_OLLAMA_NUM_CTX)
+        );
+        assert_eq!(saved_cfg.endpoints["ol-tiny"].num_ctx, Some(4_096));
+
+        // 3. `switch_to_endpoint` on an endpoint without saved num_ctx clamps 131072 -> DEFAULT_OLLAMA_NUM_CTX
+        //    and respects beta-tiny:1b's 4096 cap (including compact_threshold).
+        endpoints::save_endpoint_profile_in(
+            cricket_home.path(),
+            "ol-unpinned-huge",
+            config::EndpointProfile {
+                url: Some(ollama.uri()),
+                provider: "ollama".to_string(),
+                model: Some("alpha-huge:70b".to_string()),
+                light_model: None,
+                num_ctx: None,
+                compact_threshold: None,
+                ssh: None,
+                remote_port: None,
+            },
+            None,
+        )
+        .unwrap();
+        endpoints::save_endpoint_profile_in(
+            cricket_home.path(),
+            "ol-unpinned-tiny",
+            config::EndpointProfile {
+                url: Some(ollama.uri()),
+                provider: "ollama".to_string(),
+                model: Some("beta-tiny:1b".to_string()),
+                light_model: None,
+                num_ctx: None,
+                compact_threshold: None,
+                ssh: None,
+                remote_port: None,
+            },
+            None,
+        )
+        .unwrap();
+
+        let base_cfg = Config {
+            codebase_path: project.path().to_path_buf(),
+            provider: Provider::Ollama,
+            model: "placeholder".to_string(),
+            api_url: Some(format!("{}/api/chat", ollama.uri())),
+            ..Default::default()
+        };
+        let llm = llm::providers::create_provider(&base_cfg).await.unwrap();
+        let mut agent = Agent::new(base_cfg, llm).unwrap();
+
+        agent
+            .switch_to_endpoint("ol-unpinned-huge", project.path(), None)
+            .await
+            .unwrap();
+        assert_eq!(
+            agent.config().num_ctx,
+            Some(llm::providers::DEFAULT_OLLAMA_NUM_CTX)
+        );
+        assert_eq!(
+            agent.compact_threshold(),
+            local::compact_threshold_for_n_ctx(llm::providers::DEFAULT_OLLAMA_NUM_CTX)
+        );
+
+        agent
+            .switch_to_endpoint("ol-unpinned-tiny", project.path(), None)
+            .await
+            .unwrap();
+        assert_eq!(agent.config().num_ctx, Some(4_096));
+        assert_eq!(
+            agent.compact_threshold(),
+            local::compact_threshold_for_n_ctx(4_096)
+        );
     }
 }

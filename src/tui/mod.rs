@@ -885,12 +885,13 @@ pub async fn run_tui(
                                 if let Some(backend) = p.backend.clone() {
                                     let ep_name = name
                                         .unwrap_or_else(|| crate::endpoints::suggest_endpoint_name(&host));
+                                    let chosen_model = p.primary_model_id();
                                     let profile = config::EndpointProfile {
                                         url: Some(p.base_url.clone()),
                                         provider: backend.config_provider_str().to_string(),
-                                        model: p.primary_model_id(),
+                                        model: chosen_model.clone(),
                                         light_model: None,
-                                        num_ctx: p.n_ctx,
+                                        num_ctx: p.effective_n_ctx_for_model(chosen_model.as_deref()),
                                         compact_threshold: None,
                                         ssh: None,
                                         remote_port: None,

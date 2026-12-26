@@ -94,6 +94,34 @@ impl RemoteProbe {
         self.models.first().map(|m| m.id.clone())
     }
 
+    /// Resolve the effective context window for an optional chosen model.
+    ///
+    /// For Ollama models present in `ollama_models`, clamps via
+    /// `local::effective_ollama_ctx(DEFAULT_OLLAMA_NUM_CTX, Some(info))` so raw
+    /// architectural `max_context_length` values (e.g. `131072` / `1048576`)
+    /// are never persisted or sent as `num_ctx`. Falls back to `self.n_ctx`.
+    pub fn effective_n_ctx_for_model(&self, model: Option<&str>) -> Option<usize> {
+        if let Some(m) = model {
+            if let Some(info) = self.ollama_models.get(m) {
+                return Some(local::effective_ollama_ctx(
+                    DEFAULT_OLLAMA_NUM_CTX,
+                    Some(info),
+                ));
+            }
+            if self.backend != Some(DetectedBackend::Ollama) {
+                if let Some(ctx) = self
+                    .models
+                    .iter()
+                    .find(|entry| entry.id == m)
+                    .and_then(|entry| entry.context_window)
+                {
+                    return Some(ctx);
+                }
+            }
+        }
+        self.n_ctx
+    }
+
     pub fn chat_api_url(&self) -> Option<String> {
         let backend = self.backend.as_ref()?;
         Some(normalize_endpoint_chat_url(
@@ -645,7 +673,8 @@ pub async fn probe_remote_url(
                     let first_info = models
                         .first()
                         .and_then(|first| ollama_models.get(&first.id));
-                    let n_ctx = first_info.and_then(|i| i.max_context_length);
+                    let n_ctx = first_info
+                        .map(|i| local::effective_ollama_ctx(DEFAULT_OLLAMA_NUM_CTX, Some(i)));
                     let supports_tools = first_info.and_then(|i| i.supports_tools);
                     let warnings = first_info
                         .map(|i| local::ollama_model_warnings(i, DEFAULT_OLLAMA_NUM_CTX))
@@ -1270,6 +1299,33 @@ pub fn validate_ssh_target(raw: &str) -> Result<String> {
         "SSH destination '{}' contains unsupported characters",
         target
     );
+    if let Some((user, host)) = target.split_once('@') {
+        anyhow::ensure!(
+            !host.contains('@'),
+            "SSH destination '{}' must contain at most one '@'",
+            target
+        );
+        anyhow::ensure!(
+            !user.is_empty(),
+            "SSH destination '{}' has an empty username before '@'",
+            target
+        );
+        anyhow::ensure!(
+            !host.is_empty(),
+            "SSH destination '{}' has an empty hostname after '@'",
+            target
+        );
+        anyhow::ensure!(
+            !user.starts_with('-'),
+            "SSH username in '{}' must not start with '-'",
+            target
+        );
+        anyhow::ensure!(
+            !host.starts_with('-'),
+            "SSH hostname in '{}' must not start with '-'",
+            target
+        );
+    }
     Ok(target.to_string())
 }
 
@@ -1288,6 +1344,130 @@ fn is_local_forward_bind_error(stderr: &str) -> bool {
         || lower.contains("could not request local forwarding")
         || lower.contains("cannot listen to port")
         || lower.contains("bind")
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LoopbackListenerOwner {
+    /// No LISTEN socket on `127.0.0.1:<port>` (or wildcard `0.0.0.0:<port>`).
+    None,
+    /// A process in the spawned child's process group owns the LISTEN socket on `127.0.0.1:<port>`.
+    OwnedByProcessGroup,
+    /// Another unrelated process owns a LISTEN socket on `127.0.0.1:<port>` (or `0.0.0.0:<port>`).
+    OwnedByOther,
+}
+
+#[cfg(target_os = "linux")]
+fn parse_proc_net_tcp_listen_inodes(content: &str, local_port: u16) -> (Vec<u64>, bool) {
+    let loopback_addr = format!(
+        "{:08X}:{:04X}",
+        u32::from_ne_bytes([127, 0, 0, 1]),
+        local_port
+    );
+    let wildcard_addr = format!("00000000:{local_port:04X}");
+    let mut loopback_inodes = Vec::new();
+    let mut any_listener = false;
+
+    for line in content.lines().skip(1) {
+        let mut cols = line.split_whitespace();
+        let Some(_sl) = cols.next() else { continue };
+        let Some(local_addr) = cols.next() else { continue };
+        let Some(_rem_addr) = cols.next() else { continue };
+        let Some(state) = cols.next() else { continue };
+        if state != "0A" {
+            continue;
+        }
+        let is_loopback = local_addr.eq_ignore_ascii_case(&loopback_addr);
+        let is_wildcard = local_addr.eq_ignore_ascii_case(&wildcard_addr);
+        if !is_loopback && !is_wildcard {
+            continue;
+        }
+        any_listener = true;
+        // Skip tx/rx, tr/tm, retrnsmt, uid, timeout (5 columns) to reach inode (col 9).
+        if let Some(inode) = cols.nth(5).and_then(|s| s.parse::<u64>().ok()) {
+            if inode > 0 && is_loopback {
+                loopback_inodes.push(inode);
+            }
+        }
+    }
+
+    (loopback_inodes, any_listener)
+}
+
+#[cfg(target_os = "linux")]
+fn parse_proc_stat_pgid(stat: &str) -> Option<u32> {
+    let after_comm = stat.rfind(')')?.checked_add(1)?;
+    let rest = stat.get(after_comm..)?;
+    // Fields after `(comm)`: state (0), ppid (1), pgrp (2).
+    rest.split_whitespace().nth(2)?.parse::<u32>().ok()
+}
+
+#[cfg(target_os = "linux")]
+fn pid_owns_any_socket_inode(pid: u32, inodes: &[u64]) -> bool {
+    let Ok(entries) = std::fs::read_dir(format!("/proc/{pid}/fd")) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let Ok(target) = std::fs::read_link(entry.path()) else {
+            continue;
+        };
+        let Some(target_str) = target.to_str() else {
+            continue;
+        };
+        if let Some(rest) = target_str
+            .strip_prefix("socket:[")
+            .and_then(|s| s.strip_suffix(']'))
+        {
+            if let Ok(inode) = rest.parse::<u64>() {
+                if inodes.contains(&inode) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+#[cfg(target_os = "linux")]
+fn probe_loopback_listener_owner(
+    local_port: u16,
+    expected_pgid: u32,
+) -> Option<LoopbackListenerOwner> {
+    let content = std::fs::read_to_string("/proc/net/tcp").ok()?;
+    let (loopback_inodes, any_listener) = parse_proc_net_tcp_listen_inodes(&content, local_port);
+    if !any_listener {
+        return Some(LoopbackListenerOwner::None);
+    }
+    if !loopback_inodes.is_empty() {
+        // Fast path: check the spawned process group leader directly.
+        if pid_owns_any_socket_inode(expected_pgid, &loopback_inodes) {
+            return Some(LoopbackListenerOwner::OwnedByProcessGroup);
+        }
+        // Check any descendant process in the same process group (e.g. a wrapper
+        // shell that spawned the listener without `exec`).
+        if let Ok(proc_entries) = std::fs::read_dir("/proc") {
+            for entry in proc_entries.flatten() {
+                let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+                    continue;
+                };
+                let Ok(pid) = name.parse::<u32>() else {
+                    continue;
+                };
+                if pid == expected_pgid {
+                    continue;
+                }
+                let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+                    continue;
+                };
+                if parse_proc_stat_pgid(&stat) == Some(expected_pgid)
+                    && pid_owns_any_socket_inode(pid, &loopback_inodes)
+                {
+                    return Some(LoopbackListenerOwner::OwnedByProcessGroup);
+                }
+            }
+        }
+    }
+    Some(LoopbackListenerOwner::OwnedByOther)
 }
 
 /// RAII handle for an ephemeral `ssh -N -L 127.0.0.1:<local>:127.0.0.1:<remote>`
@@ -1433,9 +1613,18 @@ impl SshTunnel {
             child: Some(child),
         };
 
-        // Wait up to `ready_timeout` for the forwarded local port to accept TCP connections.
+        // Wait up to `ready_timeout` for the forwarded local port to be owned by
+        // the spawned process group (on Linux via `/proc/net/tcp` + `/proc/<pid>/fd/*`,
+        // with a TCP connect fallback elsewhere).
         let deadline = Instant::now() + ready_timeout;
         let addr = format!("127.0.0.1:{local_port}");
+        #[cfg(target_os = "linux")]
+        let child_pgid = tunnel.child.as_ref().map(Child::id);
+        #[cfg(target_os = "linux")]
+        let mut other_owner_seen = false;
+        #[cfg(not(target_os = "linux"))]
+        let other_owner_seen = false;
+
         loop {
             if let Some((status, detail)) = tunnel.try_wait_exit() {
                 let err = anyhow::anyhow!(
@@ -1446,34 +1635,84 @@ impl SshTunnel {
                         format!(": {detail}")
                     }
                 );
-                if is_local_forward_bind_error(&detail) {
+                #[cfg(target_os = "linux")]
+                let occupied_now = child_pgid.is_some_and(|pgid| {
+                    probe_loopback_listener_owner(local_port, pgid)
+                        == Some(LoopbackListenerOwner::OwnedByOther)
+                });
+                #[cfg(not(target_os = "linux"))]
+                let occupied_now = false;
+                if is_local_forward_bind_error(&detail) || other_owner_seen || occupied_now {
                     return Err(TunnelAttemptError::LocalPortCollision(err));
                 }
                 return Err(TunnelAttemptError::Fatal(err));
             }
-            if let Ok(stream) = tokio::net::TcpStream::connect(&addr).await {
-                drop(stream);
-                // Guard against ephemeral-port TOCTOU: allow an immediate
-                // `ExitOnForwardFailure=yes` exit to surface and confirm the
-                // spawned ssh process is still alive before returning Ok.
-                tokio::time::sleep(SSH_TUNNEL_POST_CONNECT_CHECK_DELAY).await;
-                if let Some((status, detail)) = tunnel.try_wait_exit() {
-                    let err = anyhow::anyhow!(
-                        "SSH tunnel to '{target}:{remote_port}' exited after local port {local_port} became reachable ({status}){}",
-                        if detail.is_empty() {
-                            String::new()
-                        } else {
-                            format!(": {detail}")
+
+            let use_connect_fallback = {
+                #[cfg(target_os = "linux")]
+                {
+                    match child_pgid
+                        .and_then(|pgid| probe_loopback_listener_owner(local_port, pgid))
+                    {
+                        Some(LoopbackListenerOwner::OwnedByProcessGroup) => {
+                            if let Some((status, detail)) = tunnel.try_wait_exit() {
+                                let err = anyhow::anyhow!(
+                                    "SSH tunnel to '{target}:{remote_port}' exited after binding local port {local_port} ({status}){}",
+                                    if detail.is_empty() {
+                                        String::new()
+                                    } else {
+                                        format!(": {detail}")
+                                    }
+                                );
+                                return Err(TunnelAttemptError::LocalPortCollision(err));
+                            }
+                            return Ok(tunnel);
                         }
-                    );
-                    return Err(TunnelAttemptError::LocalPortCollision(err));
+                        Some(LoopbackListenerOwner::OwnedByOther) => {
+                            other_owner_seen = true;
+                            false
+                        }
+                        Some(LoopbackListenerOwner::None) => false,
+                        None => true,
+                    }
                 }
-                return Ok(tunnel);
+                #[cfg(not(target_os = "linux"))]
+                {
+                    true
+                }
+            };
+
+            if use_connect_fallback {
+                if let Ok(stream) = tokio::net::TcpStream::connect(&addr).await {
+                    drop(stream);
+                    // Guard against ephemeral-port TOCTOU: allow an immediate
+                    // `ExitOnForwardFailure=yes` exit to surface and confirm the
+                    // spawned ssh process is still alive before returning Ok.
+                    tokio::time::sleep(SSH_TUNNEL_POST_CONNECT_CHECK_DELAY).await;
+                    if let Some((status, detail)) = tunnel.try_wait_exit() {
+                        let err = anyhow::anyhow!(
+                            "SSH tunnel to '{target}:{remote_port}' exited after local port {local_port} became reachable ({status}){}",
+                            if detail.is_empty() {
+                                String::new()
+                            } else {
+                                format!(": {detail}")
+                            }
+                        );
+                        return Err(TunnelAttemptError::LocalPortCollision(err));
+                    }
+                    return Ok(tunnel);
+                }
             }
+
             if Instant::now() >= deadline {
                 // Dropping `tunnel` kills its process group.
+                let extra = if other_owner_seen {
+                    format!(" (another local process is already listening on {addr})")
+                } else {
+                    String::new()
+                };
                 return Err(TunnelAttemptError::Fatal(anyhow::anyhow!(
-                    "Timed out waiting for SSH tunnel to '{target}:{remote_port}' on {addr}. \
+                    "Timed out waiting for SSH tunnel to '{target}:{remote_port}' on {addr}{extra}. \
                      Ensure non-interactive key auth (ssh-agent) works with `ssh -o BatchMode=yes {target}`."
                 )));
             }
@@ -1622,7 +1861,16 @@ mod tests {
         assert_eq!(suggest_endpoint_name("alice@lab-gpu"), "lab-gpu");
 
         assert_eq!(validate_ssh_target("alice@lab-gpu.local").unwrap(), "alice@lab-gpu.local");
+        assert_eq!(validate_ssh_target("gpu-box").unwrap(), "gpu-box");
+        assert_eq!(validate_ssh_target("alice@[::1]").unwrap(), "alice@[::1]");
         assert!(validate_ssh_target("-oProxyCommand=bad").is_err());
+        assert!(validate_ssh_target("alice@-oProxyCommand=bad").is_err());
+        assert!(validate_ssh_target("alice@-host").is_err());
+        assert!(validate_ssh_target("-alice@host").is_err());
+        assert!(validate_ssh_target("@host").is_err());
+        assert!(validate_ssh_target("alice@").is_err());
+        assert!(validate_ssh_target("@").is_err());
+        assert!(validate_ssh_target("a@b@c").is_err());
         assert!(validate_ssh_target("host; rm -rf /").is_err());
         assert!(validate_ssh_target("").is_err());
     }
@@ -1742,7 +1990,14 @@ mod tests {
         let p_ollama = probe_remote_url(&ollama.uri(), None, 3).await;
         assert!(p_ollama.reachable);
         assert_eq!(p_ollama.backend, Some(DetectedBackend::Ollama));
-        assert_eq!(p_ollama.n_ctx, Some(32_768));
+        assert_eq!(p_ollama.n_ctx, Some(DEFAULT_OLLAMA_NUM_CTX));
+        assert_eq!(
+            p_ollama
+                .ollama_models
+                .get("qwen2.5-coder:14b")
+                .and_then(|i| i.max_context_length),
+            Some(32_768)
+        );
         assert_eq!(p_ollama.supports_tools, Some(true));
     }
 
@@ -2117,6 +2372,188 @@ while True:
                 .await
                 .is_err(),
             "listener on port {port} should be closed after SshTunnel drop"
+        );
+    }
+
+    #[tokio::test]
+    async fn remote_ollama_probe_clamps_n_ctx_and_resolves_per_model_effective_ctx() {
+        use wiremock::matchers::body_partial_json;
+
+        let ollama = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/tags"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "models": [
+                    { "name": "alpha-huge:70b" },
+                    { "name": "beta-small:1b" }
+                ]
+            })))
+            .mount(&ollama)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/api/show"))
+            .and(body_partial_json(serde_json::json!({ "model": "alpha-huge:70b" })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "capabilities": ["completion", "tools"],
+                "model_info": { "llama.context_length": 131072 }
+            })))
+            .mount(&ollama)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/api/show"))
+            .and(body_partial_json(serde_json::json!({ "model": "beta-small:1b" })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "capabilities": ["completion", "tools"],
+                "model_info": { "llama.context_length": 4096 }
+            })))
+            .mount(&ollama)
+            .await;
+
+        let probe = probe_remote_url(&ollama.uri(), None, 3).await;
+        assert_eq!(probe.backend, Some(DetectedBackend::Ollama));
+        // Alphabetically first model has 131072 max_context_length -> clamped to DEFAULT_OLLAMA_NUM_CTX.
+        assert_eq!(probe.n_ctx, Some(DEFAULT_OLLAMA_NUM_CTX));
+        assert_eq!(
+            probe.effective_n_ctx_for_model(Some("alpha-huge:70b")),
+            Some(DEFAULT_OLLAMA_NUM_CTX)
+        );
+        // Selecting the smaller model uses its clamped 4096 context, not the first model's ctx.
+        assert_eq!(
+            probe.effective_n_ctx_for_model(Some("beta-small:1b")),
+            Some(4_096)
+        );
+        // Unknown model falls back to clamped probe.n_ctx.
+        assert_eq!(
+            probe.effective_n_ctx_for_model(Some("uninspected:7b")),
+            Some(DEFAULT_OLLAMA_NUM_CTX)
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn proc_net_tcp_and_stat_parsers_extract_loopback_inode_and_pgid() {
+        let loopback = format!("{:08X}:ACC5", u32::from_ne_bytes([127, 0, 0, 1]));
+        let sample = format!(
+            "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n\
+               0: {loopback} 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 3199044 1 0 100 0 0 10 0\n\
+               1: {loopback} 0100007F:9999 01 00000000:00000000 00:00000000 00000000  1000        0 9999999 1\n"
+        );
+        let (inodes, any) = parse_proc_net_tcp_listen_inodes(&sample, 0xACC5);
+        assert!(any);
+        assert_eq!(inodes, vec![3199044]);
+
+        let (none_inodes, none_any) = parse_proc_net_tcp_listen_inodes(&sample, 0x1234);
+        assert!(!none_any);
+        assert!(none_inodes.is_empty());
+
+        assert_eq!(
+            parse_proc_stat_pgid("4242 (weird (proc) name) S 4200 4242 4200 0 -1"),
+            Some(4242)
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn ssh_tunnel_does_not_accept_rogue_listener_while_child_authenticates() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // Bind a rogue listener owned by the test process (different pgid from the spawned child).
+        let rogue_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let rogue_port = rogue_listener.local_addr().unwrap().port();
+
+        // Fake ssh takes 250ms (well past 50ms) to "authenticate", then exits without bind stderr.
+        let dir = tempfile::tempdir().unwrap();
+        let slow_fail_script = dir.path().join("fake-ssh-slow-fail.sh");
+        std::fs::write(&slow_fail_script, "#!/bin/sh\nsleep 0.25\nexit 255\n").unwrap();
+        std::fs::set_permissions(&slow_fail_script, std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+
+        let res = SshTunnel::spawn_and_wait_on_port(
+            slow_fail_script.to_str().unwrap(),
+            "alice@gpu-box",
+            8080,
+            rogue_port,
+            Duration::from_secs(2),
+        )
+        .await;
+        assert!(
+            matches!(res, Err(TunnelAttemptError::LocalPortCollision(_))),
+            "expected LocalPortCollision when rogue listener holds port during slow ssh auth, got: {:?}",
+            res.err().map(|e| match e {
+                TunnelAttemptError::LocalPortCollision(e) => format!("collision: {e}"),
+                TunnelAttemptError::Fatal(e) => format!("fatal: {e}"),
+            })
+        );
+
+        // Even if fake ssh hangs indefinitely, readiness must time out rather than returning Ok(rogue).
+        let hang_script = dir.path().join("fake-ssh-hang.sh");
+        std::fs::write(&hang_script, "#!/bin/sh\nexec sleep 30\n").unwrap();
+        std::fs::set_permissions(&hang_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let hang_res = SshTunnel::spawn_and_wait_on_port(
+            hang_script.to_str().unwrap(),
+            "alice@gpu-box",
+            8080,
+            rogue_port,
+            Duration::from_millis(250),
+        )
+        .await;
+        drop(rogue_listener);
+        match hang_res {
+            Err(TunnelAttemptError::Fatal(err)) => {
+                assert!(
+                    err.to_string().contains("another local process"),
+                    "expected occupied-port diagnostic, got: {err}"
+                );
+            }
+            other => panic!("expected timeout error against rogue listener, got: {:?}", other.is_ok()),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn ssh_tunnel_accepts_listener_owned_by_child_in_same_process_group() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let wrapper_script = dir.path().join("fake-ssh-wrapper.sh");
+        // Deliberately do NOT use `exec`: the child python3 listener has pid != pgid,
+        // exercising process-group ownership matching via `/proc/<pid>/stat`.
+        let script = r#"#!/bin/sh
+python3 - "$@" <<'EOF'
+import socket, sys, time
+args = sys.argv[1:]
+spec = args[args.index("-L") + 1]
+local_port = int(spec.split(":")[1])
+sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+sock.bind(("127.0.0.1", local_port))
+sock.listen(5)
+while True:
+    time.sleep(0.2)
+EOF
+"#;
+        std::fs::write(&wrapper_script, script).unwrap();
+        std::fs::set_permissions(&wrapper_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let tunnel = SshTunnel::open_with_command(
+            wrapper_script.to_str().unwrap(),
+            "alice@gpu-box",
+            8080,
+            true,
+            Duration::from_secs(3),
+        )
+        .await
+        .expect("wrapper shell spawning listener in same process group should succeed");
+        let port = tunnel.local_port;
+        drop(tunnel);
+
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            tokio::net::TcpStream::connect(format!("127.0.0.1:{port}"))
+                .await
+                .is_err(),
+            "child listener on port {port} must be terminated when SshTunnel drops"
         );
     }
 }

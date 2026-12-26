@@ -3731,6 +3731,7 @@ mod tests {
                 .await;
 
             let mut config = cfg(&server.uri(), Provider::Ollama);
+            config.api_key = None;
             config
                 .extra_headers
                 .push(("x-custom-ollama".into(), "hello-ollama".into()));

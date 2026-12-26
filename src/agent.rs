@@ -966,15 +966,12 @@ impl Agent {
             Some(&base_url),
             discovered_model.as_deref(),
         )?;
+        let probed_n_ctx = probe.effective_n_ctx_for_model(Some(&target.model));
         if target.num_ctx.is_none() {
-            target.num_ctx = probe
-                .ollama_models
-                .get(&target.model)
-                .and_then(|info| info.max_context_length)
-                .or(probe.n_ctx);
+            target.num_ctx = probed_n_ctx;
         }
         if target.compact_threshold.is_none() {
-            if let Some(n_ctx) = probe.n_ctx {
+            if let Some(n_ctx) = target.num_ctx.or(probed_n_ctx) {
                 target.compact_threshold =
                     Some(crate::local::compact_threshold_for_n_ctx(n_ctx));
             }
