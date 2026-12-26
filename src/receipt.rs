@@ -305,6 +305,7 @@ impl Receipt {
             && self.checks.is_empty()
             && self.unverified.is_empty()
             && self.claims.is_empty()
+            && self.cache_busts.is_empty()
         {
             return self.render_compact(color, failed);
         }
@@ -1077,5 +1078,20 @@ mod tests {
         let tok_row = row(&full, "tokens", "mistral-small-latest");
         assert!(tok_row.contains("48.5 tok/s"), "{tok_row}");
         assert!(tok_row.contains("~$0.0042"), "{tok_row}");
+    }
+
+    #[test]
+    fn render_text_displays_cache_busts_on_read_only_turn() {
+        let mut r = Receipt::new("mistral-small-latest");
+        r.add_usage_details(4_000, 120, 0, 0);
+        r.bump_tool_calls();
+        r.cache_busts = vec!["system_prompt_changed".to_string()];
+        r.finish(vec![], false, 800);
+
+        let rendered = r.render_text(false);
+        assert!(
+            row(&rendered, "cache", "bust").contains("1 bust (system_prompt_changed)"),
+            "expected cache bust row on read-only receipt, got:\n{rendered}"
+        );
     }
 }

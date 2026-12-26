@@ -2418,18 +2418,16 @@ async fn run_user_shell_cancellable(agent: &Agent, command: &str) -> Result<(i32
     }
 }
 
-/// Print the last command's receipt in the chosen format and log it to obs.
+/// Print the last command's receipt in the chosen format.
 fn emit_receipt(agent: &mut Agent, format: ReceiptFormat) {
     let Some(receipt) = agent.take_receipt() else {
         return;
     };
-    let json = receipt.to_json();
-    obs::log_receipt(&json);
     match format {
         ReceiptFormat::Text => {
             println!("\n{}", receipt.render_text(std::io::stdout().is_terminal()))
         }
-        ReceiptFormat::Json => match serde_json::to_string(&json) {
+        ReceiptFormat::Json => match serde_json::to_string(&receipt.to_json()) {
             Ok(line) => println!("{}", line),
             Err(e) => error!("Could not serialize receipt: {}", e),
         },

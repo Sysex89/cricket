@@ -393,12 +393,35 @@ pub fn log_tokens(
     }
 }
 
-/// Log a finished command's receipt (see `receipt::Receipt::to_json`).
-pub fn log_receipt(receipt: &serde_json::Value) {
-    if !enabled() {
-        return;
+#[cfg(test)]
+thread_local! {
+    static TEST_RECEIPT_CAPTURE: std::cell::RefCell<Option<Vec<serde_json::Value>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn with_receipt_capture<R>(f: impl FnOnce() -> R) -> (R, Vec<serde_json::Value>) {
+    TEST_RECEIPT_CAPTURE.with(|cell| {
+        *cell.borrow_mut() = Some(Vec::new());
+    });
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_RECEIPT_CAPTURE.with(|cell| {
+                *cell.borrow_mut() = None;
+            });
+        }
     }
-    let mut span = Span::new("receipt", receipt["duration_ms"].as_u64().unwrap_or(0));
+    let _reset = Reset;
+    let out = f();
+    let captured = TEST_RECEIPT_CAPTURE
+        .with(|cell| cell.borrow_mut().take())
+        .unwrap_or_default();
+    (out, captured)
+}
+
+fn build_receipt_span(receipt: &serde_json::Value, trace: &TraceContext) -> Span {
+    let mut span = build_span("receipt", receipt["duration_ms"].as_u64().unwrap_or(0), trace);
     span.model = receipt["model"].as_str().map(str::to_string);
     span.prompt_tokens = receipt["prompt_tokens"].as_u64().map(|n| n as usize);
     span.completion_tokens = receipt["completion_tokens"].as_u64().map(|n| n as usize);
@@ -406,6 +429,26 @@ pub fn log_receipt(receipt: &serde_json::Value) {
     span.reasoning_tokens = receipt["reasoning_tokens"].as_u64().map(|n| n as usize).filter(|&n| n > 0);
     span.success = Some(receipt["status"] != "failed");
     span.extra = Some(receipt.clone());
+    span
+}
+
+/// Log a finished command's receipt (see `receipt::Receipt::to_json`).
+pub fn log_receipt(receipt: &serde_json::Value) {
+    #[cfg(test)]
+    {
+        let span = build_receipt_span(receipt, &current_trace());
+        if let Ok(val) = serde_json::to_value(&span) {
+            TEST_RECEIPT_CAPTURE.with(|cell| {
+                if let Some(vec) = cell.borrow_mut().as_mut() {
+                    vec.push(val);
+                }
+            });
+        }
+    }
+    if !enabled() {
+        return;
+    }
+    let span = build_receipt_span(receipt, &current_trace());
     if let Ok(line) = serde_json::to_string(&span) {
         write_line(&line);
     }
@@ -507,5 +550,28 @@ mod tests {
         let id = gen_trace_id();
         assert_eq!(id.len(), 16);
         assert!(id.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
+    }
+
+    #[test]
+    fn build_receipt_span_includes_active_turn_id() {
+        let trace = TraceContext {
+            session_id: Some("sess-1".to_string()),
+            turn_id: Some("abcdef0123456789".to_string()),
+            request_id: None,
+        };
+        let receipt = serde_json::json!({
+            "model": "mistral-small-latest",
+            "duration_ms": 250,
+            "prompt_tokens": 120,
+            "completion_tokens": 30,
+            "status": "no_changes",
+        });
+        let span = build_receipt_span(&receipt, &trace);
+        let json = serde_json::to_value(&span).unwrap();
+        assert_eq!(json["kind"], "receipt");
+        assert_eq!(json["turn_id"], "abcdef0123456789");
+        assert_eq!(json["session_id"], "sess-1");
+        assert_eq!(json["model"], "mistral-small-latest");
+        assert_eq!(json["success"], true);
     }
 }

@@ -778,6 +778,7 @@ impl LLMProvider for MistralProvider {
             sink,
             "Mistral",
             &model_name,
+            TextFallbackConfig::from_request(&request),
         )
         .await;
         log_model_result(&model_name, &timer, &res);
@@ -896,6 +897,7 @@ impl LLMProvider for OpenAIProvider {
             sink,
             "OpenAI",
             &model_name,
+            TextFallbackConfig::from_request(&request),
         )
         .await;
         log_model_result(&model_name, &timer, &res);
@@ -1006,6 +1008,7 @@ impl LLMProvider for OllamaProvider {
             Duration::from_secs(self.config.timeout.saturating_mul(40)),
             sink,
             &model_name,
+            TextFallbackConfig::from_request(&request),
         )
         .await;
         log_model_result(&model_name, &timer, &res);
@@ -1129,6 +1132,7 @@ impl LLMProvider for LlamacppProvider {
             sink,
             "llama.cpp",
             &model_name,
+            TextFallbackConfig::from_request(&request),
         )
         .await;
         log_model_result(&model_name, &timer, &res);
@@ -1305,7 +1309,7 @@ fn split_content(content: Option<&Value>) -> (String, String) {
     (text, thinking)
 }
 
-fn parse_mistral_response(json: &Value, _request: &LLMRequest) -> Result<LLMResponse> {
+fn parse_mistral_response(json: &Value, request: &LLMRequest) -> Result<LLMResponse> {
     let choices = json
         .get("choices")
         .and_then(|v| v.as_array())
@@ -1342,7 +1346,7 @@ fn parse_mistral_response(json: &Value, _request: &LLMRequest) -> Result<LLMResp
     // cheaper open-weights models that emit calls inline.
     let mut tool_calls = parse_openai_tool_calls(message);
     if tool_calls.is_empty() {
-        tool_calls = extract_tool_calls_from_text(&content);
+        tool_calls = TextFallbackConfig::from_request(request).extract(&content);
     }
 
     Ok(LLMResponse {
@@ -1356,7 +1360,7 @@ fn parse_mistral_response(json: &Value, _request: &LLMRequest) -> Result<LLMResp
 }
 
 /// Parse OpenAI API response
-fn parse_openai_response(json: &Value, _request: &LLMRequest) -> Result<LLMResponse> {
+fn parse_openai_response(json: &Value, request: &LLMRequest) -> Result<LLMResponse> {
     let choices = json
         .get("choices")
         .and_then(|v| v.as_array())
@@ -1391,7 +1395,7 @@ fn parse_openai_response(json: &Value, _request: &LLMRequest) -> Result<LLMRespo
 
     let mut tool_calls = parse_openai_tool_calls(message);
     if tool_calls.is_empty() {
-        tool_calls = extract_tool_calls_from_text(&content);
+        tool_calls = TextFallbackConfig::from_request(request).extract(&content);
     }
 
     Ok(LLMResponse {
@@ -1411,7 +1415,7 @@ fn ollama_finish_reason(json: &Value) -> Option<String> {
     done.then(|| json.get("done_reason").and_then(Value::as_str).unwrap_or("stop").to_string())
 }
 
-fn parse_ollama_response(json: &Value, _request: &LLMRequest) -> Result<LLMResponse> {
+fn parse_ollama_response(json: &Value, request: &LLMRequest) -> Result<LLMResponse> {
     let message = json
         .get("message")
         .and_then(|v| v.as_object())
@@ -1457,7 +1461,7 @@ fn parse_ollama_response(json: &Value, _request: &LLMRequest) -> Result<LLMRespo
 
     let mut tool_calls = parse_openai_tool_calls(message);
     if tool_calls.is_empty() {
-        tool_calls = extract_tool_calls_from_text(&content);
+        tool_calls = TextFallbackConfig::from_request(request).extract(&content);
     }
 
     Ok(LLMResponse {
@@ -1942,7 +1946,7 @@ fn accumulate_tool_call_deltas(deltas: &[Value], accum: &mut Vec<ToolAccum>) {
             }
             match f.get("arguments") {
                 Some(Value::String(a)) => slot.arguments.push_str(a),
-                Some(obj @ Value::Object(_)) => slot.arguments.push_str(&obj.to_string()),
+                Some(other) if !other.is_null() => slot.arguments.push_str(&other.to_string()),
                 _ => {}
             }
         }
@@ -1992,6 +1996,65 @@ fn finalize_tool_accum(accum: Vec<ToolAccum>) -> Vec<ToolCall> {
         .collect()
 }
 
+/// Configuration governing text-fallback tool-call extraction for a request.
+#[derive(Debug, Clone)]
+struct TextFallbackConfig {
+    enabled: bool,
+    /// When `Some`, only calls whose name appears in this list are kept.
+    /// `None` keeps all extracted calls (used by default/unit decoders).
+    allowed_names: Option<Vec<String>>,
+}
+
+impl Default for TextFallbackConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            allowed_names: None,
+        }
+    }
+}
+
+impl TextFallbackConfig {
+    fn from_request(request: &LLMRequest) -> Self {
+        let allow_text_fallback =
+            !request.tools.is_empty() && request.tool_choice != ToolChoice::None;
+        if !allow_text_fallback {
+            return Self {
+                enabled: false,
+                allowed_names: Some(Vec::new()),
+            };
+        }
+        let allowed_names: Vec<String> = match &request.tool_choice {
+            ToolChoice::Tool(name) => request
+                .tools
+                .iter()
+                .filter(|t| t.name == *name)
+                .map(|t| t.name.clone())
+                .collect(),
+            _ => request.tools.iter().map(|t| t.name.clone()).collect(),
+        };
+        let enabled = !allowed_names.is_empty();
+        Self {
+            enabled,
+            allowed_names: Some(allowed_names),
+        }
+    }
+
+    fn extract(&self, content: &str) -> Vec<ToolCall> {
+        if !self.enabled {
+            return Vec::new();
+        }
+        let calls = extract_tool_calls_from_text(content);
+        match &self.allowed_names {
+            Some(allowed) => calls
+                .into_iter()
+                .filter(|c| allowed.iter().any(|name| name == &c.name))
+                .collect(),
+            None => calls,
+        }
+    }
+}
+
 /// Buffers leading streamed text while it could still turn out to be a
 /// text-fallback tool call (`[`, `{`, or ``` fence). Once content is clearly
 /// prose, the buffer is flushed and subsequent deltas stream live.
@@ -2002,6 +2065,13 @@ struct TextStreamGate {
 }
 
 impl TextStreamGate {
+    fn passthrough() -> Self {
+        Self {
+            passthrough: true,
+            pending: String::new(),
+        }
+    }
+
     fn push(&mut self, delta: &str, sink: &mut (dyn TokenSink + Send)) {
         if delta.is_empty() {
             return;
@@ -2083,6 +2153,7 @@ struct OpenAiSseDecoder {
     content: String,
     reasoning: String,
     text_gate: TextStreamGate,
+    text_fallback: TextFallbackConfig,
     model: Option<String>,
     finish_reason: Option<String>,
     usage: Option<Usage>,
@@ -2091,6 +2162,19 @@ struct OpenAiSseDecoder {
 }
 
 impl OpenAiSseDecoder {
+    fn new(text_fallback: TextFallbackConfig) -> Self {
+        let text_gate = if text_fallback.enabled {
+            TextStreamGate::default()
+        } else {
+            TextStreamGate::passthrough()
+        };
+        Self {
+            text_gate,
+            text_fallback,
+            ..Self::default()
+        }
+    }
+
     fn push_chunk(&mut self, chunk: &[u8], sink: &mut (dyn TokenSink + Send)) -> Result<()> {
         self.buffer.extend_from_slice(chunk);
         while let Some(nl) = self.buffer.iter().position(|&b| b == b'\n') {
@@ -2111,7 +2195,7 @@ impl OpenAiSseDecoder {
         let mut tool_calls = finalize_tool_accum(self.tool_accum);
         let mut used_text_fallback = false;
         if tool_calls.is_empty() {
-            tool_calls = extract_tool_calls_from_text(&self.content);
+            tool_calls = self.text_fallback.extract(&self.content);
             used_text_fallback = !tool_calls.is_empty();
         }
         if !used_text_fallback {
@@ -2231,12 +2315,13 @@ async fn stream_openai_compatible(
     sink: &mut (dyn TokenSink + Send),
     provider: &str,
     model: &str,
+    text_fallback: TextFallbackConfig,
 ) -> Result<LLMResponse> {
     let response =
         send_stream_response(client, config, url, payload, provider, model, timeout).await?;
 
     let mut stream = response.bytes_stream();
-    let mut decoder = OpenAiSseDecoder::default();
+    let mut decoder = OpenAiSseDecoder::new(text_fallback);
     let explicit_key = config.api_key.as_deref();
 
     while let Some(chunk) = stream.next().await {
@@ -2266,6 +2351,7 @@ struct OllamaNdjsonDecoder {
     content: String,
     reasoning: String,
     text_gate: TextStreamGate,
+    text_fallback: TextFallbackConfig,
     model: Option<String>,
     finish_reason: Option<String>,
     usage: Option<Usage>,
@@ -2273,6 +2359,19 @@ struct OllamaNdjsonDecoder {
 }
 
 impl OllamaNdjsonDecoder {
+    fn new(text_fallback: TextFallbackConfig) -> Self {
+        let text_gate = if text_fallback.enabled {
+            TextStreamGate::default()
+        } else {
+            TextStreamGate::passthrough()
+        };
+        Self {
+            text_gate,
+            text_fallback,
+            ..Self::default()
+        }
+    }
+
     fn push_chunk(&mut self, chunk: &[u8], sink: &mut (dyn TokenSink + Send)) -> Result<()> {
         self.buffer.extend_from_slice(chunk);
         while let Some(nl) = self.buffer.iter().position(|&b| b == b'\n') {
@@ -2292,7 +2391,7 @@ impl OllamaNdjsonDecoder {
 
         let mut used_text_fallback = false;
         if self.tool_calls.is_empty() {
-            self.tool_calls = extract_tool_calls_from_text(&self.content);
+            self.tool_calls = self.text_fallback.extract(&self.content);
             used_text_fallback = !self.tool_calls.is_empty();
         }
         if !used_text_fallback {
@@ -2377,12 +2476,13 @@ async fn stream_ollama(
     timeout: Duration,
     sink: &mut (dyn TokenSink + Send),
     model: &str,
+    text_fallback: TextFallbackConfig,
 ) -> Result<LLMResponse> {
     let response =
         send_stream_response(client, config, url, payload, "Ollama", model, timeout).await?;
 
     let mut stream = response.bytes_stream();
-    let mut decoder = OllamaNdjsonDecoder::default();
+    let mut decoder = OllamaNdjsonDecoder::new(text_fallback);
     let explicit_key = config.api_key.as_deref();
 
     while let Some(chunk) = stream.next().await {
@@ -2500,13 +2600,17 @@ pub fn extract_tool_calls_from_text(content: &str) -> Vec<ToolCall> {
     }
 
     // 1. Scan all fenced code blocks (case-insensitive `json` or bare fences).
+    let mut out = Vec::new();
     for candidate in extract_fenced_blocks(text) {
         if let Ok(parsed) = serde_json::from_str::<Value>(candidate) {
-            let calls = parse_tool_calls_value(parsed, has_marker);
-            if !calls.is_empty() {
-                return calls;
+            for mut tc in parse_tool_calls_value(parsed, has_marker) {
+                tc.id = gen_call_id(out.len());
+                out.push(tc);
             }
         }
+    }
+    if !out.is_empty() {
+        return out;
     }
 
     // 2. Scan bare text for JSON objects/arrays so earlier prose brackets like
@@ -2519,9 +2623,9 @@ pub fn extract_tool_calls_from_text(content: &str) -> Vec<ToolCall> {
         let start = pos + rel;
         let mut stream = serde_json::Deserializer::from_str(&text[start..]).into_iter::<Value>();
         if let Some(Ok(value)) = stream.next() {
-            let calls = parse_tool_calls_value(value, has_marker);
-            if !calls.is_empty() {
-                return calls;
+            for mut tc in parse_tool_calls_value(value, has_marker) {
+                tc.id = gen_call_id(out.len());
+                out.push(tc);
             }
             pos = start + stream.byte_offset().max(1);
         } else {
@@ -2529,7 +2633,7 @@ pub fn extract_tool_calls_from_text(content: &str) -> Vec<ToolCall> {
         }
     }
 
-    Vec::new()
+    out
 }
 
 fn parse_tool_calls_value(parsed: Value, has_marker: bool) -> Vec<ToolCall> {
@@ -5441,5 +5545,209 @@ mod tests {
             .unwrap();
         let resp = decoder.finish(&mut sink).unwrap();
         assert_eq!(resp.usage.unwrap().cached_tokens, 250);
+    }
+
+    #[test]
+    fn text_fallback_respects_request_tools_and_tool_choice() {
+        let tool_spec = |name: &str| ToolSpec {
+            name: name.to_string(),
+            description: format!("{name} tool"),
+            parameters: json!({"type": "object"}),
+        };
+        let inline = r#"{"name": "read_file", "arguments": {"path": "a.rs"}} {"name": "bash", "arguments": {"command": "ls"}}"#;
+        let mistral_json = json!({
+            "model": "m",
+            "choices": [{ "message": { "role": "assistant", "content": inline }, "finish_reason": "stop" }]
+        });
+        let openai_json = mistral_json.clone();
+        let ollama_json = json!({
+            "model": "llama3",
+            "message": { "role": "assistant", "content": inline },
+            "done": true
+        });
+
+        // 1. No tools advertised -> never extract text-fallback calls.
+        let no_tools = LLMRequest::default();
+        assert!(parse_mistral_response(&mistral_json, &no_tools).unwrap().tool_calls.is_empty());
+        assert!(parse_openai_response(&openai_json, &no_tools).unwrap().tool_calls.is_empty());
+        assert!(parse_ollama_response(&ollama_json, &no_tools).unwrap().tool_calls.is_empty());
+
+        // 2. Tools advertised, but ToolChoice::None -> never extract text-fallback calls.
+        let choice_none = LLMRequest {
+            tools: vec![tool_spec("read_file"), tool_spec("bash")],
+            tool_choice: ToolChoice::None,
+            ..Default::default()
+        };
+        assert!(parse_mistral_response(&mistral_json, &choice_none).unwrap().tool_calls.is_empty());
+        assert!(parse_openai_response(&openai_json, &choice_none).unwrap().tool_calls.is_empty());
+        assert!(parse_ollama_response(&ollama_json, &choice_none).unwrap().tool_calls.is_empty());
+
+        // 3. Tools advertised -> filter to advertised tool names only.
+        let only_read = LLMRequest {
+            tools: vec![tool_spec("read_file")],
+            tool_choice: ToolChoice::Auto,
+            ..Default::default()
+        };
+        for resp in [
+            parse_mistral_response(&mistral_json, &only_read).unwrap(),
+            parse_openai_response(&openai_json, &only_read).unwrap(),
+            parse_ollama_response(&ollama_json, &only_read).unwrap(),
+        ] {
+            assert_eq!(resp.tool_calls.len(), 1);
+            assert_eq!(resp.tool_calls[0].name, "read_file");
+        }
+
+        // 4. ToolChoice::Tool(name) narrows allowed tool names to `[name]`.
+        let forced_bash = LLMRequest {
+            tools: vec![tool_spec("read_file"), tool_spec("bash")],
+            tool_choice: ToolChoice::Tool("bash".to_string()),
+            ..Default::default()
+        };
+        for resp in [
+            parse_mistral_response(&mistral_json, &forced_bash).unwrap(),
+            parse_openai_response(&openai_json, &forced_bash).unwrap(),
+            parse_ollama_response(&ollama_json, &forced_bash).unwrap(),
+        ] {
+            assert_eq!(resp.tool_calls.len(), 1);
+            assert_eq!(resp.tool_calls[0].name, "bash");
+        }
+    }
+
+    #[test]
+    fn stream_decoders_passthrough_when_fallback_disabled_and_filter_allowed_tools() {
+        let tool_spec = |name: &str| ToolSpec {
+            name: name.to_string(),
+            description: format!("{name} tool"),
+            parameters: json!({"type": "object"}),
+        };
+        let disabled_requests = [
+            LLMRequest::default(),
+            LLMRequest {
+                tools: vec![tool_spec("read_file")],
+                tool_choice: ToolChoice::None,
+                ..Default::default()
+            },
+        ];
+
+        for req in &disabled_requests {
+            for leading in [
+                r#"{"name":"read_file","arguments":{"path":"a.rs"}}"#,
+                "[1, 2, 3]",
+                "```json\n{\"name\":\"read_file\",\"arguments\":{\"path\":\"a.rs\"}}\n```",
+            ] {
+                // OpenAI SSE streams leading `{`, `[`, or ``` immediately without buffering.
+                let mut sse = OpenAiSseDecoder::new(TextFallbackConfig::from_request(req));
+                let mut sse_sink = RecordingSink::default();
+                let line = format!(
+                    "data: {}\n",
+                    json!({"choices": [{"delta": {"content": leading}}]})
+                );
+                sse.push_chunk(line.as_bytes(), &mut sse_sink).unwrap();
+                assert_eq!(sse_sink.events, vec![leading]);
+                let resp = sse.finish(&mut sse_sink).unwrap();
+                assert!(resp.tool_calls.is_empty());
+
+                // Ollama NDJSON streams leading `{`, `[`, or ``` immediately without buffering.
+                let mut ollama = OllamaNdjsonDecoder::new(TextFallbackConfig::from_request(req));
+                let mut ollama_sink = RecordingSink::default();
+                let line = format!(
+                    "{}\n",
+                    json!({"model": "llama3", "message": {"content": leading}, "done": false})
+                );
+                ollama.push_chunk(line.as_bytes(), &mut ollama_sink).unwrap();
+                assert_eq!(ollama_sink.events, vec![leading]);
+                let resp = ollama.finish(&mut ollama_sink).unwrap();
+                assert!(resp.tool_calls.is_empty());
+            }
+        }
+
+        // Disallowed tool call in stream is filtered out and flushed to sink rather than swallowed.
+        let only_read = LLMRequest {
+            tools: vec![tool_spec("read_file")],
+            tool_choice: ToolChoice::Auto,
+            ..Default::default()
+        };
+        let disallowed = r#"{"name":"bash","arguments":{"command":"ls"}}"#;
+        let mut sse = OpenAiSseDecoder::new(TextFallbackConfig::from_request(&only_read));
+        let mut sse_sink = RecordingSink::default();
+        sse.push_chunk(
+            format!("data: {}\n", json!({"choices": [{"delta": {"content": disallowed}}]})).as_bytes(),
+            &mut sse_sink,
+        )
+        .unwrap();
+        let resp = sse.finish(&mut sse_sink).unwrap();
+        assert!(resp.tool_calls.is_empty());
+        assert_eq!(sse_sink.events, vec![disallowed]);
+
+        let mut ollama = OllamaNdjsonDecoder::new(TextFallbackConfig::from_request(&only_read));
+        let mut ollama_sink = RecordingSink::default();
+        ollama
+            .push_chunk(
+                format!("{}\n", json!({"model": "llama3", "message": {"content": disallowed}, "done": true}))
+                    .as_bytes(),
+                &mut ollama_sink,
+            )
+            .unwrap();
+        let resp = ollama.finish(&mut ollama_sink).unwrap();
+        assert!(resp.tool_calls.is_empty());
+        assert_eq!(ollama_sink.events, vec![disallowed]);
+    }
+
+    #[test]
+    fn fallback_accumulates_multiple_fenced_blocks_and_bare_json_values() {
+        let multi_fenced = concat!(
+            "First:\n```json\n{\"name\": \"read_file\", \"arguments\": {\"path\": \"a.rs\"}}\n```\n",
+            "Ignore this:\n```json\n{\"name\": \"not-a-tool\", \"version\": \"1.0\"}\n```\n",
+            "Second:\n```JSON\n{\"name\": \"grep\", \"arguments\": {\"pattern\": \"fn\"}}\n```",
+        );
+        let calls = extract_tool_calls_from_text(multi_fenced);
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].name, "read_file");
+        assert_eq!(calls[0].arguments["path"], "a.rs");
+        assert_eq!(calls[1].name, "grep");
+        assert_eq!(calls[1].arguments["pattern"], "fn");
+        assert_ne!(calls[0].id, calls[1].id);
+
+        let multi_bare = concat!(
+            "Check [a.rs] {\"name\": \"read_file\", \"arguments\": {\"path\": \"a.rs\"}} ",
+            "then [{\"name\": \"grep\", \"arguments\": {\"pattern\": \"TODO\"}}, ",
+            "{\"name\": \"list_files\", \"arguments\": {\"path\": \"src\"}}]",
+        );
+        let calls = extract_tool_calls_from_text(multi_bare);
+        assert_eq!(calls.len(), 3);
+        assert_eq!(calls[0].name, "read_file");
+        assert_eq!(calls[1].name, "grep");
+        assert_eq!(calls[2].name, "list_files");
+        let unique_ids: std::collections::HashSet<&str> = calls.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(unique_ids.len(), 3);
+    }
+
+    #[test]
+    fn accumulate_tool_call_deltas_records_parse_error_for_non_object_json_literals() {
+        let mut accum = Vec::new();
+        accumulate_tool_call_deltas(
+            &[
+                json!({"index": 0, "id": "c_arr", "function": {"name": "read_file", "arguments": ["a.rs"]}}),
+                json!({"index": 1, "id": "c_num", "function": {"name": "grep", "arguments": 42}}),
+                json!({"index": 2, "id": "c_bool", "function": {"name": "list_files", "arguments": true}}),
+                json!({"index": 3, "id": "c_null", "function": {"name": "git_status", "arguments": null}}),
+            ],
+            &mut accum,
+        );
+        let calls = finalize_tool_accum(accum);
+        assert_eq!(calls.len(), 4);
+        assert_eq!(
+            calls[0].parse_error.as_deref(),
+            Some("expected JSON object, got array")
+        );
+        assert_eq!(
+            calls[1].parse_error.as_deref(),
+            Some("expected JSON object, got number")
+        );
+        assert_eq!(
+            calls[2].parse_error.as_deref(),
+            Some("expected JSON object, got boolean")
+        );
+        assert_eq!(calls[3].parse_error, None);
     }
 }

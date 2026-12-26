@@ -309,14 +309,34 @@ impl Conversation {
 
         // Two places are reserved: the task, and the reply that may follow it.
         let task = non_system.first().filter(|m| m.role == "user").cloned();
+        let min_start = usize::from(task.is_some());
         let reserved = system_messages.len() + if task.is_some() { 2 } else { 0 };
         let to_keep = self.max_history.saturating_sub(reserved);
-        let mut recent: Vec<_> = non_system.into_iter().rev().take(to_keep).rev().collect();
+        let mut start = non_system.len().saturating_sub(to_keep).max(min_start);
 
-        // Avoid leading orphaned tool results.
-        while recent.first().map(|m| m.role == "tool").unwrap_or(false) {
-            recent.remove(0);
+        // Avoid leading orphaned tool results from older turns.
+        while start < non_system.len() && non_system[start].role == "tool" {
+            start += 1;
         }
+
+        // Never wipe out the latest turn or trailing tool-result group (e.g.
+        // when `to_keep` sliced inside a multi-tool batch or `to_keep == 0`).
+        if start >= non_system.len() && non_system.len() > min_start {
+            if non_system.last().is_some_and(|m| m.role == "tool") {
+                let mut group_start = non_system.len();
+                while group_start > min_start && non_system[group_start - 1].role == "tool" {
+                    group_start -= 1;
+                }
+                if group_start > min_start && non_system[group_start - 1].role == "assistant" {
+                    group_start -= 1;
+                }
+                start = group_start;
+            } else {
+                start = non_system.len() - 1;
+            }
+        }
+
+        let recent: Vec<_> = non_system.into_iter().skip(start).collect();
 
         self.messages = system_messages;
         if let Some(task) = task {
@@ -571,5 +591,66 @@ mod tests {
         assert_eq!(req.messages[0].content, "only system prompt");
         assert_eq!(req.messages[1].role, "user");
         assert_eq!(req.messages[1].content, "hello");
+    }
+
+    #[test]
+    fn trim_preserves_trailing_tool_result_group_and_owning_assistant() {
+        // Slicing right after an assistant tool-call message must not wipe out
+        // the newly pushed tool results.
+        let mut conv = Conversation::new(6);
+        conv.add_user_message("inspect workspace");
+        conv.push(Message::new("assistant", "step 0"));
+        conv.push(Message::tool_result("c0", "read_file", "old result"));
+        conv.push(Message::new("assistant", "step 1 batch"));
+        for i in 1..=4 {
+            conv.push(Message::tool_result(
+                &format!("b{i}"),
+                "read_file",
+                &format!("batch result {i}"),
+            ));
+        }
+
+        let kept = conv.get_messages();
+        let roles: Vec<&str> = kept.iter().map(|m| m.role.as_str()).collect();
+        assert_eq!(
+            roles,
+            vec!["user", "assistant", "tool", "tool", "tool", "tool"]
+        );
+        assert_eq!(kept[0].content, "inspect workspace");
+        assert_eq!(kept[1].content, "step 1 batch");
+        assert_eq!(kept[5].content, "batch result 4");
+
+        // Even when the trailing tool-result group exceeds `to_keep`, keep the
+        // owning assistant and all results of the active batch.
+        conv.push(Message::tool_result("b5", "read_file", "batch result 5"));
+        let kept = conv.get_messages();
+        assert_eq!(kept[1].content, "step 1 batch");
+        assert_eq!(kept.last().unwrap().content, "batch result 5");
+        assert_eq!(kept.iter().filter(|m| m.role == "tool").count(), 5);
+
+        // When `to_keep == 0` (system + reserved == max_history), do not wipe out
+        // the latest turn either.
+        let mut tight = Conversation::new(3);
+        tight.add_message("system", "sys");
+        tight.add_user_message("main task");
+        tight.push(Message::new("assistant", "calling tool"));
+        tight.push(Message::tool_result("t1", "read_file", "fresh output"));
+        let kept = tight.get_messages();
+        let roles: Vec<&str> = kept.iter().map(|m| m.role.as_str()).collect();
+        assert_eq!(roles, vec!["system", "user", "assistant", "tool"]);
+        assert_eq!(kept.last().unwrap().content, "fresh output");
+
+        // Genuinely orphaned earlier tool results are still dropped when newer
+        // turns exist in the kept tail.
+        let mut older_orphan = Conversation::new(5);
+        older_orphan.add_user_message("task");
+        older_orphan.push(Message::new("assistant", "a0"));
+        older_orphan.push(Message::tool_result("old1", "read_file", "r1"));
+        older_orphan.push(Message::tool_result("old2", "read_file", "r2"));
+        older_orphan.push(Message::new("assistant", "a1"));
+        older_orphan.push(Message::tool_result("new1", "read_file", "r3"));
+        let kept = older_orphan.get_messages();
+        let contents: Vec<&str> = kept.iter().map(|m| m.content.as_str()).collect();
+        assert_eq!(contents, vec!["task", "a1", "r3"]);
     }
 }

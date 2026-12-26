@@ -2193,6 +2193,7 @@ impl Agent {
         };
         self.finish_receipt(result.is_err());
         if let Some(ref receipt) = self.last_receipt {
+            obs::log_receipt(&receipt.to_json());
             self.emit_event(AgentEvent::ReceiptReady {
                 receipt: receipt.clone(),
             });
@@ -2443,6 +2444,7 @@ impl Agent {
         let max_plan_budget = base_budget
             .saturating_mul(PLAN_STEP_BUDGET_MULTIPLIER)
             .max(base_budget.saturating_add(4));
+        let mut plan_budget_unlocked = false;
         let mut repeated_steps: usize = 0;
         let mut continuations: usize = 0;
         let mut executed_iterations: usize = 0;
@@ -2452,7 +2454,10 @@ impl Agent {
                 .plan_checklist
                 .as_ref()
                 .is_some_and(PlanChecklist::has_unfinished);
-            let effective_limit = if has_unfinished_plan {
+            if has_unfinished_plan {
+                plan_budget_unlocked = true;
+            }
+            let effective_limit = if plan_budget_unlocked {
                 max_plan_budget
             } else {
                 base_budget
@@ -2529,15 +2534,26 @@ impl Agent {
                             });
                             return Err(cancelled_error());
                         }
-                        res = self.llm_provider.chat_stream(request, &mut sink) => {
-                            res.context("Failed to get response from LLM")?
-                        }
+                        res = self.llm_provider.chat_stream(request, &mut sink) => res,
                     };
-                    streamed_reasoning = sink.had_reasoning();
-                    res
+                    match res {
+                        Ok(resp) => {
+                            streamed_reasoning = sink.had_reasoning();
+                            resp
+                        }
+                        Err(err) => {
+                            if sink.had_text() {
+                                self.emit_event(AgentEvent::StreamFinished {
+                                    had_text: true,
+                                    trailing_note: None,
+                                });
+                            }
+                            return Err(err).context("Failed to get response from LLM");
+                        }
+                    }
                 } else {
                     let mut sink = PlainTokenSink::new();
-                    tokio::select! {
+                    let res = tokio::select! {
                         biased;
                         _ = cancel.cancelled() => {
                             self.emit_event(AgentEvent::StreamFinished {
@@ -2546,8 +2562,18 @@ impl Agent {
                             });
                             return Err(cancelled_error());
                         }
-                        res = self.llm_provider.chat_stream(request, &mut sink) => {
-                            res.context("Failed to get response from LLM")?
+                        res = self.llm_provider.chat_stream(request, &mut sink) => res,
+                    };
+                    match res {
+                        Ok(resp) => resp,
+                        Err(err) => {
+                            if sink.had_text() {
+                                self.emit_event(AgentEvent::StreamFinished {
+                                    had_text: true,
+                                    trailing_note: None,
+                                });
+                            }
+                            return Err(err).context("Failed to get response from LLM");
                         }
                     }
                 }
@@ -3076,13 +3102,15 @@ impl Agent {
                     Err(msg) => format!("Error: {}", msg),
                 }
             };
-            self.emit_event(AgentEvent::ToolCallFinished {
-                id: call.id.clone(),
-                name: call.name.clone(),
-                ok: is_ok && tool_succeeded(&result_text),
-                duration_ms: dur,
-                output_preview: summarize_tool_output(&result_text),
-            });
+            if maybe_args.is_some() {
+                self.emit_event(AgentEvent::ToolCallFinished {
+                    id: call.id.clone(),
+                    name: call.name.clone(),
+                    ok: is_ok && tool_succeeded(&result_text),
+                    duration_ms: dur,
+                    output_preview: summarize_tool_output(&result_text),
+                });
+            }
             self.push_message(Message::tool_result(&call.id, &call.name, &result_text));
         }
 
@@ -7258,10 +7286,11 @@ mod tests {
     /// no Cargo.lock.
     fn fresh_cargo_project(tag: &str) -> std::path::PathBuf {
         let dir = fresh_temp_dir(tag);
+        let pkg = tag.replace('-', "_");
         std::fs::create_dir_all(dir.join("src")).unwrap();
         std::fs::write(
             dir.join("Cargo.toml"),
-            "[package]\nname = \"fresh\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            format!("[package]\nname = \"{pkg}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"),
         )
         .unwrap();
         dir
@@ -7287,7 +7316,7 @@ mod tests {
     #[tokio::test]
     async fn lock_file_rewritten_for_a_new_dependency_does_not_fail_the_check() {
         let dir = fresh_cargo_project("gate-stale-lock");
-        let stale = "version = 4\n\n[[package]]\nname = \"fresh\"\nversion = \"0.1.0\"\n";
+        let stale = "version = 4\n\n[[package]]\nname = \"gate_stale_lock\"\nversion = \"0.1.0\"\n";
         std::fs::write(dir.join("Cargo.lock"), stale).unwrap();
         std::fs::create_dir_all(dir.join("dep/src")).unwrap();
         std::fs::write(
@@ -7351,7 +7380,7 @@ mod tests {
             let dir = fresh_cargo_project(if locked { "gate-gen-only" } else { "gate-gen-and-lock" });
             if locked {
                 std::fs::write(dir.join("Cargo.lock"),
-                    "version = 4\n\n[[package]]\nname = \"fresh\"\nversion = \"0.1.0\"\n").unwrap();
+                    "version = 4\n\n[[package]]\nname = \"gate_gen_only\"\nversion = \"0.1.0\"\n").unwrap();
             }
             std::fs::write(dir.join("src/lib.rs"), "").unwrap();
             std::fs::write(dir.join("build.rs"),
@@ -12714,6 +12743,278 @@ for line in sys.stdin:
                 full_path.display()
             );
         }
+    }
+
+    #[tokio::test]
+    async fn plan_budget_stays_unlocked_after_final_item_marked_done() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        std::fs::write(root.join("a.txt"), "alpha\n").unwrap();
+        std::fs::write(root.join("b.txt"), "beta\n").unwrap();
+
+        let script = VecDeque::from(vec![
+            response(
+                "",
+                vec![ToolCall {
+                    id: "u1".into(),
+                    name: "update_plan".into(),
+                    arguments: json!({
+                        "items": [{"task": "Inspect files", "status": "in_progress"}]
+                    }),
+                    parse_error: None,
+                }],
+            ),
+            response(
+                "",
+                vec![ToolCall {
+                    id: "r1".into(),
+                    name: "read_file".into(),
+                    arguments: json!({"path": "a.txt"}),
+                    parse_error: None,
+                }],
+            ),
+            response(
+                "",
+                vec![ToolCall {
+                    id: "r2".into(),
+                    name: "read_file".into(),
+                    arguments: json!({"path": "b.txt"}),
+                    parse_error: None,
+                }],
+            ),
+            // Step 4 (>= base_budget of 3): mark final plan item done.
+            response(
+                "",
+                vec![ToolCall {
+                    id: "u2".into(),
+                    name: "update_plan".into(),
+                    arguments: json!({
+                        "items": [{"task": "Inspect files", "status": "done"}]
+                    }),
+                    parse_error: None,
+                }],
+            ),
+            // Step 5: model emits final answer; budget must stay unlocked!
+            response("Finished all planned inspections.", vec![]),
+        ]);
+
+        let mock = Arc::new(MockProvider {
+            responses: Mutex::new(script),
+            seen: Mutex::new(Vec::new()),
+        });
+        let config = Config {
+            codebase_path: root,
+            ..Config::default()
+        };
+        let mut agent = Agent::new(config, mock).unwrap();
+        agent.set_auto_approve(true);
+        agent.set_auto_save(false);
+        agent.set_max_iterations(3);
+
+        let ans = agent.run_turn("complete plan and finish").await.unwrap();
+        assert_eq!(ans, "Finished all planned inspections.");
+        let plan = agent.plan_checklist().expect("plan checklist present");
+        assert!(!plan.has_unfinished());
+    }
+
+    #[test]
+    fn finish_turn_logs_receipt_span_while_turn_id_is_active() {
+        let dir = tempfile::tempdir().unwrap();
+        let mock = Arc::new(MockProvider {
+            responses: Mutex::new(VecDeque::new()),
+            seen: Mutex::new(Vec::new()),
+        });
+        let config = Config {
+            codebase_path: dir.path().to_path_buf(),
+            ..Config::default()
+        };
+        let mut agent = Agent::new(config, mock).unwrap();
+        agent.set_auto_save(false);
+
+        let (res, spans) = crate::obs::with_receipt_capture(|| {
+            agent.start_receipt();
+            agent.finish_turn(Ok("done".to_string()))
+        });
+        assert_eq!(res.unwrap(), "done");
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0]["kind"], "receipt");
+        let turn_id = spans[0]["turn_id"]
+            .as_str()
+            .expect("receipt span must include turn_id before obs::end_turn()");
+        assert_eq!(turn_id.len(), 16);
+    }
+
+    #[tokio::test]
+    async fn mid_stream_error_emits_stream_finished_only_when_text_was_emitted() {
+        struct StreamErrorProvider {
+            partial_text: Option<&'static str>,
+        }
+
+        #[async_trait::async_trait]
+        impl LLMProvider for StreamErrorProvider {
+            async fn chat(&self, _request: LLMRequest) -> Result<LLMResponse> {
+                anyhow::bail!("unexpected non-streaming call")
+            }
+
+            async fn chat_stream(
+                &self,
+                _request: LLMRequest,
+                sink: &mut (dyn crate::llm::TokenSink + Send),
+            ) -> Result<LLMResponse> {
+                if let Some(text) = self.partial_text {
+                    sink.on_text(text);
+                }
+                anyhow::bail!("connection reset mid-stream")
+            }
+
+            fn name(&self) -> &str {
+                "stream-error-mock"
+            }
+
+            async fn is_available(&self) -> bool {
+                true
+            }
+        }
+
+        // Case 1: text was streamed before error -> StreamFinished { had_text: true } emitted.
+        let dir = tempfile::tempdir().unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut agent = Agent::new(
+            Config {
+                codebase_path: dir.path().to_path_buf(),
+                ..Config::default()
+            },
+            Arc::new(StreamErrorProvider {
+                partial_text: Some("partial output"),
+            }),
+        )
+        .unwrap();
+        agent.set_stream(true);
+        agent.set_force_first_tool(false);
+        agent.set_auto_save(false);
+        agent.set_event_sender(Some(tx));
+
+        let err = agent.run_turn("hello").await.unwrap_err();
+        assert!(format!("{err:#}").contains("connection reset mid-stream"));
+
+        let mut events = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            events.push(ev);
+        }
+        let delta_pos = events
+            .iter()
+            .position(|e| matches!(e, crate::ui::AgentEvent::TextDelta { text } if text == "partial output"))
+            .expect("TextDelta should be emitted");
+        let finished_pos = events
+            .iter()
+            .position(|e| {
+                matches!(
+                    e,
+                    crate::ui::AgentEvent::StreamFinished {
+                        had_text: true,
+                        trailing_note: None
+                    }
+                )
+            })
+            .expect("StreamFinished must be emitted on mid-stream error after text");
+        let error_pos = events
+            .iter()
+            .position(|e| matches!(e, crate::ui::AgentEvent::Error { .. }))
+            .expect("Error event should be emitted");
+        assert!(delta_pos < finished_pos && finished_pos < error_pos);
+
+        // Case 2: error before any text -> no StreamFinished emitted.
+        let (tx2, mut rx2) = tokio::sync::mpsc::unbounded_channel();
+        let mut agent2 = Agent::new(
+            Config {
+                codebase_path: dir.path().to_path_buf(),
+                ..Config::default()
+            },
+            Arc::new(StreamErrorProvider { partial_text: None }),
+        )
+        .unwrap();
+        agent2.set_stream(true);
+        agent2.set_force_first_tool(false);
+        agent2.set_auto_save(false);
+        agent2.set_event_sender(Some(tx2));
+
+        assert!(agent2.run_turn("hello").await.is_err());
+        let mut saw_stream_finished = false;
+        while let Ok(ev) = rx2.try_recv() {
+            if matches!(ev, crate::ui::AgentEvent::StreamFinished { .. }) {
+                saw_stream_finished = true;
+            }
+        }
+        assert!(!saw_stream_finished);
+    }
+
+    #[tokio::test]
+    async fn parallel_read_batch_skips_tool_call_finished_on_prevalidation_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        std::fs::write(root.join("ok.txt"), "hello world\n").unwrap();
+
+        let script = VecDeque::from(vec![
+            response(
+                "",
+                vec![
+                    ToolCall {
+                        id: "good_call".into(),
+                        name: "read_file".into(),
+                        arguments: json!({"path": "ok.txt"}),
+                        parse_error: None,
+                    },
+                    ToolCall {
+                        id: "bad_call".into(),
+                        name: "read_file".into(),
+                        arguments: json!({}),
+                        parse_error: Some("expected JSON object, got array".into()),
+                    },
+                ],
+            ),
+            response("Handled both results.", vec![]),
+        ]);
+
+        let mock = Arc::new(MockProvider {
+            responses: Mutex::new(script),
+            seen: Mutex::new(Vec::new()),
+        });
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut agent = Agent::new(
+            Config {
+                codebase_path: root,
+                ..Config::default()
+            },
+            mock,
+        )
+        .unwrap();
+        agent.set_auto_approve(true);
+        agent.set_auto_save(false);
+        agent.set_event_sender(Some(tx));
+
+        let out = agent.run_turn("read both").await.unwrap();
+        assert_eq!(out, "Handled both results.");
+
+        let mut started_ids = Vec::new();
+        let mut finished_ids = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            match ev {
+                crate::ui::AgentEvent::ToolCallStarted { id, .. } => started_ids.push(id),
+                crate::ui::AgentEvent::ToolCallFinished { id, .. } => finished_ids.push(id),
+                _ => {}
+            }
+        }
+        assert_eq!(started_ids, vec!["good_call"]);
+        assert_eq!(finished_ids, vec!["good_call"]);
+
+        // Both tool results must still be recorded in conversation history.
+        let tool_ids: Vec<String> = agent
+            .conversation
+            .get_messages()
+            .into_iter()
+            .filter_map(|m| m.tool_call_id)
+            .collect();
+        assert_eq!(tool_ids, vec!["good_call", "bad_call"]);
     }
 }
 

@@ -40,7 +40,6 @@ use crate::commands::{
 };
 use crate::config;
 use crate::local;
-use crate::obs;
 use crate::receipt::ReceiptFormat;
 use crate::session;
 use crate::tui::app::{NoticeKind, TuiAction, TuiApp};
@@ -726,10 +725,7 @@ pub async fn run_tui(
                     }
                 }
                 match outcome {
-                    Some(Ok(BgTaskOutcome::TurnFinished { mut agent, result, was_plan })) => {
-                        if let Some(receipt) = agent.take_receipt() {
-                            obs::log_receipt(&receipt.to_json());
-                        }
+                    Some(Ok(BgTaskOutcome::TurnFinished { agent, result, was_plan })) => {
                         let turn_succeeded = result.is_ok();
                         if let Ok(ref text) = result {
                             // Direct tool calls return output text without an AssistantMessage event.
