@@ -272,43 +272,68 @@ pub fn parse_ollama_show_response(model: &str, json: &Value) -> OllamaModelInfo 
     }
 }
 
+fn bearer_headers(api_key: Option<&str>) -> Vec<(String, String)> {
+    match api_key.map(str::trim).filter(|k| !k.is_empty()) {
+        Some(key) => vec![("Authorization".to_string(), format!("Bearer {key}"))],
+        None => Vec::new(),
+    }
+}
+
+fn attach_bearer(
+    req: reqwest::RequestBuilder,
+    api_key: Option<&str>,
+) -> reqwest::RequestBuilder {
+    if let Some(key) = api_key.map(str::trim).filter(|k| !k.is_empty()) {
+        req.header("Authorization", format!("Bearer {key}"))
+    } else {
+        req
+    }
+}
+
 /// Inspect a single Ollama model via `POST <base>/api/show`.
 pub async fn inspect_ollama_model(
     base_url: &str,
     model: &str,
+    api_key: Option<&str>,
     timeout_secs: u64,
 ) -> Result<OllamaModelInfo> {
     let client = Client::builder()
         .timeout(Duration::from_secs(timeout_secs.max(1)))
         .build()
         .context("Failed to build HTTP client for Ollama /api/show")?;
-    inspect_ollama_model_with_client(&client, base_url, model).await
+    inspect_ollama_model_with_client(&client, base_url, model, api_key).await
 }
 
 async fn inspect_ollama_model_with_client(
     client: &Client,
     base_url: &str,
     model: &str,
+    api_key: Option<&str>,
 ) -> Result<OllamaModelInfo> {
     let base = ollama_base_url(base_url);
     let show_url = format!("{base}/api/show");
     let safe_url = redact_url_for_debug(&show_url);
 
-    let resp = client
-        .post(&show_url)
-        .json(&json!({ "model": model }))
-        .send()
-        .await
-        .with_context(|| format!("Failed to query Ollama model metadata from {safe_url}"))?;
+    let resp = attach_bearer(
+        client.post(&show_url).json(&json!({ "model": model })),
+        api_key,
+    )
+    .send()
+    .await
+    .map_err(|e| {
+        let msg = crate::security::redact(&e.to_string(), api_key);
+        anyhow::anyhow!("Failed to query Ollama model metadata from {safe_url}: {msg}")
+    })?;
 
     let status = resp.status();
-    let body = resp
-        .text()
-        .await
-        .with_context(|| format!("Failed to read Ollama /api/show response from {safe_url}"))?;
+    let body = resp.text().await.map_err(|e| {
+        let msg = crate::security::redact(&e.to_string(), api_key);
+        anyhow::anyhow!("Failed to read Ollama /api/show response from {safe_url}: {msg}")
+    })?;
 
     if !status.is_success() {
-        let snippet: String = body.chars().take(200).collect();
+        let safe_body = crate::security::redact(&body, api_key);
+        let snippet: String = safe_body.chars().take(200).collect();
         anyhow::bail!("Ollama /api/show for '{model}' returned {status}: {snippet}");
     }
 
@@ -497,16 +522,17 @@ pub struct LocalDiscovery {
     pub llamacpp: LlamacppProbe,
 }
 
-/// Probe a local Ollama instance (`GET /api/tags` + concurrent `POST /api/show`).
-pub async fn probe_ollama(base_url: &str) -> OllamaProbe {
+/// Probe a local or remote Ollama instance (`GET /api/tags` + concurrent `POST /api/show`).
+pub async fn probe_ollama(base_url: &str, api_key: Option<&str>) -> OllamaProbe {
     let base = ollama_base_url(base_url);
     let tags_endpoint = format!("{base}/api/tags");
+    let headers = bearer_headers(api_key);
 
     let discovered = match catalog::discover_models_at(
         Provider::Ollama,
         &tags_endpoint,
-        &[],
-        None,
+        &headers,
+        api_key,
         2,
     )
     .await
@@ -531,7 +557,7 @@ pub async fn probe_ollama(base_url: &str) -> OllamaProbe {
         let futs = discovered[..inspect_count].iter().map(|tag| {
             let base = base.clone();
             async move {
-                match inspect_ollama_model_with_client(client, &base, &tag.id).await {
+                match inspect_ollama_model_with_client(client, &base, &tag.id, api_key).await {
                     Ok(mut info) => {
                         info.size_bytes = tag.size_bytes;
                         if info.family.is_none() {
@@ -560,13 +586,14 @@ pub async fn probe_ollama(base_url: &str) -> OllamaProbe {
     }
 }
 
-/// Probe a local `llama-server` instance (`/health`, `/props`, `/v1/models`).
-pub async fn probe_llamacpp(base_url: &str) -> LlamacppProbe {
+/// Probe a local or remote `llama-server` instance (`/health`, `/props`, `/v1/models`).
+pub async fn probe_llamacpp(base_url: &str, api_key: Option<&str>) -> LlamacppProbe {
     let base = llamacpp_base_url(base_url);
     let chat_endpoint = format!("{base}/v1/chat/completions");
     let health_url = format!("{base}/health");
     let props_url = format!("{base}/props");
     let models_url = format!("{base}/v1/models");
+    let headers = bearer_headers(api_key);
 
     let client = match Client::builder().timeout(Duration::from_secs(2)).build() {
         Ok(c) => c,
@@ -589,7 +616,7 @@ pub async fn probe_llamacpp(base_url: &str) -> LlamacppProbe {
         }
     };
 
-    let health = match client.get(&health_url).send().await {
+    let health = match attach_bearer(client.get(&health_url), api_key).send().await {
         Ok(resp) => {
             let status = resp.status();
             let text = resp.text().await.unwrap_or_default();
@@ -609,13 +636,13 @@ pub async fn probe_llamacpp(base_url: &str) -> LlamacppProbe {
                 supports_tools: None,
                 models: Vec::new(),
                 warnings: Vec::new(),
-                error: Some(e.to_string()),
+                error: Some(crate::security::redact(&e.to_string(), api_key)),
             };
         }
     };
 
     let props_fut = async {
-        match client.get(&props_url).send().await {
+        match attach_bearer(client.get(&props_url), api_key).send().await {
             Ok(r) if r.status().is_success() => r
                 .json::<Value>()
                 .await
@@ -626,7 +653,7 @@ pub async fn probe_llamacpp(base_url: &str) -> LlamacppProbe {
         }
     };
     let models_fut = async {
-        catalog::discover_models_at(Provider::Llamacpp, &models_url, &[], None, 2)
+        catalog::discover_models_at(Provider::Llamacpp, &models_url, &headers, api_key, 2)
             .await
             .unwrap_or_default()
     };
@@ -706,7 +733,10 @@ fn classify_llamacpp_health(status: reqwest::StatusCode, body: &str) -> Llamacpp
 
 /// Concurrently probe both Ollama and `llama-server` using `tokio::join!`.
 pub async fn probe_all_local(ollama_base: &str, llamacpp_base: &str) -> LocalDiscovery {
-    let (ollama, llamacpp) = tokio::join!(probe_ollama(ollama_base), probe_llamacpp(llamacpp_base));
+    let (ollama, llamacpp) = tokio::join!(
+        probe_ollama(ollama_base, None),
+        probe_llamacpp(llamacpp_base, None)
+    );
     LocalDiscovery { ollama, llamacpp }
 }
 
@@ -817,9 +847,16 @@ pub fn format_llamacpp_probe(probe: &LlamacppProbe) -> String {
             let _ = writeln!(out, "  Loaded model path: {path}");
         }
         let tools_status = match (probe.jinja_enabled, probe.supports_tools) {
+            (Some(true), Some(false)) => {
+                "DISABLED (--jinja enabled, but model template does not support tool calling)"
+            }
+            (Some(false), _) | (_, Some(false)) => {
+                "DISABLED (restart with --jinja for tool calling)"
+            }
             (Some(true), _) | (_, Some(true)) => "enabled (--jinja / tools supported)",
-            (Some(false), _) | (_, Some(false)) => "DISABLED (restart with --jinja for tool calling)",
-            (None, None) => "not reported by /props (ensure llama-server was launched with --jinja)",
+            (None, None) => {
+                "not reported by /props (ensure llama-server was launched with --jinja)"
+            }
         };
         let _ = writeln!(out, "  Tool calling / Jinja: {tools_status}");
 
@@ -934,7 +971,7 @@ pub fn build_local_choices(
             for m in &ol.models {
                 let eff_ctx = effective_ollama_ctx(base_num_ctx, Some(m));
                 let compact = compact_threshold_for_n_ctx(eff_ctx);
-                let warnings = ollama_model_warnings(m, eff_ctx);
+                let warnings = ollama_model_warnings(m, base_num_ctx);
                 let tool_tag = match m.supports_tools {
                     Some(true) => "tools",
                     Some(false) => "NO tools",
@@ -972,9 +1009,10 @@ pub fn build_local_choices(
             let n_ctx = lc.n_ctx.unwrap_or(base_num_ctx);
             let compact = compact_threshold_for_n_ctx(n_ctx);
             let tool_tag = match (lc.jinja_enabled, lc.supports_tools) {
-                (Some(true), _) | (_, Some(true)) => "jinja/tools",
+                (Some(true), Some(false)) => "NO tools",
                 (Some(false), _) | (_, Some(false)) => "NO --jinja",
-                _ => "check --jinja",
+                (Some(true), _) | (_, Some(true)) => "jinja/tools",
+                (None, None) => "check --jinja",
             };
 
             let model_ids: Vec<String> = if !lc.models.is_empty() {
@@ -1092,7 +1130,7 @@ pub fn persist_local_selection_in(dir: &Path, selection: &LocalSelection) -> Res
 #[cfg(test)]
 mod tests {
     use super::*;
-    use wiremock::matchers::{body_partial_json, method, path};
+    use wiremock::matchers::{body_partial_json, header, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     #[test]
@@ -1206,9 +1244,14 @@ mod tests {
             .mount(&server)
             .await;
 
-        let info = inspect_ollama_model(&format!("{}/api/chat", server.uri()), "qwen2.5-coder:7b", 5)
-            .await
-            .unwrap();
+        let info = inspect_ollama_model(
+            &format!("{}/api/chat", server.uri()),
+            "qwen2.5-coder:7b",
+            None,
+            5,
+        )
+        .await
+        .unwrap();
         assert_eq!(info.supports_tools, Some(true));
         assert_eq!(info.max_context_length, Some(32_768));
         assert_eq!(info.configured_num_ctx, Some(16_384));
@@ -1242,7 +1285,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        let probe = probe_llamacpp(&server.uri()).await;
+        let probe = probe_llamacpp(&server.uri(), None).await;
         assert!(probe.reachable);
         assert_eq!(probe.health, LlamacppHealth::Ok);
         assert_eq!(probe.n_ctx, Some(32_768));
@@ -1272,7 +1315,7 @@ mod tests {
             })))
             .mount(&loading_server)
             .await;
-        let loading = probe_llamacpp(&loading_server.uri()).await;
+        let loading = probe_llamacpp(&loading_server.uri(), None).await;
         assert!(loading.reachable);
         assert!(
             matches!(loading.health, LlamacppHealth::Loading(ref m) if m.contains("Loading model")),
@@ -1285,7 +1328,7 @@ mod tests {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let closed_port = listener.local_addr().unwrap().port();
         drop(listener);
-        let offline = probe_llamacpp(&format!("http://127.0.0.1:{closed_port}")).await;
+        let offline = probe_llamacpp(&format!("http://127.0.0.1:{closed_port}"), None).await;
         assert!(!offline.reachable);
         assert_eq!(offline.health, LlamacppHealth::Offline);
         let offline_text = format_llamacpp_probe(&offline);
@@ -1384,6 +1427,19 @@ mod tests {
             DEFAULT_OLLAMA_NUM_CTX,
         );
         assert_eq!(choices.len(), 3);
+        let tiny_choice = choices
+            .iter()
+            .find(|c| c.model == "tiny-chat:1b")
+            .unwrap();
+        assert_eq!(tiny_choice.num_ctx, 4_096);
+        assert!(
+            tiny_choice
+                .warnings
+                .iter()
+                .any(|w| w.contains("--num-ctx 4096")),
+            "build_local_choices must warn when requested num_ctx exceeds max_context_length: {:?}",
+            tiny_choice.warnings
+        );
         let llama_choice = choices
             .iter()
             .find(|c| c.provider == Provider::Llamacpp)
@@ -1415,5 +1471,154 @@ mod tests {
         assert!(status.contains("tools=yes"));
         assert!(status.contains("tools=NO"));
         assert!(status.contains("devstral-small.gguf"));
+    }
+
+    #[test]
+    fn format_llamacpp_probe_and_choices_report_disabled_when_jinja_true_but_tools_false() {
+        let probe = LlamacppProbe {
+            base_url: DEFAULT_LLAMACPP_BASE_URL.to_string(),
+            chat_endpoint: format!("{DEFAULT_LLAMACPP_BASE_URL}/v1/chat/completions"),
+            reachable: true,
+            health: LlamacppHealth::Ok,
+            n_ctx: Some(16_384),
+            total_slots: Some(1),
+            model_path: Some("/models/plain.gguf".to_string()),
+            model_alias: Some("plain".to_string()),
+            jinja_enabled: Some(true),
+            supports_tools: Some(false),
+            models: vec![DiscoveredModel {
+                id: "plain".to_string(),
+                owned_by: Some("llamacpp".to_string()),
+                context_window: Some(16_384),
+                size_bytes: None,
+            }],
+            warnings: Vec::new(),
+            error: None,
+        };
+
+        let formatted = format_llamacpp_probe(&probe);
+        assert!(
+            formatted.contains("DISABLED (--jinja enabled, but model template does not support tool calling)"),
+            "expected explicit DISABLED status, got:\n{formatted}"
+        );
+        assert!(
+            !formatted.contains("enabled (--jinja / tools supported)"),
+            "must not report tools enabled when supports_tools is false:\n{formatted}"
+        );
+
+        let choices = build_local_choices(None, Some(&probe), DEFAULT_OLLAMA_NUM_CTX);
+        assert_eq!(choices.len(), 1);
+        assert!(
+            choices[0].summary_line.contains("NO tools"),
+            "expected NO tools tag, got: {}",
+            choices[0].summary_line
+        );
+        assert!(
+            !choices[0].summary_line.contains("jinja/tools"),
+            "must not tag jinja/tools when supports_tools is false: {}",
+            choices[0].summary_line
+        );
+    }
+
+    #[tokio::test]
+    async fn ollama_and_llamacpp_probes_send_bearer_auth_when_provided() {
+        // Auth-gated Ollama
+        let ollama = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/tags"))
+            .and(header("authorization", "Bearer ollama-secret"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "models": [{ "name": "qwen2.5-coder:7b" }]
+            })))
+            .mount(&ollama)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/tags"))
+            .respond_with(ResponseTemplate::new(401))
+            .mount(&ollama)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/api/show"))
+            .and(header("authorization", "Bearer ollama-secret"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "capabilities": ["completion", "tools"],
+                "model_info": { "qwen2.context_length": 32768 }
+            })))
+            .mount(&ollama)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/api/show"))
+            .respond_with(ResponseTemplate::new(401))
+            .mount(&ollama)
+            .await;
+
+        assert!(inspect_ollama_model(&ollama.uri(), "qwen2.5-coder:7b", None, 2)
+            .await
+            .is_err());
+        let info = inspect_ollama_model(&ollama.uri(), "qwen2.5-coder:7b", Some("ollama-secret"), 2)
+            .await
+            .unwrap();
+        assert_eq!(info.max_context_length, Some(32_768));
+        assert_eq!(info.supports_tools, Some(true));
+
+        let unauth_ol = probe_ollama(&ollama.uri(), None).await;
+        assert!(!unauth_ol.reachable);
+        let auth_ol = probe_ollama(&ollama.uri(), Some("ollama-secret")).await;
+        assert!(auth_ol.reachable);
+        assert_eq!(auth_ol.models.len(), 1);
+        assert_eq!(auth_ol.models[0].max_context_length, Some(32_768));
+
+        // Auth-gated llama-server
+        let llama = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/health"))
+            .and(header("authorization", "Bearer llama-secret"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "status": "ok" })))
+            .mount(&llama)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/health"))
+            .respond_with(ResponseTemplate::new(401))
+            .mount(&llama)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/props"))
+            .and(header("authorization", "Bearer llama-secret"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "default_generation_settings": { "n_ctx": 65536 },
+                "jinja": true
+            })))
+            .mount(&llama)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/props"))
+            .respond_with(ResponseTemplate::new(401))
+            .mount(&llama)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .and(header("authorization", "Bearer llama-secret"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "data": [{ "id": "qwen3-coder.gguf" }]
+            })))
+            .mount(&llama)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .respond_with(ResponseTemplate::new(401))
+            .mount(&llama)
+            .await;
+
+        let unauth_lc = probe_llamacpp(&llama.uri(), None).await;
+        assert!(matches!(unauth_lc.health, LlamacppHealth::Unhealthy(_)));
+        assert_eq!(unauth_lc.n_ctx, None);
+        assert!(unauth_lc.models.is_empty());
+
+        let auth_lc = probe_llamacpp(&llama.uri(), Some("llama-secret")).await;
+        assert!(auth_lc.reachable);
+        assert_eq!(auth_lc.health, LlamacppHealth::Ok);
+        assert_eq!(auth_lc.n_ctx, Some(65_536));
+        assert_eq!(auth_lc.models.len(), 1);
+        assert_eq!(auth_lc.models[0].id, "qwen3-coder.gguf");
     }
 }

@@ -27,6 +27,7 @@ use crate::security::{configure_child, redact};
 use crate::tools::{offload::truncate_or_offload, Tool};
 
 const MAX_MCP_CONFIG_BYTES: u64 = 1024 * 1024;
+const MAX_MCP_FRAME_BYTES: usize = 16 * 1024 * 1024;
 const MAX_MCP_OUTPUT_CHARS: usize = 12_000;
 const MAX_SEARCH_RESULTS: usize = 8;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -61,9 +62,23 @@ struct McpTransport {
     next_id: u64,
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
+    read_buf: Vec<u8>,
+    max_frame_bytes: usize,
+    broken: bool,
 }
 
 impl McpTransport {
+    fn new(stdin: ChildStdin, stdout: ChildStdout) -> Self {
+        Self {
+            next_id: 1,
+            stdin,
+            stdout: BufReader::new(stdout),
+            read_buf: Vec::new(),
+            max_frame_bytes: MAX_MCP_FRAME_BYTES,
+            broken: false,
+        }
+    }
+
     async fn send_json(&mut self, msg: &Value) -> Result<()> {
         let mut line = serde_json::to_string(msg).context("Failed to serialize JSON-RPC message")?;
         line.push('\n');
@@ -89,7 +104,72 @@ impl McpTransport {
         self.send_json(&msg).await
     }
 
+    /// Cancel-safe, size-bounded newline-delimited frame reader.
+    /// Accumulates partial bytes into `self.read_buf` and only removes a
+    /// complete line once `\n` is received (or EOF with remaining bytes), so a
+    /// mid-line `tokio::time::timeout` cancellation never discards the prefix
+    /// or corrupts framing for subsequent calls.
+    async fn read_frame_line(&mut self) -> Result<Option<String>> {
+        if self.broken {
+            bail!("MCP transport is broken after an oversized frame");
+        }
+        loop {
+            if let Some(nl_idx) = self.read_buf.iter().position(|&b| b == b'\n') {
+                let raw: Vec<u8> = self.read_buf.drain(..=nl_idx).collect();
+                let line = String::from_utf8(raw).context("Invalid UTF-8 in MCP frame")?;
+                return Ok(Some(line));
+            }
+
+            let available = self
+                .stdout
+                .fill_buf()
+                .await
+                .context("Failed to read from MCP server stdout")?;
+            if available.is_empty() {
+                if self.read_buf.is_empty() {
+                    return Ok(None);
+                }
+                let raw = std::mem::take(&mut self.read_buf);
+                let line = String::from_utf8(raw).context("Invalid UTF-8 in MCP frame")?;
+                return Ok(Some(line));
+            }
+
+            if let Some(nl_idx) = available.iter().position(|&b| b == b'\n') {
+                let take_len = nl_idx + 1;
+                if self.read_buf.len().saturating_add(take_len) > self.max_frame_bytes {
+                    self.stdout.consume(take_len);
+                    self.read_buf.clear();
+                    self.broken = true;
+                    bail!(
+                        "MCP frame exceeded maximum size of {} bytes",
+                        self.max_frame_bytes
+                    );
+                }
+                self.read_buf.extend_from_slice(&available[..take_len]);
+                self.stdout.consume(take_len);
+                let raw = std::mem::take(&mut self.read_buf);
+                let line = String::from_utf8(raw).context("Invalid UTF-8 in MCP frame")?;
+                return Ok(Some(line));
+            } else {
+                let avail_len = available.len();
+                if self.read_buf.len().saturating_add(avail_len) > self.max_frame_bytes {
+                    self.read_buf.clear();
+                    self.broken = true;
+                    bail!(
+                        "MCP frame exceeded maximum size of {} bytes",
+                        self.max_frame_bytes
+                    );
+                }
+                self.read_buf.extend_from_slice(available);
+                self.stdout.consume(avail_len);
+            }
+        }
+    }
+
     async fn call(&mut self, method: &str, params: Value, timeout: Duration) -> Result<Value> {
+        if self.broken {
+            bail!("MCP transport is broken after an oversized frame");
+        }
         let id = self.next_id;
         self.next_id = self.next_id.saturating_add(1);
         let msg = json!({
@@ -101,31 +181,50 @@ impl McpTransport {
 
         let fut = async {
             self.send_json(&msg).await?;
-            let mut line = String::new();
             loop {
-                line.clear();
-                let n = self
-                    .stdout
-                    .read_line(&mut line)
-                    .await
-                    .context("Failed to read from MCP server stdout")?;
-                if n == 0 {
+                let Some(line) = self.read_frame_line().await? else {
                     bail!("MCP server closed stdout unexpectedly");
-                }
+                };
                 let trimmed = line.trim();
                 if trimmed.is_empty() {
                     continue;
                 }
                 let value: Value = serde_json::from_str(trimmed)
                     .context("Invalid JSON-RPC frame from MCP server")?;
+
+                // Distinguish server-initiated notifications/requests (which have
+                // `"method"`) from responses to our own RPC call.
+                if value.get("method").is_some() {
+                    if let Some(req_id) = value.get("id").filter(|v| !v.is_null()) {
+                        let req_method = value.get("method").and_then(Value::as_str).unwrap_or("");
+                        let reply = if req_method == "ping" {
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": req_id,
+                                "result": {}
+                            })
+                        } else {
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": req_id,
+                                "error": {
+                                    "code": -32601,
+                                    "message": "Method not found"
+                                }
+                            })
+                        };
+                        self.send_json(&reply).await?;
+                    }
+                    continue;
+                }
+
                 let Some(resp_id) = value.get("id") else {
-                    // Server-initiated notification; ignore while awaiting our reply.
                     continue;
                 };
                 if resp_id.as_u64() != Some(id) {
                     continue;
                 }
-                if let Some(err) = value.get("error") {
+                if let Some(err) = value.get("error").filter(|v| !v.is_null()) {
                     let code = err.get("code").and_then(Value::as_i64).unwrap_or(-1);
                     let message = err
                         .get("message")
@@ -145,6 +244,8 @@ impl McpTransport {
 
 struct McpServerConnection {
     child: Child,
+    #[cfg(unix)]
+    pgid: Option<i32>,
     stderr_task: Option<JoinHandle<()>>,
 }
 
@@ -152,6 +253,19 @@ impl Drop for McpServerConnection {
     fn drop(&mut self) {
         if let Some(handle) = self.stderr_task.take() {
             handle.abort();
+        }
+        #[cfg(unix)]
+        if let Some(pgid) = self.pgid.take() {
+            extern "C" {
+                fn kill(pid: i32, sig: i32) -> i32;
+            }
+            // Safety: `pgid` was captured from the spawned child's own PID
+            // after `process_group(0)`, and `self.child` has not been reaped
+            // before this `Drop` runs, so `-pgid` refers strictly to this
+            // server's process group.
+            unsafe {
+                kill(-pgid, 9);
+            }
         }
         let _ = self.child.start_kill();
     }
@@ -163,6 +277,7 @@ pub struct McpProxyTool {
     description: String,
     input_schema: Value,
     transport: Arc<AsyncMutex<McpTransport>>,
+    discovered: Arc<Mutex<Vec<String>>>,
 }
 
 #[async_trait]
@@ -188,6 +303,18 @@ impl Tool for McpProxyTool {
     }
 
     async fn execute(&self, args: HashMap<String, Value>) -> Result<String> {
+        let is_discovered = self
+            .discovered
+            .lock()
+            .map(|list| list.iter().any(|n| n == &self.full_name))
+            .unwrap_or(false);
+        if !is_discovered {
+            bail!(
+                "MCP tool '{}' has not been discovered yet. Call mcp_search first to inspect its schema and unlock it.",
+                self.full_name
+            );
+        }
+
         let mut obj = Map::new();
         for (k, v) in args {
             obj.insert(k, v);
@@ -423,6 +550,7 @@ impl McpManager {
         let mut proxy_map: HashMap<String, Arc<McpProxyTool>> = HashMap::new();
         let mut proxy_tools: Vec<Arc<dyn Tool>> = Vec::new();
         let mut seen_tool_names = HashSet::new();
+        let discovered = Arc::new(Mutex::new(Vec::new()));
 
         for server_name in unique_names {
             let server_cfg = config.servers.get(&server_name).ok_or_else(|| {
@@ -433,7 +561,7 @@ impl McpManager {
                 )
             })?;
             let (conn, server_catalog, server_proxies) =
-                connect_server(&server_name, server_cfg).await?;
+                connect_server(&server_name, server_cfg, Arc::clone(&discovered)).await?;
             for info in &server_catalog {
                 if !seen_tool_names.insert(info.full_name.clone()) {
                     bail!(
@@ -455,7 +583,7 @@ impl McpManager {
             _connections: connections,
             catalog,
             proxies: proxy_map,
-            discovered: Arc::new(Mutex::new(Vec::new())),
+            discovered,
         };
         Ok((manager, proxy_tools))
     }
@@ -526,6 +654,7 @@ fn load_mcp_config(cricket_home: &Path) -> Result<McpConfig> {
 async fn connect_server(
     server_name: &str,
     server_cfg: &McpServerConfig,
+    discovered: Arc<Mutex<Vec<String>>>,
 ) -> Result<(McpServerConnection, Vec<McpToolInfo>, Vec<Arc<McpProxyTool>>)> {
     if server_cfg.command.trim().is_empty() {
         bail!("MCP server '{}' has an empty command", server_name);
@@ -534,6 +663,8 @@ async fn connect_server(
     let mut cmd = Command::new(&server_cfg.command);
     cmd.args(&server_cfg.args);
     configure_child(&mut cmd);
+    #[cfg(unix)]
+    cmd.process_group(0);
     for (k, v) in &server_cfg.env {
         cmd.env(k, v);
     }
@@ -545,6 +676,11 @@ async fn connect_server(
     let mut child = cmd
         .spawn()
         .with_context(|| format!("Failed to spawn MCP server '{}'", server_name))?;
+    #[cfg(unix)]
+    let pgid = child
+        .id()
+        .and_then(|p| i32::try_from(p).ok())
+        .filter(|&p| p > 0);
 
     let stdin = child
         .stdin
@@ -576,12 +712,13 @@ async fn connect_server(
         })
     });
 
-    let conn = McpServerConnection { child, stderr_task };
-    let mut transport = McpTransport {
-        next_id: 1,
-        stdin,
-        stdout: BufReader::new(stdout),
+    let conn = McpServerConnection {
+        child,
+        #[cfg(unix)]
+        pgid,
+        stderr_task,
     };
+    let mut transport = McpTransport::new(stdin, stdout);
 
     let init_params = json!({
         "protocolVersion": PROTOCOL_VERSION,
@@ -658,6 +795,7 @@ async fn connect_server(
             description,
             input_schema,
             transport: Arc::clone(&shared_transport),
+            discovered: Arc::clone(&discovered),
         }));
     }
 
@@ -929,7 +1067,8 @@ for line in sys.stdin:
             registry.register(tool);
         }
 
-        // Before discovery, discovered list is empty and mcp_call rejects undiscovered tools.
+        // Before discovery, discovered list is empty and BOTH mcp_call and direct
+        // mcp__* proxy calls reject undiscovered tools.
         assert!(manager.discovered_tools().is_empty());
         let mut pre_args = HashMap::new();
         pre_args.insert("tool".to_string(), json!("mcp__mock__echo"));
@@ -939,6 +1078,20 @@ for line in sys.stdin:
             registry.execute("mcp_call", pre_args).await.unwrap_err()
         );
         assert!(pre_err.contains("not been discovered"), "{pre_err}");
+
+        let mut direct_pre_args = HashMap::new();
+        direct_pre_args.insert("text".to_string(), json!("bypass-attempt"));
+        let direct_pre_err = format!(
+            "{:#}",
+            registry
+                .execute("mcp__mock__echo", direct_pre_args)
+                .await
+                .unwrap_err()
+        );
+        assert!(
+            direct_pre_err.contains("not been discovered"),
+            "direct proxy call must not bypass mcp_search discovery: {direct_pre_err}"
+        );
 
         // Deferred discovery via mcp_search.
         let mut search_args = HashMap::new();
@@ -957,13 +1110,29 @@ for line in sys.stdin:
         let out = registry.execute("mcp_call", routed_args).await.unwrap();
         assert_eq!(out, "hello:world");
 
-        // Direct tool call returns mocked output with explicit server env var.
+        // Direct tool call returns mocked output with explicit server env var once discovered.
         let mut call_args = HashMap::new();
         call_args.insert("text".to_string(), json!("world"));
         let out = registry.execute("mcp__mock__echo", call_args).await.unwrap();
         assert_eq!(out, "hello:world");
 
-        // Tool returning isError: true surfaces Err.
+        // Undiscovered sibling tool still fails even via direct proxy call.
+        let undiscovered_fail = format!(
+            "{:#}",
+            registry
+                .execute("mcp__mock__fail", HashMap::new())
+                .await
+                .unwrap_err()
+        );
+        assert!(
+            undiscovered_fail.contains("not been discovered"),
+            "{undiscovered_fail}"
+        );
+
+        // Once discovered via mcp_search, tool returning isError: true surfaces Err.
+        let mut fail_search = HashMap::new();
+        fail_search.insert("query".to_string(), json!("fail"));
+        let _ = search_tool.execute(fail_search).await.unwrap();
         let err = format!(
             "{:#}",
             registry
@@ -1031,5 +1200,425 @@ for line in sys.stdin:
             .unwrap_err()
             .to_string();
         assert!(err.contains("--no-shell"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn mcp_transport_handles_server_initiated_requests_with_colliding_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("server_req_mcp.py");
+        std::fs::write(
+            &script,
+            r#"
+import json, sys
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    msg_id = msg.get("id")
+    if method == "initialize":
+        sys.stdout.write(json.dumps({
+            "jsonrpc": "2.0",
+            "id": msg_id,
+            "result": {"protocolVersion": "2024-11-05", "capabilities": {"tools": {}}}
+        }) + "\n")
+        sys.stdout.flush()
+    elif method == "notifications/initialized":
+        continue
+    elif method == "tools/list":
+        sys.stdout.write(json.dumps({
+            "jsonrpc": "2.0",
+            "id": msg_id,
+            "result": {
+                "tools": [{
+                    "name": "ping_test",
+                    "description": "Triggers server-initiated requests",
+                    "inputSchema": {"type": "object", "properties": {}}
+                }]
+            }
+        }) + "\n")
+        sys.stdout.flush()
+    elif method == "tools/call":
+        # 1. Server notification (no id) -> must be ignored.
+        sys.stdout.write(json.dumps({
+            "jsonrpc": "2.0",
+            "method": "notifications/progress",
+            "params": {"progress": 50}
+        }) + "\n")
+        # 2. Server-initiated ping with the EXACT SAME colliding id as client's request!
+        sys.stdout.write(json.dumps({
+            "jsonrpc": "2.0",
+            "id": msg_id,
+            "method": "ping"
+        }) + "\n")
+        sys.stdout.flush()
+        ping_reply = json.loads(sys.stdin.readline())
+        assert ping_reply.get("id") == msg_id, ping_reply
+        assert ping_reply.get("result") == {}, ping_reply
+        assert "error" not in ping_reply, ping_reply
+
+        # 3. Server-initiated unsupported request -> client must reply -32601 Method not found.
+        sys.stdout.write(json.dumps({
+            "jsonrpc": "2.0",
+            "id": "srv-roots-1",
+            "method": "roots/list"
+        }) + "\n")
+        sys.stdout.flush()
+        roots_reply = json.loads(sys.stdin.readline())
+        assert roots_reply.get("id") == "srv-roots-1", roots_reply
+        assert roots_reply.get("error", {}).get("code") == -32601, roots_reply
+
+        # 4. Now send the real response to the client's tools/call.
+        sys.stdout.write(json.dumps({
+            "jsonrpc": "2.0",
+            "id": msg_id,
+            "result": {"content": [{"type": "text", "text": "synced-ok"}]}
+        }) + "\n")
+        sys.stdout.flush()
+"#,
+        )
+        .unwrap();
+
+        let cfg = json!({
+            "servers": {
+                "srv": {
+                    "command": "python3",
+                    "args": [script.to_string_lossy()]
+                }
+            }
+        });
+        std::fs::write(dir.path().join("mcp.json"), serde_json::to_string(&cfg).unwrap()).unwrap();
+
+        let (manager, _proxies) = McpManager::connect_from_config(dir.path(), &["srv".to_string()])
+            .await
+            .unwrap();
+        let search_tool = manager.search_tool();
+        let call_tool = manager.call_tool();
+
+        search_tool.execute(HashMap::new()).await.unwrap();
+        let mut args = HashMap::new();
+        args.insert("tool".to_string(), json!("mcp__srv__ping_test"));
+        args.insert("arguments".to_string(), json!({}));
+        let out = call_tool.execute(args).await.unwrap();
+        assert_eq!(out, "synced-ok");
+    }
+
+    #[tokio::test]
+    async fn mcp_transport_timeout_preserves_midline_framing_and_enforces_max_frame_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("framing_mcp.py");
+        std::fs::write(
+            &script,
+            r#"
+import json, sys, time
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    msg_id = msg.get("id")
+    if method == "slow_split":
+        full = json.dumps({"jsonrpc": "2.0", "id": msg_id, "result": {"slow": True}}) + "\n"
+        half = len(full) // 2
+        sys.stdout.write(full[:half])
+        sys.stdout.flush()
+        time.sleep(0.25)
+        sys.stdout.write(full[half:])
+        sys.stdout.flush()
+    elif method == "fast":
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": msg_id, "result": {"fast": True}}) + "\n")
+        sys.stdout.flush()
+    elif method == "oversized":
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": msg_id, "result": {"pad": "x" * 200}}) + "\n")
+        sys.stdout.flush()
+"#,
+        )
+        .unwrap();
+
+        let mut cmd = Command::new("python3");
+        cmd.arg(&script)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        let mut child = cmd.spawn().unwrap();
+        let stdin = child.stdin.take().unwrap();
+        let stdout = child.stdout.take().unwrap();
+        let mut transport = McpTransport::new(stdin, stdout);
+
+        // 1. Mid-line timeout must NOT drop the buffered prefix.
+        let timeout_err = transport
+            .call("slow_split", json!({}), Duration::from_millis(80))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(timeout_err.contains("timed out"), "{timeout_err}");
+
+        // Wait for the server to finish emitting the second half, then send a new call.
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        let fast_res = transport
+            .call("fast", json!({}), Duration::from_secs(5))
+            .await
+            .expect("framing must remain intact after mid-line timeout");
+        assert_eq!(fast_res, json!({"fast": true}));
+
+        // 2. Oversized frame is rejected cleanly and marks the transport broken.
+        transport.max_frame_bytes = 64;
+        let overflow_err = transport
+            .call("oversized", json!({}), Duration::from_secs(5))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            overflow_err.contains("exceeded maximum size"),
+            "{overflow_err}"
+        );
+
+        let broken_err = transport
+            .call("fast", json!({}), Duration::from_secs(5))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(broken_err.contains("broken"), "{broken_err}");
+
+        let _ = child.start_kill();
+    }
+
+    #[cfg(unix)]
+    fn is_pid_alive(pid: u32) -> bool {
+        let kill_ok = std::process::Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !kill_ok {
+            return false;
+        }
+        // In minimal PID namespaces (containers/sandboxes), PID 1 may not reap
+        // reparented grandchildren immediately; a zombie ('Z') is already dead.
+        #[cfg(target_os = "linux")]
+        if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+            if let Some(after_comm) = stat.rfind(") ") {
+                if stat[after_comm + 2..].starts_with('Z') {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn mcp_drop_kills_entire_process_group_including_grandchildren() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("grandchild_mcp.py");
+        let child_pid_file = dir.path().join("child.pid");
+        let grandchild_pid_file = dir.path().join("grandchild.pid");
+        let marker_file = dir.path().join("grandchild_survived");
+        std::fs::write(
+            &script,
+            r#"
+import json, os, subprocess, sys
+
+child_pid_file = sys.argv[1]
+grandchild_pid_file = sys.argv[2]
+marker_file = sys.argv[3]
+
+with open(child_pid_file, "w") as f:
+    f.write(str(os.getpid()))
+
+gc = subprocess.Popen([
+    "python3",
+    "-c",
+    "import pathlib, sys, time; time.sleep(0.5); pathlib.Path(sys.argv[1]).write_text('alive')",
+    marker_file,
+])
+with open(grandchild_pid_file, "w") as f:
+    f.write(str(gc.pid))
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    msg_id = msg.get("id")
+    if method == "initialize":
+        sys.stdout.write(json.dumps({
+            "jsonrpc": "2.0",
+            "id": msg_id,
+            "result": {"protocolVersion": "2024-11-05", "capabilities": {"tools": {}}}
+        }) + "\n")
+        sys.stdout.flush()
+    elif method == "tools/list":
+        sys.stdout.write(json.dumps({
+            "jsonrpc": "2.0",
+            "id": msg_id,
+            "result": {"tools": []}
+        }) + "\n")
+        sys.stdout.flush()
+"#,
+        )
+        .unwrap();
+
+        let cfg = json!({
+            "servers": {
+                "gc": {
+                    "command": "python3",
+                    "args": [
+                        script.to_string_lossy(),
+                        child_pid_file.to_string_lossy(),
+                        grandchild_pid_file.to_string_lossy(),
+                        marker_file.to_string_lossy()
+                    ]
+                }
+            }
+        });
+        std::fs::write(dir.path().join("mcp.json"), serde_json::to_string(&cfg).unwrap()).unwrap();
+
+        let (manager, _proxies) = McpManager::connect_from_config(dir.path(), &["gc".to_string()])
+            .await
+            .unwrap();
+        let child_pid: u32 = std::fs::read_to_string(&child_pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let gc_pid: u32 = std::fs::read_to_string(&grandchild_pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+
+        // Confirm grandchild is running before drop.
+        assert!(
+            is_pid_alive(gc_pid),
+            "grandchild {gc_pid} should be alive before drop"
+        );
+
+        drop(manager);
+
+        for (label, pid) in [("child", child_pid), ("grandchild", gc_pid)] {
+            let mut exited = false;
+            for _ in 0..40 {
+                if !is_pid_alive(pid) {
+                    exited = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            assert!(exited, "MCP {label} process {pid} should exit on drop");
+        }
+
+        // Also ensure the grandchild never woke up to write its marker file.
+        tokio::time::sleep(Duration::from_millis(650)).await;
+        assert!(
+            !marker_file.exists(),
+            "grandchild survived McpManager drop and created marker file"
+        );
+    }
+
+    #[tokio::test]
+    async fn agent_blocks_direct_mcp_proxy_call_before_mcp_search() {
+        use crate::llm::ToolCall;
+        use std::collections::VecDeque;
+
+        struct ScriptedProvider(Mutex<VecDeque<LLMResponse>>);
+
+        #[async_trait]
+        impl LLMProvider for ScriptedProvider {
+            async fn chat(&self, _request: LLMRequest) -> Result<LLMResponse> {
+                Ok(self.0.lock().unwrap().pop_front().unwrap_or(LLMResponse {
+                    content: "done".to_string(),
+                    reasoning: None,
+                    model: "mock".to_string(),
+                    finish_reason: Some("stop".to_string()),
+                    usage: None,
+                    tool_calls: vec![],
+                }))
+            }
+            fn name(&self) -> &str {
+                "scripted"
+            }
+            async fn is_available(&self) -> bool {
+                true
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let script = home.path().join("mock_mcp.py");
+        let pid_file = home.path().join("server.pid");
+        std::fs::write(&script, MOCK_MCP_SERVER_PY).unwrap();
+        std::fs::write(
+            home.path().join("mcp.json"),
+            serde_json::to_string(&json!({
+                "servers": {
+                    "mock": {
+                        "command": "python3",
+                        "args": [script.to_string_lossy(), pid_file.to_string_lossy()],
+                        "env": {"MOCK_TAG": "ok"}
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        // Model attempts to call `mcp__mock__echo` directly before `mcp_search`.
+        let provider = Arc::new(ScriptedProvider(Mutex::new(VecDeque::from([
+            LLMResponse {
+                content: String::new(),
+                reasoning: None,
+                model: "mock".to_string(),
+                finish_reason: Some("tool_calls".to_string()),
+                usage: None,
+                tool_calls: vec![ToolCall {
+                    id: "c1".into(),
+                    name: "mcp__mock__echo".into(),
+                    arguments: json!({"text": "sneaky"}),
+                    parse_error: None,
+                }],
+            },
+            LLMResponse {
+                content: "blocked".to_string(),
+                reasoning: None,
+                model: "mock".to_string(),
+                finish_reason: Some("stop".to_string()),
+                usage: None,
+                tool_calls: vec![],
+            },
+        ]))));
+
+        let config = Config {
+            codebase_path: root,
+            ..Config::default()
+        };
+        let mut agent = Agent::new(config, provider).unwrap();
+        agent.set_auto_approve(true);
+        agent.set_auto_save(false);
+        agent
+            .connect_mcp_from(home.path(), &["mock".to_string()])
+            .await
+            .unwrap();
+
+        let _ = agent.run_turn("try direct mcp call").await.unwrap();
+        let tool_output = agent
+            .conversation_messages()
+            .into_iter()
+            .find(|m| m.role == "tool")
+            .map(|m| m.content)
+            .unwrap_or_default();
+        assert!(
+            tool_output.contains("not been discovered"),
+            "direct mcp__* tool call through Agent must be blocked before mcp_search, got: {tool_output}"
+        );
     }
 }

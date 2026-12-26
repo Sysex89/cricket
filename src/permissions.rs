@@ -3,9 +3,16 @@
 use anyhow::{bail, Result};
 use log::warn;
 use serde_json::Value;
-use std::collections::HashMap;
-use std::io::ErrorKind;
+use std::collections::{HashMap, VecDeque};
+use std::ffi::OsString;
+use std::io::{ErrorKind, Read};
 use std::path::{Component, Path, PathBuf};
+
+/// Maximum size in bytes of a permissions JSON file loaded from disk (1 MiB).
+const MAX_PERMISSIONS_FILE_BYTES: u64 = 1024 * 1024;
+
+/// Maximum symlink expansions allowed when normalizing a path component-by-component.
+const MAX_SYMLINK_EXPANSIONS: usize = 40;
 
 /// Outcome of evaluating a tool call against the active [`PermissionPolicy`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -146,11 +153,72 @@ impl PermissionPolicy {
     }
 
     fn load_file(&mut self, path: &Path, load_allow: bool) {
-        let text = match std::fs::read_to_string(path) {
-            Ok(text) => text,
+        let meta = match std::fs::symlink_metadata(path) {
+            Ok(meta) => meta,
             Err(err) if err.kind() == ErrorKind::NotFound => return,
             Err(err) => {
-                warn!("Could not read permissions file {}: {}", path.display(), err);
+                warn!("Could not stat permissions file {}: {}", path.display(), err);
+                return;
+            }
+        };
+
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            warn!(
+                "Ignoring permissions file {}: must be a regular non-symlink file",
+                path.display()
+            );
+            return;
+        }
+        if meta.len() > MAX_PERMISSIONS_FILE_BYTES {
+            warn!(
+                "Ignoring permissions file {}: exceeds {} bytes",
+                path.display(),
+                MAX_PERMISSIONS_FILE_BYTES
+            );
+            return;
+        }
+
+        let file = match std::fs::File::open(path) {
+            Ok(file) => file,
+            Err(err) if err.kind() == ErrorKind::NotFound => return,
+            Err(err) => {
+                warn!("Could not open permissions file {}: {}", path.display(), err);
+                return;
+            }
+        };
+        if let Ok(opened_meta) = file.metadata() {
+            if !opened_meta.is_file() {
+                warn!(
+                    "Ignoring permissions file {}: must be a regular file",
+                    path.display()
+                );
+                return;
+            }
+        }
+        let mut buf = Vec::new();
+        if let Err(err) = file
+            .take(MAX_PERMISSIONS_FILE_BYTES + 1)
+            .read_to_end(&mut buf)
+        {
+            warn!("Could not read permissions file {}: {}", path.display(), err);
+            return;
+        }
+        if buf.len() as u64 > MAX_PERMISSIONS_FILE_BYTES {
+            warn!(
+                "Ignoring permissions file {}: exceeds {} bytes",
+                path.display(),
+                MAX_PERMISSIONS_FILE_BYTES
+            );
+            return;
+        }
+        let text = match String::from_utf8(buf) {
+            Ok(text) => text,
+            Err(err) => {
+                warn!(
+                    "Ignoring non-UTF-8 permissions file {}: {}",
+                    path.display(),
+                    err
+                );
                 return;
             }
         };
@@ -213,7 +281,8 @@ impl PermissionPolicy {
     ///
     /// For `mcp_call(tool=..., arguments=...)`, both `mcp_call(...)` rules and
     /// direct rules targeting the underlying `mcp__<server>__<tool>` name are
-    /// honored with strict deny-first precedence.
+    /// honored with strict deny-first precedence. Symmetrically, direct calls
+    /// to `mcp__*` proxy tools are also checked against `mcp_call(...)` rules.
     pub fn evaluate(
         &self,
         tool_name: &str,
@@ -242,6 +311,18 @@ impl PermissionPolicy {
                 };
             }
             return direct;
+        }
+        if tool_name.starts_with("mcp__") {
+            let direct = self.evaluate_single(tool_name, args, codebase_root);
+            let mut synthetic_args = HashMap::with_capacity(1);
+            synthetic_args.insert("tool".to_string(), Value::String(tool_name.to_string()));
+            let via_mcp_call = self.evaluate_single("mcp_call", &synthetic_args, codebase_root);
+            return match (direct, via_mcp_call) {
+                (Decision::Deny(rule), _) => Decision::Deny(rule),
+                (_, Decision::Deny(rule)) => Decision::Deny(rule),
+                (Decision::Allow, _) | (_, Decision::Allow) => Decision::Allow,
+                (Decision::Ask, Decision::Ask) => Decision::Ask,
+            };
         }
         self.evaluate_single(tool_name, args, codebase_root)
     }
@@ -376,37 +457,105 @@ pub fn primary_target(
             }
         }
         "git_commit" => args.get("message")?.as_str().map(str::to_string),
-        "mcp_call" => args.get("tool")?.as_str().map(str::to_string),
+        "mcp_call" => args
+            .get("tool")?
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
         _ => None,
     }
 }
 
-/// Resolve existing paths canonically and collapse `.` / `..` on missing targets
-/// (canonicalizing the longest existing ancestor when possible).
+#[derive(Debug, Clone)]
+enum PendingComp {
+    Prefix(OsString),
+    RootDir,
+    CurDir,
+    ParentDir,
+    Normal(OsString),
+}
+
+impl PendingComp {
+    fn from_component(comp: Component<'_>) -> Self {
+        match comp {
+            Component::Prefix(p) => Self::Prefix(p.as_os_str().to_os_string()),
+            Component::RootDir => Self::RootDir,
+            Component::CurDir => Self::CurDir,
+            Component::ParentDir => Self::ParentDir,
+            Component::Normal(s) => Self::Normal(s.to_os_string()),
+        }
+    }
+}
+
+/// Resolve paths component-by-component following symlinks (including
+/// intermediate symlinks followed by `..` and dangling terminal symlinks) with
+/// loop protection, matching OS kernel resolution for missing targets.
 pub(crate) fn canonical_or_normalized(path: &Path) -> PathBuf {
     if let Ok(canon) = std::fs::canonicalize(path) {
         return canon;
     }
-    let normalized = lexical_normalize(path);
-    if let Ok(canon) = std::fs::canonicalize(&normalized) {
-        return canon;
-    }
-    let mut prefix = normalized.as_path();
-    let mut tail = Vec::new();
-    while let Some(name) = prefix.file_name() {
-        tail.push(name.to_os_string());
-        let Some(parent) = prefix.parent() else {
-            break;
-        };
-        prefix = parent;
-        if let Ok(mut canon) = std::fs::canonicalize(prefix) {
-            for comp in tail.into_iter().rev() {
-                canon.push(comp);
+    let start = if path.is_absolute() {
+        path.to_path_buf()
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(path)
+    } else {
+        return lexical_normalize(path);
+    };
+
+    let mut queue: VecDeque<PendingComp> = start
+        .components()
+        .map(PendingComp::from_component)
+        .collect();
+    let mut resolved = PathBuf::new();
+    let mut symlinks_followed = 0usize;
+
+    while let Some(comp) = queue.pop_front() {
+        match comp {
+            PendingComp::Prefix(p) => resolved.push(p),
+            PendingComp::RootDir => resolved.push(Component::RootDir.as_os_str()),
+            PendingComp::CurDir => {}
+            PendingComp::ParentDir => {
+                if matches!(resolved.components().next_back(), Some(Component::Normal(_))) {
+                    resolved.pop();
+                } else if !resolved.is_absolute()
+                    && !matches!(
+                        resolved.components().next_back(),
+                        Some(Component::RootDir | Component::Prefix(_))
+                    )
+                {
+                    resolved.push(Component::ParentDir.as_os_str());
+                }
             }
-            return canon;
+            PendingComp::Normal(name) => {
+                resolved.push(&name);
+                if let Ok(meta) = std::fs::symlink_metadata(&resolved) {
+                    if meta.file_type().is_symlink() && symlinks_followed < MAX_SYMLINK_EXPANSIONS {
+                        if let Ok(target) = std::fs::read_link(&resolved) {
+                            symlinks_followed += 1;
+                            resolved.pop();
+                            if target.is_absolute() {
+                                resolved.clear();
+                            }
+                            let target_comps: Vec<PendingComp> = target
+                                .components()
+                                .map(PendingComp::from_component)
+                                .collect();
+                            for tc in target_comps.into_iter().rev() {
+                                queue.push_front(tc);
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
-    normalized
+
+    if resolved.as_os_str().is_empty() {
+        PathBuf::from(".")
+    } else {
+        resolved
+    }
 }
 
 fn lexical_normalize(path: &Path) -> PathBuf {
@@ -824,5 +973,159 @@ mod tests {
             degraded.evaluate("bash", &args_map(&[("command", json!("curl example.com"))]), &root),
             Decision::Deny("bash(curl*)".into())
         );
+    }
+
+    #[test]
+    fn mcp_call_trims_tool_name_and_blocks_direct_mcp_proxy_bypass() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+
+        let mut policy = PermissionPolicy::default();
+        policy.add_allow_rule("*").unwrap();
+        policy.add_deny_rule("mcp_call(mcp__srv__danger)").unwrap();
+
+        // Whitespace around tool name in mcp_call must still match the deny rule.
+        assert_eq!(
+            policy.evaluate(
+                "mcp_call",
+                &args_map(&[("tool", json!("  mcp__srv__danger \t"))]),
+                &root,
+            ),
+            Decision::Deny("mcp_call(mcp__srv__danger)".into())
+        );
+        assert_eq!(
+            primary_target("mcp_call", &args_map(&[("tool", json!("   "))]), &root),
+            None
+        );
+
+        // Direct proxy invocation `mcp__srv__danger` must also be caught by `mcp_call(...)` deny rule.
+        assert_eq!(
+            policy.evaluate("mcp__srv__danger", &args_map(&[]), &root),
+            Decision::Deny("mcp_call(mcp__srv__danger)".into())
+        );
+
+        // Unrelated MCP tool remains allowed by `*`.
+        assert_eq!(
+            policy.evaluate("mcp__srv__safe", &args_map(&[]), &root),
+            Decision::Allow
+        );
+
+        // `allow: ["mcp_call(mcp__srv__safe)"]` applies to direct `mcp__srv__safe` too,
+        // while direct `deny: ["mcp__srv__safe"]` still wins.
+        let mut allow_policy = PermissionPolicy::default();
+        allow_policy.add_allow_rule("mcp_call(mcp__srv__safe)").unwrap();
+        assert_eq!(
+            allow_policy.evaluate("mcp__srv__safe", &args_map(&[]), &root),
+            Decision::Allow
+        );
+        allow_policy.add_deny_rule("mcp__srv__safe").unwrap();
+        assert_eq!(
+            allow_policy.evaluate("mcp__srv__safe", &args_map(&[]), &root),
+            Decision::Deny("mcp__srv__safe".into())
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn canonical_or_normalized_resolves_intermediate_symlink_dotdot_and_dangling_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        std::fs::create_dir_all(root.join("safe")).unwrap();
+        std::fs::create_dir_all(root.join("secrets/sub")).unwrap();
+
+        // Intermediate symlink + `..` to a non-existent file inside `secrets/`.
+        symlink(root.join("secrets/sub"), root.join("safe/link")).unwrap();
+        let via_dotdot = canonical_or_normalized(&root.join("safe/link/../new.txt"));
+        assert_eq!(via_dotdot, root.join("secrets/new.txt"));
+
+        // Dangling terminal symlink pointing to a non-existent file inside `secrets/`.
+        symlink("../secrets/dangling_new.txt", root.join("safe/dangling")).unwrap();
+        let via_dangling = canonical_or_normalized(&root.join("safe/dangling"));
+        assert_eq!(via_dangling, root.join("secrets/dangling_new.txt"));
+
+        // Policy deny rule on `secrets/**` must catch both write targets.
+        let mut policy = PermissionPolicy::default();
+        policy.add_allow_rule("write_file(safe/**)").unwrap();
+        policy.add_deny_rule("write_file(secrets/**)").unwrap();
+
+        assert_eq!(
+            policy.evaluate(
+                "write_file",
+                &args_map(&[("path", json!("safe/link/../new.txt"))]),
+                &root,
+            ),
+            Decision::Deny("write_file(secrets/**)".into())
+        );
+        assert_eq!(
+            policy.evaluate(
+                "write_file",
+                &args_map(&[("path", json!("safe/dangling"))]),
+                &root,
+            ),
+            Decision::Deny("write_file(secrets/**)".into())
+        );
+
+        // Symlink loop must terminate safely without hanging or panicking.
+        symlink("loop_b", root.join("loop_a")).unwrap();
+        symlink("loop_a", root.join("loop_b")).unwrap();
+        let _ = canonical_or_normalized(&root.join("loop_a"));
+    }
+
+    #[test]
+    fn load_file_rejects_symlinks_non_regular_files_and_oversized_files() {
+        let home = tempfile::tempdir().unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(repo.path()).unwrap();
+        std::fs::create_dir_all(root.join(".cricket")).unwrap();
+
+        // Directory at permissions.json path is ignored cleanly.
+        std::fs::create_dir_all(home.path().join("permissions.json")).unwrap();
+        let policy = PermissionPolicy::load_from_disk(home.path(), &root);
+        assert_eq!(
+            policy.evaluate("bash", &args_map(&[("command", json!("ls"))]), &root),
+            Decision::Ask
+        );
+        std::fs::remove_dir_all(home.path().join("permissions.json")).unwrap();
+
+        // Oversized (> 1 MiB) permissions.json is ignored cleanly.
+        let huge_padding = " ".repeat((MAX_PERMISSIONS_FILE_BYTES as usize) + 64);
+        std::fs::write(
+            home.path().join("permissions.json"),
+            format!(r#"{{"allow": ["bash"]{huge_padding}}}"#),
+        )
+        .unwrap();
+        let oversized = PermissionPolicy::load_from_disk(home.path(), &root);
+        assert_eq!(
+            oversized.evaluate("bash", &args_map(&[("command", json!("ls"))]), &root),
+            Decision::Ask
+        );
+        std::fs::remove_file(home.path().join("permissions.json")).unwrap();
+
+        // Symlinked permissions.json (e.g. pointing to /dev/zero or another file) is ignored.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let real_rules = repo.path().join("real_rules.json");
+            std::fs::write(&real_rules, r#"{"deny": ["bash"]}"#).unwrap();
+            symlink(&real_rules, root.join(".cricket/permissions.json")).unwrap();
+            let sym_policy = PermissionPolicy::load_from_disk(home.path(), &root);
+            assert_eq!(
+                sym_policy.evaluate("bash", &args_map(&[("command", json!("ls"))]), &root),
+                Decision::Ask
+            );
+            std::fs::remove_file(root.join(".cricket/permissions.json")).unwrap();
+
+            // Symlink to /dev/zero must not hang or OOM.
+            if Path::new("/dev/zero").exists() {
+                symlink("/dev/zero", root.join(".cricket/permissions.json")).unwrap();
+                let zero_policy = PermissionPolicy::load_from_disk(home.path(), &root);
+                assert_eq!(
+                    zero_policy.evaluate("bash", &args_map(&[("command", json!("ls"))]), &root),
+                    Decision::Ask
+                );
+            }
+        }
     }
 }

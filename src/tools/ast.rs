@@ -480,12 +480,49 @@ fn node_text<'a>(node: Node, source: &'a str) -> &'a str {
     source.get(node.start_byte()..node.end_byte()).unwrap_or("")
 }
 
-fn build_qualified(lang: Language, scope: &[String], name: &str) -> String {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ScopeKind {
+    Type,
+    Namespace,
+}
+
+#[derive(Clone, Debug)]
+struct ScopeEntry {
+    name: String,
+    kind: ScopeKind,
+}
+
+impl ScopeEntry {
+    fn type_scope(name: String) -> Self {
+        Self {
+            name,
+            kind: ScopeKind::Type,
+        }
+    }
+
+    fn namespace(name: String) -> Self {
+        Self {
+            name,
+            kind: ScopeKind::Namespace,
+        }
+    }
+
+    fn is_type(&self) -> bool {
+        self.kind == ScopeKind::Type
+    }
+}
+
+fn build_qualified(lang: Language, scope: &[ScopeEntry], name: &str) -> String {
     if scope.is_empty() {
         name.to_string()
     } else {
         let sep = lang.scope_separator();
-        format!("{}{}{}", scope.join(sep), sep, name)
+        let prefix = scope
+            .iter()
+            .map(|entry| entry.name.as_str())
+            .collect::<Vec<_>>()
+            .join(sep);
+        format!("{}{}{}", prefix, sep, name)
     }
 }
 
@@ -534,7 +571,7 @@ fn extract_ts_symbols(
     lang: Language,
     node: Node,
     source: &str,
-    scope: &mut Vec<String>,
+    scope: &mut Vec<ScopeEntry>,
     out: &mut Vec<Symbol>,
 ) {
     match lang {
@@ -587,7 +624,7 @@ fn rust_outer_start_line(node: Node) -> usize {
     start_line
 }
 
-fn visit_rust(node: Node, source: &str, scope: &mut Vec<String>, out: &mut Vec<Symbol>) {
+fn visit_rust(node: Node, source: &str, scope: &mut Vec<ScopeEntry>, out: &mut Vec<Symbol>) {
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
         match child.kind() {
@@ -599,10 +636,10 @@ fn visit_rust(node: Node, source: &str, scope: &mut Vec<String>, out: &mut Vec<S
                         .map(|b| b.start_byte())
                         .unwrap_or_else(|| child.end_byte());
                     let sig = slice_before(source, child.start_byte(), body_start);
-                    let kind = if scope.is_empty() {
-                        SymbolKind::Function
-                    } else {
+                    let kind = if scope.last().is_some_and(ScopeEntry::is_type) {
                         SymbolKind::Method
+                    } else {
+                        SymbolKind::Function
                     };
                     out.push(Symbol {
                         qualified_name: build_qualified(Language::Rust, scope, &name),
@@ -660,7 +697,7 @@ fn visit_rust(node: Node, source: &str, scope: &mut Vec<String>, out: &mut Vec<S
                         name_span: Some((name_node.start_byte(), name_node.end_byte())),
                     });
                     if let Some(body_node) = body {
-                        scope.push(name);
+                        scope.push(ScopeEntry::type_scope(name));
                         visit_rust(body_node, source, scope, out);
                         scope.pop();
                     }
@@ -686,7 +723,7 @@ fn visit_rust(node: Node, source: &str, scope: &mut Vec<String>, out: &mut Vec<S
                     name_span: None,
                 });
                 if let Some(body_node) = body {
-                    scope.push(type_name);
+                    scope.push(ScopeEntry::type_scope(type_name));
                     visit_rust(body_node, source, scope, out);
                     scope.pop();
                 }
@@ -709,7 +746,7 @@ fn visit_rust(node: Node, source: &str, scope: &mut Vec<String>, out: &mut Vec<S
                         name_span: Some((name_node.start_byte(), name_node.end_byte())),
                     });
                     if let Some(body_node) = body {
-                        scope.push(name);
+                        scope.push(ScopeEntry::namespace(name));
                         visit_rust(body_node, source, scope, out);
                         scope.pop();
                     }
@@ -783,7 +820,7 @@ fn visit_rust(node: Node, source: &str, scope: &mut Vec<String>, out: &mut Vec<S
 // Python
 // ---------------------------------------------------------------------------
 
-fn visit_python(node: Node, source: &str, scope: &mut Vec<String>, out: &mut Vec<Symbol>) {
+fn visit_python(node: Node, source: &str, scope: &mut Vec<ScopeEntry>, out: &mut Vec<Symbol>) {
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
         let (target, outer_start_line) = if child.kind() == "decorated_definition" {
@@ -814,7 +851,7 @@ fn visit_python(node: Node, source: &str, scope: &mut Vec<String>, out: &mut Vec
                         name_span: Some((name_node.start_byte(), name_node.end_byte())),
                     });
                     if let Some(body_node) = body {
-                        scope.push(name);
+                        scope.push(ScopeEntry::type_scope(name));
                         visit_python(body_node, source, scope, out);
                         scope.pop();
                     }
@@ -828,10 +865,10 @@ fn visit_python(node: Node, source: &str, scope: &mut Vec<String>, out: &mut Vec
                         .map(|b| b.start_byte())
                         .unwrap_or_else(|| target.end_byte());
                     let sig = slice_before(source, target.start_byte(), body_start);
-                    let kind = if scope.is_empty() {
-                        SymbolKind::Function
-                    } else {
+                    let kind = if scope.last().is_some_and(ScopeEntry::is_type) {
                         SymbolKind::Method
+                    } else {
+                        SymbolKind::Function
                     };
                     out.push(Symbol {
                         qualified_name: build_qualified(Language::Python, scope, &name),
@@ -862,7 +899,7 @@ fn visit_jsts(
     lang: Language,
     node: Node,
     source: &str,
-    scope: &mut Vec<String>,
+    scope: &mut Vec<ScopeEntry>,
     out: &mut Vec<Symbol>,
     export_start_byte: Option<usize>,
     export_start_line: Option<usize>,
@@ -916,7 +953,7 @@ fn handle_jsts_decl(
     lang: Language,
     node: Node,
     source: &str,
-    scope: &mut Vec<String>,
+    scope: &mut Vec<ScopeEntry>,
     out: &mut Vec<Symbol>,
     prefix_start_byte: Option<usize>,
     prefix_start_line: Option<usize>,
@@ -965,7 +1002,7 @@ fn handle_jsts_decl(
                     name_span: Some((name_node.start_byte(), name_node.end_byte())),
                 });
                 if let Some(body_node) = body {
-                    scope.push(name);
+                    scope.push(ScopeEntry::type_scope(name));
                     visit_jsts_class_body(lang, body_node, source, scope, out);
                     scope.pop();
                 }
@@ -1048,7 +1085,7 @@ fn handle_jsts_decl(
                     name_span: Some((name_node.start_byte(), name_node.end_byte())),
                 });
                 if let Some(body_node) = body {
-                    scope.push(name);
+                    scope.push(ScopeEntry::namespace(name));
                     visit_jsts(lang, body_node, source, scope, out, None, None);
                     scope.pop();
                 }
@@ -1109,7 +1146,7 @@ fn visit_jsts_class_body(
     lang: Language,
     body: Node,
     source: &str,
-    scope: &mut Vec<String>,
+    scope: &mut Vec<ScopeEntry>,
     out: &mut Vec<Symbol>,
 ) {
     let mut cursor = body.walk();
@@ -1200,7 +1237,7 @@ fn go_unwrap_type(node: Node, source: &str) -> String {
     }
 }
 
-fn visit_go(node: Node, source: &str, scope: &mut Vec<String>, out: &mut Vec<Symbol>) {
+fn visit_go(node: Node, source: &str, scope: &mut Vec<ScopeEntry>, out: &mut Vec<Symbol>) {
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
         match child.kind() {
@@ -1359,7 +1396,7 @@ fn visit_c_cpp(
     lang: Language,
     node: Node,
     source: &str,
-    scope: &mut Vec<String>,
+    scope: &mut Vec<ScopeEntry>,
     out: &mut Vec<Symbol>,
     template_start_byte: Option<usize>,
     template_start_line: Option<usize>,
@@ -1382,7 +1419,7 @@ fn handle_c_cpp_node(
     lang: Language,
     child: Node,
     source: &str,
-    scope: &mut Vec<String>,
+    scope: &mut Vec<ScopeEntry>,
     out: &mut Vec<Symbol>,
     template_start_byte: Option<usize>,
     template_start_line: Option<usize>,
@@ -1433,7 +1470,7 @@ fn handle_c_cpp_node(
                 name_span: name_node.map(|n| (n.start_byte(), n.end_byte())),
             });
             if let Some(body_node) = body {
-                scope.push(name);
+                scope.push(ScopeEntry::namespace(name));
                 visit_c_cpp(lang, body_node, source, scope, out, None, None);
                 scope.pop();
             }
@@ -1446,12 +1483,14 @@ fn handle_c_cpp_node(
                         .map(|b| b.start_byte())
                         .unwrap_or_else(|| child.end_byte());
                     let sig = slice_before(source, sig_start, body_start);
+                    let in_type_scope = scope.last().is_some_and(ScopeEntry::is_type);
+                    let has_qual_override = qual_override.is_some();
                     let qualified_name =
                         qual_override.unwrap_or_else(|| build_qualified(lang, scope, &short));
-                    let kind = if scope.is_empty() && !qualified_name.contains("::") {
-                        SymbolKind::Function
-                    } else {
+                    let kind = if in_type_scope || has_qual_override {
                         SymbolKind::Method
+                    } else {
+                        SymbolKind::Function
                     };
                     out.push(Symbol {
                         qualified_name,
@@ -1497,7 +1536,7 @@ fn handle_c_cpp_node(
                 child.kind(),
                 "struct_specifier" | "class_specifier" | "union_specifier"
             ) {
-                scope.push(name);
+                scope.push(ScopeEntry::type_scope(name));
                 visit_c_cpp(lang, body, source, scope, out, None, None);
                 scope.pop();
             }
@@ -1591,7 +1630,10 @@ fn extract_gdscript_symbols(content: &str) -> Vec<Symbol> {
         }
 
         let depth = class_stack.len();
-        let scope: Vec<String> = class_stack.iter().map(|(_, c)| c.clone()).collect();
+        let scope: Vec<ScopeEntry> = class_stack
+            .iter()
+            .map(|(_, c)| ScopeEntry::type_scope(c.clone()))
+            .collect();
         let qualified_name = build_qualified(Language::GdScript, &scope, &name);
 
         let kind = match kw {
@@ -2126,6 +2168,69 @@ pub fn valid_after() -> i32 { 2 }
         let broken_names: Vec<&str> = broken_parsed.symbols.iter().map(|s| s.name.as_str()).collect();
         assert!(broken_names.contains(&"valid_before"), "got: {broken_names:?}");
         assert!(broken_names.contains(&"valid_after"), "got: {broken_names:?}");
+    }
+
+    #[test]
+    fn namespace_and_mod_free_functions_are_functions_while_type_members_are_methods() {
+        let rs_src = r#"
+mod sub {
+    pub fn helper() -> i32 { 1 }
+
+    pub struct Widget;
+    impl Widget {
+        pub fn render(&self) {}
+    }
+
+    pub trait Draw {
+        fn paint(&self);
+    }
+}
+"#;
+        let rs_parsed = ParsedFile::parse(Language::Rust, rs_src);
+        let rs_kinds: Vec<(&str, SymbolKind)> = rs_parsed
+            .symbols
+            .iter()
+            .map(|s| (s.qualified_name.as_str(), s.kind))
+            .collect();
+        assert_eq!(
+            rs_kinds,
+            vec![
+                ("sub", SymbolKind::Module),
+                ("sub::helper", SymbolKind::Function),
+                ("sub::Widget", SymbolKind::Struct),
+                ("sub::Widget", SymbolKind::Impl),
+                ("sub::Widget::render", SymbolKind::Method),
+                ("sub::Draw", SymbolKind::Trait),
+                ("sub::Draw::paint", SymbolKind::Method),
+            ]
+        );
+
+        let cpp_src = r#"
+namespace app {
+void helper() {}
+class Engine {
+public:
+    void tick(int dt) {}
+};
+}
+void Engine::stop() {}
+"#;
+        let cpp_parsed = ParsedFile::parse(Language::Cpp, cpp_src);
+        let cpp_kinds: Vec<(&str, SymbolKind)> = cpp_parsed
+            .symbols
+            .iter()
+            .map(|s| (s.qualified_name.as_str(), s.kind))
+            .collect();
+        assert_eq!(
+            cpp_kinds,
+            vec![
+                ("app", SymbolKind::Namespace),
+                ("app::helper", SymbolKind::Function),
+                ("app::Engine", SymbolKind::Class),
+                ("app::Engine::tick", SymbolKind::Method),
+                ("Engine::stop", SymbolKind::Method),
+            ]
+        );
     }
 
     #[test]

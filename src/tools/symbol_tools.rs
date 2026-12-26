@@ -3,7 +3,7 @@ use async_trait::async_trait;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use super::ast::{
     display_source_path, resolve_source_targets, ParsedFile, Reference, Symbol, SymbolKind,
@@ -21,8 +21,18 @@ const MAX_SUGGESTIONS: usize = 5;
 /// Read-only AST navigation tool for jumping directly to symbol definitions
 /// (with `LINE:HASH|content` anchors compatible with `edit_file`) or finding
 /// AST identifier references (excluding comments and string literals).
-#[derive(Debug, Clone)]
-pub struct FindSymbolTool;
+#[derive(Debug, Clone, Default)]
+pub struct FindSymbolTool {
+    codebase_root: Option<PathBuf>,
+}
+
+impl FindSymbolTool {
+    pub fn with_root(codebase_root: PathBuf) -> Self {
+        Self {
+            codebase_root: Some(codebase_root),
+        }
+    }
+}
 
 #[async_trait]
 impl Tool for FindSymbolTool {
@@ -95,7 +105,7 @@ impl Tool for FindSymbolTool {
             }
         };
 
-        find_symbol(name, mode, path, max_results)
+        find_symbol_in(name, mode, path, max_results, self.codebase_root.as_deref())
     }
 }
 
@@ -127,7 +137,7 @@ fn format_anchored_body(
     content: &str,
     start_line: usize,
     end_line: usize,
-    display_path: &str,
+    read_path: &str,
 ) -> String {
     let lines: Vec<&str> = content.lines().collect();
     let total = lines.len();
@@ -147,21 +157,59 @@ fn format_anchored_body(
         let omitted = end_idx - shown_end;
         out.push_str(&format!(
             "... ({} more lines omitted; use read_file(path='{}', offset={}, limit={}) to read the rest)\n",
-            omitted, display_path, shown_end, omitted
+            omitted, read_path, shown_end, omitted
         ));
     }
     out
 }
 
+fn normalize_slash_path(path: &Path) -> String {
+    let mut s = path.to_string_lossy().replace('\\', "/");
+    while let Some(stripped) = s.strip_prefix("./") {
+        s = stripped.to_string();
+    }
+    s
+}
+
+/// Produce a caller-usable path (normalized with `/`) suitable for passing back
+/// to `read_file(path='...')`. Prefers a path relative to `codebase_root` when
+/// available, otherwise returns the normalized path to the matched file.
+fn read_hint_path(file_path: &Path, codebase_root: Option<&Path>) -> String {
+    if let Some(root) = codebase_root {
+        if let Ok(rel) = file_path.strip_prefix(root) {
+            return normalize_slash_path(rel);
+        }
+        if let Ok(canon_root) = fs::canonicalize(root) {
+            if let Ok(rel) = file_path.strip_prefix(&canon_root) {
+                return normalize_slash_path(rel);
+            }
+        }
+    }
+    normalize_slash_path(file_path)
+}
+
 /// Look up symbol definitions or AST identifier references under `path`.
+#[cfg(test)]
 pub fn find_symbol(name: &str, mode: &str, path: &str, max_results: usize) -> Result<String> {
+    find_symbol_in(name, mode, path, max_results, None)
+}
+
+fn find_symbol_in(
+    name: &str,
+    mode: &str,
+    path: &str,
+    max_results: usize,
+    codebase_root: Option<&Path>,
+) -> Result<String> {
     let query = name.trim();
     if query.is_empty() {
         anyhow::bail!("Parameter 'name' cannot be empty");
     }
 
     match mode {
-        "definition" | "definitions" | "def" => find_definitions(query, path, max_results),
+        "definition" | "definitions" | "def" => {
+            find_definitions(query, path, max_results, codebase_root)
+        }
         "references" | "reference" | "refs" | "ref" => find_references(query, path, max_results),
         other => anyhow::bail!(
             "Invalid mode '{}': expected 'definition' or 'references'",
@@ -172,11 +220,17 @@ pub fn find_symbol(name: &str, mode: &str, path: &str, max_results: usize) -> Re
 
 struct DefMatch {
     display_path: String,
+    read_path: String,
     symbol: Symbol,
     content: String,
 }
 
-fn find_definitions(query: &str, path: &str, max_results: usize) -> Result<String> {
+fn find_definitions(
+    query: &str,
+    path: &str,
+    max_results: usize,
+    codebase_root: Option<&Path>,
+) -> Result<String> {
     let target = Path::new(path);
     let targets = resolve_source_targets(path)?;
 
@@ -215,18 +269,21 @@ fn find_definitions(query: &str, path: &str, max_results: usize) -> Result<Strin
 
         let parsed = ParsedFile::parse(*lang, &content);
         let display = display_source_path(target, file_path, targets.is_single_file);
+        let read_path = read_hint_path(file_path, codebase_root);
 
         for sym in parsed.symbols {
             if symbol_matches_query(&sym, query, query_is_qualified) {
                 if sym.kind == SymbolKind::Impl {
                     impl_fallback.push(DefMatch {
                         display_path: display.clone(),
+                        read_path: read_path.clone(),
                         symbol: sym,
                         content: content.clone(),
                     });
                 } else {
                     primary_matches.push(DefMatch {
                         display_path: display.clone(),
+                        read_path: read_path.clone(),
                         symbol: sym,
                         content: content.clone(),
                     });
@@ -289,7 +346,7 @@ fn find_definitions(query: &str, path: &str, max_results: usize) -> Result<Strin
             m.symbol.kind.label(),
             m.symbol.qualified_name
         ));
-        output.push_str(&format_anchored_body(&m.content, start, end, &m.display_path));
+        output.push_str(&format_anchored_body(&m.content, start, end, &m.read_path));
     }
 
     if shown > inline_count {
@@ -584,5 +641,60 @@ fn boot(e: &Engine) {
         assert!(out.contains("(5 matches)"), "got:\n{out}");
         assert!(out.contains("Additional definitions"), "got:\n{out}");
         assert!(out.contains("... (1 more match omitted; max_results=4)"), "got:\n{out}");
+    }
+
+    #[test]
+    fn truncated_body_read_file_hint_uses_caller_usable_path_for_subdir_and_single_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("src/tools")).unwrap();
+
+        let mut body = String::from("pub fn big_func() -> usize {\n    let mut x = 0;\n");
+        for i in 0..150 {
+            body.push_str(&format!("    x += {};\n", i));
+        }
+        body.push_str("    x\n}\n");
+
+        let file = root.join("src/tools/big.rs");
+        fs::write(&file, &body).unwrap();
+
+        // With codebase_root (as Agent invokes FindSymbolTool after resolving path),
+        // both subdirectory and single-file queries emit workspace-relative paths.
+        let sub_out = find_symbol_in(
+            "big_func",
+            "definition",
+            &root.join("src/tools").to_string_lossy(),
+            20,
+            Some(root),
+        )
+        .unwrap();
+        assert!(
+            sub_out.contains("use read_file(path='src/tools/big.rs', offset=120,"),
+            "expected workspace-relative subdir read_file hint, got:\n{sub_out}"
+        );
+
+        let file_out = find_symbol_in(
+            "big_func",
+            "definition",
+            &file.to_string_lossy(),
+            20,
+            Some(root),
+        )
+        .unwrap();
+        assert!(
+            file_out.contains("use read_file(path='src/tools/big.rs', offset=120,"),
+            "expected workspace-relative single-file read_file hint, got:\n{file_out}"
+        );
+
+        // Without codebase_root, the hint still contains the full usable path
+        // (not the stripped basename `big.rs`).
+        let direct_out =
+            find_symbol("big_func", "definition", &root.join("src/tools").to_string_lossy(), 20)
+                .unwrap();
+        let expected_full = file.to_string_lossy().replace('\\', "/");
+        assert!(
+            direct_out.contains(&format!("use read_file(path='{expected_full}', offset=120,")),
+            "expected usable full path hint, got:\n{direct_out}"
+        );
     }
 }

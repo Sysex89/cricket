@@ -1582,10 +1582,58 @@ fn messages_to_ollama_json(messages: &[Message]) -> Vec<Value> {
         .collect()
 }
 
+/// Returns true if a JSON Schema object node is open-ended (allows arbitrary
+/// keys), such as `{"type": "object"}` without `"properties"` or an object
+/// with explicit `"additionalProperties": true` or a subschema.
+fn is_open_ended_object(map: &serde_json::Map<String, Value>) -> bool {
+    let is_object = map.get("type").is_some_and(|t| match t {
+        Value::String(s) => s == "object",
+        Value::Array(arr) => arr.iter().any(|v| v.as_str() == Some("object")),
+        _ => false,
+    }) || map.contains_key("properties");
+
+    if !is_object {
+        return false;
+    }
+
+    match map.get("additionalProperties") {
+        Some(Value::Bool(false)) => false,
+        Some(Value::Bool(true)) | Some(Value::Object(_)) => true,
+        _ => !map.contains_key("properties"),
+    }
+}
+
+/// Returns true if `schema` contains any open-ended object node (recursively).
+fn schema_has_open_ended_object(schema: &Value) -> bool {
+    match schema {
+        Value::Object(map) => {
+            if is_open_ended_object(map) {
+                return true;
+            }
+            if let Some(Value::Object(props)) = map.get("properties") {
+                if props.values().any(schema_has_open_ended_object) {
+                    return true;
+                }
+            }
+            for key in ["items", "anyOf", "oneOf", "allOf", "additionalProperties"] {
+                if let Some(sub) = map.get(key) {
+                    if schema_has_open_ended_object(sub) {
+                        return true;
+                    }
+                }
+            }
+            false
+        }
+        Value::Array(items) => items.iter().any(schema_has_open_ended_object),
+        _ => false,
+    }
+}
+
 /// Convert a JSON Schema to OpenAI-style strict mode recursively:
-/// sets `additionalProperties: false` on object schemas, ensures every
+/// sets `additionalProperties: false` on closed object schemas, ensures every
 /// property key appears in `required`, and wraps previously-optional
-/// properties' `type` to include `"null"`.
+/// properties' `type` to include `"null"`. Open-ended object schemas are left
+/// without `additionalProperties: false` so arbitrary keys remain valid.
 fn strictify_schema(schema: &Value) -> Value {
     match schema {
         Value::Object(map) => {
@@ -1594,6 +1642,7 @@ fn strictify_schema(schema: &Value) -> Value {
                 Value::Array(arr) => arr.iter().any(|v| v.as_str() == Some("object")),
                 _ => false,
             }) || map.contains_key("properties");
+            let open_ended = is_open_ended_object(map);
 
             let orig_required: std::collections::HashSet<&str> = map
                 .get("required")
@@ -1624,7 +1673,7 @@ fn strictify_schema(schema: &Value) -> Value {
                 out.insert(key.clone(), transformed);
             }
 
-            if is_object {
+            if is_object && !open_ended {
                 out.insert("additionalProperties".to_string(), Value::Bool(false));
                 if let Some(Value::Object(props)) = out.get("properties") {
                     let mut req: Vec<String> = props.keys().cloned().collect();
@@ -1667,21 +1716,25 @@ fn make_schema_nullable(schema: &mut Value) {
 }
 
 /// Serialize tool specs into the OpenAI/Mistral `tools` array.
+/// Tools whose schema contains an open-ended object (such as `mcp_call`'s
+/// arbitrary `arguments` map) skip `"strict": true` so providers do not reject
+/// the schema or forbid arbitrary keys.
 fn tools_to_openai_json(tools: &[ToolSpec], strict: bool) -> Value {
     Value::Array(
         tools
             .iter()
             .map(|t| {
+                let use_strict = strict && !schema_has_open_ended_object(&t.parameters);
                 let mut function = json!({
                     "name": t.name,
                     "description": t.description,
-                    "parameters": if strict {
+                    "parameters": if use_strict {
                         strictify_schema(&t.parameters)
                     } else {
                         t.parameters.clone()
                     },
                 });
-                if strict {
+                if use_strict {
                     function["strict"] = Value::Bool(true);
                 }
                 json!({
@@ -1815,11 +1868,16 @@ const MAX_TOOL_CALL_INDEX: usize = 256;
 /// Merge OpenAI-style streamed `tool_calls` deltas into the accumulator,
 /// indexed by the delta's `index` field when present.
 fn accumulate_tool_call_deltas(deltas: &[Value], accum: &mut Vec<ToolAccum>) {
-    for d in deltas {
+    for (delta_pos, d) in deltas.iter().enumerate() {
         let delta_id = d
             .get("id")
             .and_then(|v| v.as_str())
             .filter(|id| !id.is_empty());
+        let delta_name = d
+            .get("function")
+            .and_then(|f| f.get("name"))
+            .and_then(|v| v.as_str())
+            .filter(|n| !n.is_empty());
 
         let idx = match d.get("index").and_then(|v| v.as_u64()) {
             Some(raw_idx) => {
@@ -1834,14 +1892,30 @@ fn accumulate_tool_call_deltas(deltas: &[Value], accum: &mut Vec<ToolAccum>) {
                 idx
             }
             None => {
-                let starts_new = delta_id
-                    .and_then(|id| {
-                        accum
-                            .last()
-                            .and_then(|slot| slot.id.as_deref())
-                            .map(|last_id| last_id != id)
-                    })
-                    .unwrap_or(false);
+                let starts_new = match accum.last() {
+                    None => false,
+                    Some(last) => match delta_id {
+                        Some(id) => match last.id.as_deref() {
+                            Some(last_id) => last_id != id,
+                            None => last.name.is_some() || !last.arguments.is_empty(),
+                        },
+                        None => match (delta_name, last.name.as_deref()) {
+                            (Some(name), Some(last_name)) => {
+                                let delta_has_obj_args = d
+                                    .get("function")
+                                    .and_then(|f| f.get("arguments"))
+                                    .is_some_and(Value::is_object);
+                                let last_args_complete = !last.arguments.trim().is_empty()
+                                    && serde_json::from_str::<Value>(last.arguments.trim()).is_ok();
+                                delta_pos > 0
+                                    || name != last_name
+                                    || last_args_complete
+                                    || delta_has_obj_args
+                            }
+                            _ => false,
+                        },
+                    },
+                };
                 if starts_new {
                     if accum.len() >= MAX_TOOL_CALL_INDEX {
                         warn!(
@@ -1863,13 +1937,13 @@ fn accumulate_tool_call_deltas(deltas: &[Value], accum: &mut Vec<ToolAccum>) {
             slot.id = Some(id.to_string());
         }
         if let Some(f) = d.get("function") {
-            if let Some(n) = f.get("name").and_then(|v| v.as_str()) {
-                if !n.is_empty() {
-                    slot.name = Some(n.to_string());
-                }
+            if let Some(n) = delta_name {
+                slot.name = Some(n.to_string());
             }
-            if let Some(a) = f.get("arguments").and_then(|v| v.as_str()) {
-                slot.arguments.push_str(a);
+            match f.get("arguments") {
+                Some(Value::String(a)) => slot.arguments.push_str(a),
+                Some(obj @ Value::Object(_)) => slot.arguments.push_str(&obj.to_string()),
+                _ => {}
             }
         }
     }
@@ -1961,6 +2035,43 @@ fn is_potential_fallback_prefix(trimmed: &str) -> bool {
         || trimmed == "``"
 }
 
+/// Extract an in-stream JSON error payload (`{"error": ...}`), handling both
+/// error objects (`{"message": ..., "code": ...}`) and string errors while
+/// ignoring `"error": null`.
+fn extract_stream_error(json: &Value) -> Option<String> {
+    let err = json.get("error")?;
+    match err {
+        Value::Null => None,
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        }
+        Value::Object(map) => {
+            let msg = map
+                .get("message")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let code = map.get("code").and_then(|c| match c {
+                Value::String(s) if !s.trim().is_empty() => Some(s.trim().to_string()),
+                Value::Number(n) => Some(n.to_string()),
+                _ => None,
+            });
+            match (msg, code) {
+                (Some(m), Some(c)) => Some(format!("{} (code: {})", m, c)),
+                (Some(m), None) => Some(m.to_string()),
+                (None, Some(c)) => Some(format!("code: {}", c)),
+                (None, None) => Some(err.to_string()),
+            }
+        }
+        other => Some(other.to_string()),
+    }
+}
+
 /// Stateful line-buffered decoder for OpenAI/Mistral SSE streams.
 ///
 /// Buffers raw bytes until `\n` (which never appears inside a multi-byte UTF-8
@@ -1975,24 +2086,26 @@ struct OpenAiSseDecoder {
     model: Option<String>,
     finish_reason: Option<String>,
     usage: Option<Usage>,
+    pending_timings_cache_n: Option<usize>,
     tool_accum: Vec<ToolAccum>,
 }
 
 impl OpenAiSseDecoder {
-    fn push_chunk(&mut self, chunk: &[u8], sink: &mut (dyn TokenSink + Send)) {
+    fn push_chunk(&mut self, chunk: &[u8], sink: &mut (dyn TokenSink + Send)) -> Result<()> {
         self.buffer.extend_from_slice(chunk);
         while let Some(nl) = self.buffer.iter().position(|&b| b == b'\n') {
             let line_bytes: Vec<u8> = self.buffer.drain(..=nl).collect();
             let line = String::from_utf8_lossy(&line_bytes);
-            self.process_line(&line, sink);
+            self.process_line(&line, sink)?;
         }
+        Ok(())
     }
 
-    fn finish(mut self, sink: &mut (dyn TokenSink + Send)) -> LLMResponse {
+    fn finish(mut self, sink: &mut (dyn TokenSink + Send)) -> Result<LLMResponse> {
         if !self.buffer.is_empty() {
             let line_bytes = std::mem::take(&mut self.buffer);
             let line = String::from_utf8_lossy(&line_bytes);
-            self.process_line(&line, sink);
+            self.process_line(&line, sink)?;
         }
 
         let mut tool_calls = finalize_tool_accum(self.tool_accum);
@@ -2005,36 +2118,76 @@ impl OpenAiSseDecoder {
             self.text_gate.flush(sink);
         }
 
-        LLMResponse {
+        Ok(LLMResponse {
             content: self.content,
             reasoning: non_empty_string(self.reasoning),
             model: self.model.unwrap_or_else(|| "unknown".to_string()),
             finish_reason: self.finish_reason,
             usage: self.usage,
             tool_calls,
-        }
+        })
     }
 
-    fn process_line(&mut self, raw_line: &str, sink: &mut (dyn TokenSink + Send)) {
+    fn process_line(&mut self, raw_line: &str, sink: &mut (dyn TokenSink + Send)) -> Result<()> {
         let line = raw_line.trim();
         let data = match line.strip_prefix("data:") {
             Some(d) => d.trim(),
-            None => return,
+            None => {
+                // Some proxies emit a raw JSON error object on an HTTP 200 SSE stream.
+                if line.starts_with('{') {
+                    if let Ok(json) = serde_json::from_str::<Value>(line) {
+                        if let Some(err_msg) = extract_stream_error(&json) {
+                            anyhow::bail!(
+                                "Stream error: {}",
+                                crate::security::redact(&err_msg, None)
+                            );
+                        }
+                    }
+                }
+                return Ok(());
+            }
         };
         if data == "[DONE]" {
-            return;
+            return Ok(());
         }
         let json: Value = match serde_json::from_str(data) {
             Ok(v) => v,
-            Err(_) => return,
+            Err(_) => return Ok(()),
         };
+
+        if let Some(err_msg) = extract_stream_error(&json) {
+            anyhow::bail!("Stream error: {}", crate::security::redact(&err_msg, None));
+        }
 
         if let Some(m) = json.get("model").and_then(|v| v.as_str()) {
             self.model = Some(m.to_string());
         }
-        if let Some(u) = parse_openai_usage(&json) {
+
+        let timings_cache_n = json
+            .get("timings")
+            .and_then(|t| t.get("cache_n"))
+            .and_then(|v| v.as_u64())
+            .map(|v| v as usize);
+
+        if let Some(mut u) = parse_openai_usage(&json) {
+            if u.cached_tokens == 0 {
+                if let Some(cached) = self.pending_timings_cache_n.take() {
+                    u.cached_tokens = cached;
+                }
+            } else {
+                self.pending_timings_cache_n = None;
+            }
             self.usage = Some(u);
+        } else if let Some(cached) = timings_cache_n {
+            if let Some(ref mut u) = self.usage {
+                if u.cached_tokens == 0 {
+                    u.cached_tokens = cached;
+                }
+            } else {
+                self.pending_timings_cache_n = Some(cached);
+            }
         }
+
         if let Some(choice) = json
             .get("choices")
             .and_then(|v| v.as_array())
@@ -2063,6 +2216,7 @@ impl OpenAiSseDecoder {
                 }
             }
         }
+        Ok(())
     }
 }
 
@@ -2089,10 +2243,20 @@ async fn stream_openai_compatible(
         let chunk = chunk.map_err(|error| {
             safe_transport_error(error, url, explicit_key, "Error reading stream chunk")
         })?;
-        decoder.push_chunk(&chunk, sink);
+        decoder.push_chunk(&chunk, sink).map_err(|err| {
+            anyhow::anyhow!(
+                "{}",
+                crate::security::redact(&err.to_string(), explicit_key)
+            )
+        })?;
     }
 
-    Ok(decoder.finish(sink))
+    decoder.finish(sink).map_err(|err| {
+        anyhow::anyhow!(
+            "{}",
+            crate::security::redact(&err.to_string(), explicit_key)
+        )
+    })
 }
 
 /// Stateful line-buffered decoder for Ollama NDJSON streams.
@@ -2109,20 +2273,21 @@ struct OllamaNdjsonDecoder {
 }
 
 impl OllamaNdjsonDecoder {
-    fn push_chunk(&mut self, chunk: &[u8], sink: &mut (dyn TokenSink + Send)) {
+    fn push_chunk(&mut self, chunk: &[u8], sink: &mut (dyn TokenSink + Send)) -> Result<()> {
         self.buffer.extend_from_slice(chunk);
         while let Some(nl) = self.buffer.iter().position(|&b| b == b'\n') {
             let line_bytes: Vec<u8> = self.buffer.drain(..=nl).collect();
             let line = String::from_utf8_lossy(&line_bytes);
-            self.process_line(&line, sink);
+            self.process_line(&line, sink)?;
         }
+        Ok(())
     }
 
-    fn finish(mut self, sink: &mut (dyn TokenSink + Send)) -> LLMResponse {
+    fn finish(mut self, sink: &mut (dyn TokenSink + Send)) -> Result<LLMResponse> {
         if !self.buffer.is_empty() {
             let line_bytes = std::mem::take(&mut self.buffer);
             let line = String::from_utf8_lossy(&line_bytes);
-            self.process_line(&line, sink);
+            self.process_line(&line, sink)?;
         }
 
         let mut used_text_fallback = false;
@@ -2134,25 +2299,32 @@ impl OllamaNdjsonDecoder {
             self.text_gate.flush(sink);
         }
 
-        LLMResponse {
+        Ok(LLMResponse {
             content: self.content,
             reasoning: non_empty_string(self.reasoning),
             model: self.model.unwrap_or_else(|| "unknown".to_string()),
             finish_reason: self.finish_reason,
             usage: self.usage,
             tool_calls: self.tool_calls,
-        }
+        })
     }
 
-    fn process_line(&mut self, raw_line: &str, sink: &mut (dyn TokenSink + Send)) {
+    fn process_line(&mut self, raw_line: &str, sink: &mut (dyn TokenSink + Send)) -> Result<()> {
         let line = raw_line.trim();
         if line.is_empty() {
-            return;
+            return Ok(());
         }
         let json: Value = match serde_json::from_str(line) {
             Ok(v) => v,
-            Err(_) => return,
+            Err(_) => return Ok(()),
         };
+
+        if let Some(err_msg) = extract_stream_error(&json) {
+            anyhow::bail!(
+                "Ollama stream error: {}",
+                crate::security::redact(&err_msg, None)
+            );
+        }
 
         if let Some(m) = json.get("model").and_then(|v| v.as_str()) {
             self.model = Some(m.to_string());
@@ -2191,6 +2363,7 @@ impl OllamaNdjsonDecoder {
                 });
             }
         }
+        Ok(())
     }
 }
 
@@ -2216,10 +2389,20 @@ async fn stream_ollama(
         let chunk = chunk.map_err(|error| {
             safe_transport_error(error, url, explicit_key, "Error reading stream chunk")
         })?;
-        decoder.push_chunk(&chunk, sink);
+        decoder.push_chunk(&chunk, sink).map_err(|err| {
+            anyhow::anyhow!(
+                "{}",
+                crate::security::redact(&err.to_string(), explicit_key)
+            )
+        })?;
     }
 
-    Ok(decoder.finish(sink))
+    decoder.finish(sink).map_err(|err| {
+        anyhow::anyhow!(
+            "{}",
+            crate::security::redact(&err.to_string(), explicit_key)
+        )
+    })
 }
 
 /// Parse the OpenAI-style `usage` object (also picking up llama-server's
@@ -2242,10 +2425,17 @@ fn parse_openai_usage(json: &Value) -> Option<Usage> {
             .and_then(|d| d.get("reasoning_tokens"))
             .and_then(|v| v.as_u64())
             .unwrap_or(0) as usize;
+        let prompt_tokens = u.get("prompt_tokens")?.as_u64()? as usize;
+        let completion_tokens = u.get("completion_tokens")?.as_u64()? as usize;
+        let total_tokens = u
+            .get("total_tokens")
+            .and_then(|v| v.as_u64())
+            .map(|v| v as usize)
+            .unwrap_or(prompt_tokens + completion_tokens);
         Some(Usage {
-            prompt_tokens: u.get("prompt_tokens")?.as_u64()? as usize,
-            completion_tokens: u.get("completion_tokens")?.as_u64()? as usize,
-            total_tokens: u.get("total_tokens")?.as_u64()? as usize,
+            prompt_tokens,
+            completion_tokens,
+            total_tokens,
             cached_tokens,
             reasoning_tokens,
         })
@@ -2281,6 +2471,7 @@ fn parse_openai_tool_calls(message: &serde_json::Map<String, Value>) -> Vec<Tool
         let id = call
             .get("id")
             .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
             .map(|s| s.to_string())
             .unwrap_or_else(|| gen_call_id(i));
         out.push(ToolCall {
@@ -2699,11 +2890,11 @@ mod tests {
         let mut sink = crate::llm::BufferSink::default();
         let mut start = 0;
         for &cut in &cuts {
-            decoder.push_chunk(&bytes[start..cut], &mut sink);
+            decoder.push_chunk(&bytes[start..cut], &mut sink).unwrap();
             start = cut;
         }
-        decoder.push_chunk(&bytes[start..], &mut sink);
-        let resp = decoder.finish(&mut sink);
+        decoder.push_chunk(&bytes[start..], &mut sink).unwrap();
+        let resp = decoder.finish(&mut sink).unwrap();
 
         assert_eq!(sink.text, "café — 🚀");
         assert_eq!(resp.content, "café — 🚀");
@@ -2724,11 +2915,11 @@ mod tests {
         let mut sink = crate::llm::BufferSink::default();
         let mut start = 0;
         for &cut in &cuts {
-            decoder.push_chunk(&bytes[start..cut], &mut sink);
+            decoder.push_chunk(&bytes[start..cut], &mut sink).unwrap();
             start = cut;
         }
-        decoder.push_chunk(&bytes[start..], &mut sink);
-        let resp = decoder.finish(&mut sink);
+        decoder.push_chunk(&bytes[start..], &mut sink).unwrap();
+        let resp = decoder.finish(&mut sink).unwrap();
 
         assert_eq!(sink.text, "café — 🚀");
         assert_eq!(resp.content, "café — 🚀");
@@ -2741,19 +2932,25 @@ mod tests {
         // OpenAI SSE without trailing newline on final usage/content line.
         let mut sse_decoder = OpenAiSseDecoder::default();
         let mut sse_sink = crate::llm::BufferSink::default();
-        sse_decoder.push_chunk(
-            b"data: {\"model\":\"gpt-4o\",\"choices\":[{\"delta\":{\"content\":\"Hi \"}}]}\n",
-            &mut sse_sink,
-        );
-        sse_decoder.push_chunk(
-            b"data: {\"choices\":[{\"delta\":{\"content\":\"caf\xc3",
-            &mut sse_sink,
-        );
-        sse_decoder.push_chunk(
-            b"\xa9\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5,\"total_tokens\":15}}",
-            &mut sse_sink,
-        );
-        let sse_resp = sse_decoder.finish(&mut sse_sink);
+        sse_decoder
+            .push_chunk(
+                b"data: {\"model\":\"gpt-4o\",\"choices\":[{\"delta\":{\"content\":\"Hi \"}}]}\n",
+                &mut sse_sink,
+            )
+            .unwrap();
+        sse_decoder
+            .push_chunk(
+                b"data: {\"choices\":[{\"delta\":{\"content\":\"caf\xc3",
+                &mut sse_sink,
+            )
+            .unwrap();
+        sse_decoder
+            .push_chunk(
+                b"\xa9\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5,\"total_tokens\":15}}",
+                &mut sse_sink,
+            )
+            .unwrap();
+        let sse_resp = sse_decoder.finish(&mut sse_sink).unwrap();
         assert_eq!(sse_sink.text, "Hi café");
         assert_eq!(sse_resp.content, "Hi café");
         assert_eq!(sse_resp.finish_reason.as_deref(), Some("stop"));
@@ -2762,15 +2959,19 @@ mod tests {
         // Ollama NDJSON without trailing newline on final done+usage line.
         let mut ollama_decoder = OllamaNdjsonDecoder::default();
         let mut ollama_sink = crate::llm::BufferSink::default();
-        ollama_decoder.push_chunk(
-            b"{\"model\":\"llama3\",\"message\":{\"role\":\"assistant\",\"content\":\"Done\"},\"done\":false}\n",
-            &mut ollama_sink,
-        );
-        ollama_decoder.push_chunk(
-            b"{\"model\":\"llama3\",\"message\":{\"role\":\"assistant\",\"content\":\"!\"},\"done\":true,\"prompt_eval_count\":6,\"eval_count\":4}",
-            &mut ollama_sink,
-        );
-        let ollama_resp = ollama_decoder.finish(&mut ollama_sink);
+        ollama_decoder
+            .push_chunk(
+                b"{\"model\":\"llama3\",\"message\":{\"role\":\"assistant\",\"content\":\"Done\"},\"done\":false}\n",
+                &mut ollama_sink,
+            )
+            .unwrap();
+        ollama_decoder
+            .push_chunk(
+                b"{\"model\":\"llama3\",\"message\":{\"role\":\"assistant\",\"content\":\"!\"},\"done\":true,\"prompt_eval_count\":6,\"eval_count\":4}",
+                &mut ollama_sink,
+            )
+            .unwrap();
+        let ollama_resp = ollama_decoder.finish(&mut ollama_sink).unwrap();
         assert_eq!(ollama_sink.text, "Done!");
         assert_eq!(ollama_resp.content, "Done!");
         assert_eq!(ollama_resp.finish_reason.as_deref(), Some("stop"));
@@ -3690,19 +3891,22 @@ mod tests {
         sse.push_chunk(
             b"data: {\"choices\":[{\"delta\":{\"content\":\"  \\n\"}}]}\n",
             &mut sink,
-        );
+        )
+        .unwrap();
         assert!(sink.events.is_empty());
         sse.push_chunk(
             b"data: {\"choices\":[{\"delta\":{\"content\":\"Hel\"}}]}\n",
             &mut sink,
-        );
+        )
+        .unwrap();
         assert_eq!(sink.events, vec!["  \nHel"]);
         sse.push_chunk(
             b"data: {\"choices\":[{\"delta\":{\"content\":\"lo\"}}]}\n",
             &mut sink,
-        );
+        )
+        .unwrap();
         assert_eq!(sink.events, vec!["  \nHel", "lo"]);
-        let resp = sse.finish(&mut sink);
+        let resp = sse.finish(&mut sink).unwrap();
         assert_eq!(resp.content, "  \nHello");
         assert_eq!(sink.events, vec!["  \nHel", "lo"]);
 
@@ -3712,29 +3916,35 @@ mod tests {
         sse.push_chunk(
             b"data: {\"choices\":[{\"delta\":{\"content\":\"`\"}}]}\n",
             &mut sink,
-        );
+        )
+        .unwrap();
         assert!(sink.events.is_empty());
         sse.push_chunk(
             b"data: {\"choices\":[{\"delta\":{\"content\":\"code`\"}}]}\n",
             &mut sink,
-        );
+        )
+        .unwrap();
         assert_eq!(sink.events, vec!["`code`"]);
-        let _ = sse.finish(&mut sink);
+        let _ = sse.finish(&mut sink).unwrap();
 
         // Ollama NDJSON streams prose before finish().
         let mut ollama = OllamaNdjsonDecoder::default();
         let mut sink = RecordingSink::default();
-        ollama.push_chunk(
-            b"{\"model\":\"llama3\",\"message\":{\"content\":\"Hi\"},\"done\":false}\n",
-            &mut sink,
-        );
+        ollama
+            .push_chunk(
+                b"{\"model\":\"llama3\",\"message\":{\"content\":\"Hi\"},\"done\":false}\n",
+                &mut sink,
+            )
+            .unwrap();
         assert_eq!(sink.events, vec!["Hi"]);
-        ollama.push_chunk(
-            b"{\"model\":\"llama3\",\"message\":{\"content\":\"!\"},\"done\":true}\n",
-            &mut sink,
-        );
+        ollama
+            .push_chunk(
+                b"{\"model\":\"llama3\",\"message\":{\"content\":\"!\"},\"done\":true}\n",
+                &mut sink,
+            )
+            .unwrap();
         assert_eq!(sink.events, vec!["Hi", "!"]);
-        let _ = ollama.finish(&mut sink);
+        let _ = ollama.finish(&mut sink).unwrap();
 
         // Ordinary text starting with '[' flushes on finish() when no tool call is extracted.
         let mut sse = OpenAiSseDecoder::default();
@@ -3742,9 +3952,10 @@ mod tests {
         sse.push_chunk(
             b"data: {\"choices\":[{\"delta\":{\"content\":\"[Note] ok\"}}]}\n",
             &mut sink,
-        );
+        )
+        .unwrap();
         assert!(sink.events.is_empty());
-        let resp = sse.finish(&mut sink);
+        let resp = sse.finish(&mut sink).unwrap();
         assert!(resp.tool_calls.is_empty());
         assert_eq!(sink.events, vec!["[Note] ok"]);
     }
@@ -3772,10 +3983,10 @@ mod tests {
                     "data: {}\n",
                     json!({"choices": [{"delta": {"content": d}}]})
                 );
-                sse.push_chunk(line.as_bytes(), &mut sse_sink);
+                sse.push_chunk(line.as_bytes(), &mut sse_sink).unwrap();
                 assert!(sse_sink.events.is_empty());
             }
-            let sse_resp = sse.finish(&mut sse_sink);
+            let sse_resp = sse.finish(&mut sse_sink).unwrap();
             assert_eq!(sse_resp.tool_calls.len(), 1);
             assert_eq!(sse_resp.tool_calls[0].name, "read_file");
             assert!(sse_sink.events.is_empty());
@@ -3788,10 +3999,10 @@ mod tests {
                     "{}\n",
                     json!({"model": "llama3", "message": {"content": d}, "done": false})
                 );
-                ollama.push_chunk(line.as_bytes(), &mut ollama_sink);
+                ollama.push_chunk(line.as_bytes(), &mut ollama_sink).unwrap();
                 assert!(ollama_sink.events.is_empty());
             }
-            let ollama_resp = ollama.finish(&mut ollama_sink);
+            let ollama_resp = ollama.finish(&mut ollama_sink).unwrap();
             assert_eq!(ollama_resp.tool_calls.len(), 1);
             assert_eq!(ollama_resp.tool_calls[0].name, "read_file");
             assert!(ollama_sink.events.is_empty());
@@ -4030,8 +4241,8 @@ mod tests {
             "data: {\"choices\":[{\"delta\":{\"content\":\"world\"},\"finish_reason\":\"stop\"}]}\n\n",
             "data: [DONE]\n\n"
         );
-        decoder.push_chunk(sse.as_bytes(), &mut sink);
-        let resp = decoder.finish(&mut sink);
+        decoder.push_chunk(sse.as_bytes(), &mut sink).unwrap();
+        let resp = decoder.finish(&mut sink).unwrap();
         assert_eq!(resp.reasoning.as_deref(), Some("first second"));
         assert_eq!(resp.content, "hello world");
         assert_eq!(sink.text, "hello world");
@@ -4045,8 +4256,8 @@ mod tests {
             "{\"message\":{\"thinking\":\"more\"}}\n",
             "{\"message\":{\"content\":\"final\"},\"done\":true}\n"
         );
-        odecoder.push_chunk(ndjson.as_bytes(), &mut osink);
-        let oresp = odecoder.finish(&mut osink);
+        odecoder.push_chunk(ndjson.as_bytes(), &mut osink).unwrap();
+        let oresp = odecoder.finish(&mut osink).unwrap();
         assert_eq!(oresp.reasoning.as_deref(), Some("plan more"));
         assert_eq!(oresp.content, "final");
         assert_eq!(osink.text, "final");
@@ -4639,8 +4850,8 @@ mod tests {
                 assert_eq!(response.was_cut_off(), expected);
                 let mut decoder = OllamaNdjsonDecoder::default();
                 let mut sink = BufferSink::default();
-                decoder.push_chunk(format!("{reply}\n").as_bytes(), &mut sink);
-                assert_eq!(decoder.finish(&mut sink).was_cut_off(), expected);
+                decoder.push_chunk(format!("{reply}\n").as_bytes(), &mut sink).unwrap();
+                assert_eq!(decoder.finish(&mut sink).unwrap().was_cut_off(), expected);
             }
         }
 
@@ -4711,9 +4922,9 @@ mod tests {
             let mut sink = BufferSink::default();
             for content in deltas {
                 let event = json!({ "choices": [{ "delta": { "content": content } }] });
-                decoder.push_chunk(format!("data: {event}\n\n").as_bytes(), &mut sink);
+                decoder.push_chunk(format!("data: {event}\n\n").as_bytes(), &mut sink).unwrap();
             }
-            let response = decoder.finish(&mut sink);
+            let response = decoder.finish(&mut sink).unwrap();
             assert_eq!(response.content, "`late_fee` is wrong.");
             assert_eq!(response.reasoning.as_deref(), Some("Check the fee."));
             assert_eq!(sink.text, "`late_fee` is wrong.");
@@ -4864,5 +5075,370 @@ mod tests {
             assert!(error.contains("max_tokens is too large"), "{error}");
             assert_eq!(attempts(&server).await, [true]);
         }
+    }
+
+    #[test]
+    fn decoders_return_error_on_in_stream_error_frames_and_ignore_null_error() {
+        // OpenAI SSE: object error with message & code.
+        let mut sse = OpenAiSseDecoder::default();
+        let mut sink = crate::llm::BufferSink::default();
+        let err = sse
+            .push_chunk(
+                b"data: {\"error\":{\"message\":\"upstream overloaded\",\"code\":503}}\n\n",
+                &mut sink,
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("upstream overloaded"), "{err}");
+        assert!(err.contains("503"), "{err}");
+
+        // OpenAI SSE: string error in unterminated final chunk caught by finish().
+        let mut sse = OpenAiSseDecoder::default();
+        sse.push_chunk(b"data: {\"error\":\"gateway reset\"}", &mut sink)
+            .unwrap();
+        let err = sse.finish(&mut sink).unwrap_err().to_string();
+        assert!(err.contains("gateway reset"), "{err}");
+
+        // OpenAI SSE: `"error": null` is ignored.
+        let mut sse = OpenAiSseDecoder::default();
+        sse.push_chunk(
+            b"data: {\"error\":null,\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\n",
+            &mut sink,
+        )
+        .unwrap();
+        assert_eq!(sse.finish(&mut sink).unwrap().content, "ok");
+
+        // Ollama NDJSON: string error and object error.
+        let mut ollama = OllamaNdjsonDecoder::default();
+        let err = ollama
+            .push_chunk(b"{\"error\":\"model runner terminated\"}\n", &mut sink)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("model runner terminated"), "{err}");
+
+        let mut ollama = OllamaNdjsonDecoder::default();
+        let err = ollama
+            .push_chunk(
+                b"{\"error\":{\"message\":\"cuda oom\",\"code\":\"oom\"}}\n",
+                &mut sink,
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("cuda oom"), "{err}");
+        assert!(err.contains("oom"), "{err}");
+
+        // Ollama NDJSON: `"error": null` is ignored.
+        let mut ollama = OllamaNdjsonDecoder::default();
+        ollama
+            .push_chunk(
+                b"{\"error\":null,\"message\":{\"content\":\"fine\"},\"done\":true}\n",
+                &mut sink,
+            )
+            .unwrap();
+        assert_eq!(ollama.finish(&mut sink).unwrap().content, "fine");
+    }
+
+    #[tokio::test]
+    async fn streaming_providers_fail_and_redact_api_key_on_in_stream_error() {
+        use wiremock::{matchers::method, Mock, MockServer, ResponseTemplate};
+
+        let secret = "custom-secret-key-987654321";
+
+        // OpenAI-compatible HTTP 200 SSE stream emitting an error frame containing the key.
+        let sse_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(format!(
+                "data: {{\"choices\":[{{\"delta\":{{\"content\":\"partial\"}}}}]}}\n\ndata: {{\"error\":{{\"message\":\"auth rejected for {secret}\",\"code\":\"invalid_key\"}}}}\n\n"
+            )))
+            .mount(&sse_server)
+            .await;
+
+        let openai_cfg = Config {
+            provider: Provider::Openai,
+            api_url: Some(format!("{}/v1/chat/completions", sse_server.uri())),
+            api_key: Some(secret.to_string()),
+            ..Config::default()
+        };
+        let openai = create_provider(&openai_cfg).await.unwrap();
+        let err = openai
+            .chat_stream(LLMRequest::default(), &mut crate::llm::BufferSink::default())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("auth rejected"), "{err}");
+        assert!(err.contains("invalid_key"), "{err}");
+        assert!(!err.contains(secret), "API key leaked in SSE error: {err}");
+
+        // Ollama HTTP 200 NDJSON stream emitting an error frame containing the key.
+        let ollama_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(format!(
+                "{{\"model\":\"llama3\",\"message\":{{\"content\":\"hi\"}},\"done\":false}}\n{{\"error\":\"failed with token {secret}\"}}\n"
+            )))
+            .mount(&ollama_server)
+            .await;
+
+        let ollama_cfg = Config {
+            provider: Provider::Ollama,
+            api_url: Some(ollama_server.uri()),
+            api_key: Some(secret.to_string()),
+            ..Config::default()
+        };
+        let ollama = create_provider(&ollama_cfg).await.unwrap();
+        let err = ollama
+            .chat_stream(LLMRequest::default(), &mut crate::llm::BufferSink::default())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("failed with token"), "{err}");
+        assert!(
+            !err.contains(secret),
+            "API key leaked in Ollama stream error: {err}"
+        );
+    }
+
+    #[test]
+    fn accumulate_tool_call_deltas_accepts_json_object_arguments() {
+        let mut accum = Vec::new();
+        accumulate_tool_call_deltas(
+            &[json!({
+                "index": 0,
+                "id": "call_obj_1",
+                "function": {
+                    "name": "read_file",
+                    "arguments": {"path": "src/main.rs", "limit": 10}
+                }
+            })],
+            &mut accum,
+        );
+        let calls = finalize_tool_accum(accum);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].id, "call_obj_1");
+        assert_eq!(calls[0].name, "read_file");
+        assert_eq!(calls[0].parse_error, None);
+        assert_eq!(calls[0].arguments, json!({"path": "src/main.rs", "limit": 10}));
+    }
+
+    #[test]
+    fn strict_tools_preserves_open_ended_objects_and_skips_strict_flag_only_for_them() {
+        let closed_tool = ToolSpec {
+            name: "read_file".to_string(),
+            description: "Read a file".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string"},
+                    "offset": {"type": "integer"}
+                },
+                "required": ["path"]
+            }),
+        };
+        let mcp_call_tool = ToolSpec {
+            name: "mcp_call".to_string(),
+            description: "Invoke MCP tool".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "tool": {"type": "string"},
+                    "arguments": {
+                        "type": "object",
+                        "description": "Arbitrary MCP tool arguments"
+                    }
+                },
+                "required": ["tool"]
+            }),
+        };
+        let open_additional_props = ToolSpec {
+            name: "custom_map".to_string(),
+            description: "Explicit additionalProperties".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {},
+                "additionalProperties": true
+            }),
+        };
+
+        // Direct strictify_schema must NOT inject additionalProperties: false into open-ended objects.
+        let strict_mcp = strictify_schema(&mcp_call_tool.parameters);
+        assert!(
+            strict_mcp["properties"]["arguments"]
+                .get("additionalProperties")
+                .is_none(),
+            "open-ended object must not receive additionalProperties: false: {strict_mcp}"
+        );
+        let strict_open = strictify_schema(&open_additional_props.parameters);
+        assert_eq!(strict_open["additionalProperties"], json!(true));
+
+        // tools_to_openai_json keeps strict:true on closed tools and skips it on open-ended tools.
+        let out = tools_to_openai_json(
+            &[closed_tool, mcp_call_tool.clone(), open_additional_props.clone()],
+            true,
+        );
+        assert_eq!(out[0]["function"]["name"], "read_file");
+        assert_eq!(out[0]["function"]["strict"], json!(true));
+        assert_eq!(
+            out[0]["function"]["parameters"]["additionalProperties"],
+            json!(false)
+        );
+        assert_eq!(
+            out[0]["function"]["parameters"]["required"],
+            json!(["offset", "path"])
+        );
+
+        assert_eq!(out[1]["function"]["name"], "mcp_call");
+        assert!(out[1]["function"].get("strict").is_none());
+        assert!(out[1]["function"]["parameters"]["properties"]["arguments"]
+            .get("additionalProperties")
+            .is_none());
+
+        assert_eq!(out[2]["function"]["name"], "custom_map");
+        assert!(out[2]["function"].get("strict").is_none());
+        assert_eq!(
+            out[2]["function"]["parameters"]["additionalProperties"],
+            json!(true)
+        );
+    }
+
+    #[test]
+    fn accumulate_tool_call_deltas_splits_unindexed_idless_calls() {
+        // 1. Unindexed ID-less call followed by unindexed call WITH an id -> 2 slots.
+        let mut accum = Vec::new();
+        accumulate_tool_call_deltas(
+            &[json!({"function": {"name": "read_file", "arguments": "{\"path\":\"a.rs\"}"}})],
+            &mut accum,
+        );
+        accumulate_tool_call_deltas(
+            &[json!({"id": "c2", "function": {"name": "grep", "arguments": "{\"pattern\":\"x\"}"}})],
+            &mut accum,
+        );
+        let calls = finalize_tool_accum(accum);
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].name, "read_file");
+        assert_eq!(calls[0].arguments["path"], "a.rs");
+        assert_eq!(calls[1].id, "c2");
+        assert_eq!(calls[1].name, "grep");
+        assert_eq!(calls[1].arguments["pattern"], "x");
+
+        // 2. Two unindexed ID-less calls in the same delta slice (even with the same name).
+        let mut accum = Vec::new();
+        accumulate_tool_call_deltas(
+            &[
+                json!({"function": {"name": "read_file", "arguments": "{\"path\":\"a.rs\"}"}}),
+                json!({"function": {"name": "read_file", "arguments": "{\"path\":\"b.rs\"}"}}),
+            ],
+            &mut accum,
+        );
+        let calls = finalize_tool_accum(accum);
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].arguments["path"], "a.rs");
+        assert_eq!(calls[1].arguments["path"], "b.rs");
+
+        // 3. Separate chunks, unindexed & ID-less, same name after complete JSON args,
+        //    plus a continuation chunk without name appending to the latest slot.
+        let mut accum = Vec::new();
+        accumulate_tool_call_deltas(
+            &[json!({"function": {"name": "read_file", "arguments": "{\"path\":\"one.rs\"}"}})],
+            &mut accum,
+        );
+        accumulate_tool_call_deltas(
+            &[json!({"function": {"name": "read_file", "arguments": "{\"path\":"}})],
+            &mut accum,
+        );
+        accumulate_tool_call_deltas(
+            &[json!({"function": {"arguments": "\"two.rs\"}"}})],
+            &mut accum,
+        );
+        let calls = finalize_tool_accum(accum);
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].arguments["path"], "one.rs");
+        assert_eq!(calls[1].arguments["path"], "two.rs");
+    }
+
+    #[test]
+    fn parse_openai_tool_calls_synthesizes_id_for_empty_string_id() {
+        let message = json!({
+            "tool_calls": [
+                { "id": "", "function": { "name": "read_file", "arguments": "{\"path\":\"a.rs\"}" } },
+                { "id": "", "function": { "name": "read_file", "arguments": "{\"path\":\"b.rs\"}" } },
+                { "id": "real_id", "function": { "name": "git_status", "arguments": "{}" } }
+            ]
+        });
+        let calls = parse_openai_tool_calls(message.as_object().unwrap());
+        assert_eq!(calls.len(), 3);
+        assert!(!calls[0].id.is_empty(), "empty id must synthesize a call id");
+        assert!(!calls[1].id.is_empty(), "empty id must synthesize a call id");
+        assert_ne!(calls[0].id, calls[1].id, "synthesized ids must be distinct");
+        assert!(calls[0].id.chars().all(|c| c.is_ascii_alphanumeric()));
+        assert_eq!(calls[2].id, "real_id");
+    }
+
+    #[test]
+    fn parse_openai_usage_defaults_total_tokens_and_merges_separate_timings_cache_n() {
+        // 1. Omitted total_tokens defaults to prompt_tokens + completion_tokens.
+        let no_total = json!({
+            "usage": {
+                "prompt_tokens": 120,
+                "completion_tokens": 30
+            }
+        });
+        let u = parse_openai_usage(&no_total).unwrap();
+        assert_eq!(u.prompt_tokens, 120);
+        assert_eq!(u.completion_tokens, 30);
+        assert_eq!(u.total_tokens, 150);
+
+        // 2. Trailing timings.cache_n chunk arriving AFTER usage updates cached_tokens.
+        let mut decoder = OpenAiSseDecoder::default();
+        let mut sink = crate::llm::BufferSink::default();
+        decoder
+            .push_chunk(
+                concat!(
+                    "data: {\"model\":\"local\",\"choices\":[{\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}]}\n\n",
+                    "data: {\"usage\":{\"prompt_tokens\":500,\"completion_tokens\":25}}\n\n",
+                    "data: {\"usage\":null,\"timings\":{\"cache_n\":380}}\n\n",
+                    "data: [DONE]\n\n"
+                )
+                .as_bytes(),
+                &mut sink,
+            )
+            .unwrap();
+        let resp = decoder.finish(&mut sink).unwrap();
+        let usage = resp.usage.expect("usage should be present");
+        assert_eq!(usage.prompt_tokens, 500);
+        assert_eq!(usage.completion_tokens, 25);
+        assert_eq!(usage.total_tokens, 525);
+        assert_eq!(usage.cached_tokens, 380);
+
+        // 3. timings.cache_n chunk arriving BEFORE usage is preserved and applied.
+        let mut decoder = OpenAiSseDecoder::default();
+        decoder
+            .push_chunk(
+                concat!(
+                    "data: {\"timings\":{\"cache_n\":210}}\n\n",
+                    "data: {\"usage\":{\"prompt_tokens\":300,\"completion_tokens\":40,\"total_tokens\":340}}\n\n",
+                    "data: [DONE]\n\n"
+                )
+                .as_bytes(),
+                &mut sink,
+            )
+            .unwrap();
+        let resp = decoder.finish(&mut sink).unwrap();
+        let usage = resp.usage.expect("usage should be present");
+        assert_eq!(usage.cached_tokens, 210);
+        assert_eq!(usage.total_tokens, 340);
+
+        // 4. Explicit prompt_tokens_details.cached_tokens is not overwritten by trailing timings.
+        let mut decoder = OpenAiSseDecoder::default();
+        decoder
+            .push_chunk(
+                concat!(
+                    "data: {\"usage\":{\"prompt_tokens\":300,\"completion_tokens\":40,\"total_tokens\":340,\"prompt_tokens_details\":{\"cached_tokens\":250}}}\n\n",
+                    "data: {\"timings\":{\"cache_n\":99}}\n\n"
+                )
+                .as_bytes(),
+                &mut sink,
+            )
+            .unwrap();
+        let resp = decoder.finish(&mut sink).unwrap();
+        assert_eq!(resp.usage.unwrap().cached_tokens, 250);
     }
 }

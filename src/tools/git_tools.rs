@@ -2,17 +2,25 @@ use anyhow::{Context, Result};
 use async_trait::async_trait;
 use serde_json::{json, Value};
 use std::collections::HashMap;
+use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
+use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 
 use crate::sandbox::{OsSandboxConfig, SharedSandbox};
 
 use super::offload::truncate_or_offload;
+use super::shell_tools::kill_process_group;
+#[cfg(unix)]
+use super::shell_tools::ProcessGroupGuard;
 use super::Tool;
 
 /// Upper bound on characters of git output returned to the model.
 const MAX_GIT_OUTPUT_CHARS: usize = 12_000;
+
+/// Maximum bytes captured per stream from a git child process.
+const MAX_GIT_CAPTURED_BYTES: usize = 16 * 1024 * 1024;
 
 /// Hard ceiling on a command's timeout in seconds.
 const MAX_TIMEOUT_SECS: u64 = 600;
@@ -173,18 +181,298 @@ fn parse_git_words(command: &str) -> Result<Vec<String>> {
     Ok(words)
 }
 
-/// Keep read-only diff output inside this process. Git can otherwise invoke
-/// configured external diff and text conversion programs, write arbitrary files
-/// via `--output`, or diff paths outside the repository via `--no-index`.
+/// Return whether a single-dash short option cluster (e.g. `-x`, `-ix`, `-qu`)
+/// contains any character in `blocked` before encountering a non-boolean short
+/// option that consumes the rest of the cluster as its value.
+fn short_option_cluster_has(arg: &str, bool_flags: &[char], blocked: &[char]) -> bool {
+    let Some(rest) = arg.strip_prefix('-') else {
+        return false;
+    };
+    if rest.is_empty() || rest.starts_with('-') {
+        return false;
+    }
+    for ch in rest.chars() {
+        if blocked.contains(&ch) {
+            return true;
+        }
+        if !bool_flags.contains(&ch) {
+            return false;
+        }
+    }
+    false
+}
+
+/// Check whether a relative path escapes its base directory via leading `..`
+/// after lexical normalization.
+fn relative_escapes_base(path: &Path) -> bool {
+    if path.is_absolute() {
+        return false;
+    }
+    let mut depth: isize = 0;
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                depth -= 1;
+                if depth < 0 {
+                    return true;
+                }
+            }
+            Component::Normal(_) => depth += 1,
+            Component::RootDir | Component::Prefix(_) => return false,
+        }
+    }
+    false
+}
+
+/// Check whether `dir` (or any ancestor) contains a `.git` directory or file.
+fn is_inside_git_worktree(dir: &Path) -> bool {
+    let mut cur = Some(dir);
+    while let Some(d) = cur {
+        if std::fs::symlink_metadata(d.join(".git")).is_ok() {
+            return true;
+        }
+        cur = d.parent();
+    }
+    false
+}
+
+/// Validate a single path-like argument for `git diff` / `git grep` without
+/// knowing `cwd` (catches `/dev/null`, relative `..` escapes, and secret names).
+fn validate_static_path_arg(subcommand: &str, arg: &str, reject_dev_null: bool) -> Result<()> {
+    if reject_dev_null && (arg == "/dev/null" || arg.eq_ignore_ascii_case("NUL")) {
+        anyhow::bail!("{} is disabled for git {}", arg, subcommand);
+    }
+    let path = Path::new(arg);
+    if relative_escapes_base(path) {
+        anyhow::bail!(
+            "Path '{}' escapes the workspace and is disabled for git {}",
+            arg,
+            subcommand
+        );
+    }
+    if crate::security::is_secret_name(path) {
+        anyhow::bail!(
+            "Access to secret path '{}' is disabled for git {}",
+            arg,
+            subcommand
+        );
+    }
+    Ok(())
+}
+
+/// Validate a path-like argument against `canon_cwd` (rejects `/dev/null` when
+/// requested, paths escaping `canon_cwd`, and paths resolving to secret files).
+fn validate_cwd_path_arg(
+    subcommand: &str,
+    arg: &str,
+    canon_cwd: &Path,
+    reject_dev_null: bool,
+) -> Result<()> {
+    validate_static_path_arg(subcommand, arg, reject_dev_null)?;
+    let raw = Path::new(arg);
+    let candidate = if raw.is_absolute() {
+        raw.to_path_buf()
+    } else {
+        canon_cwd.join(raw)
+    };
+    let resolved = crate::permissions::canonical_or_normalized(&candidate);
+    if resolved != canon_cwd && !resolved.starts_with(canon_cwd) {
+        anyhow::bail!(
+            "Path '{}' is outside the workspace and is disabled for git {}",
+            arg,
+            subcommand
+        );
+    }
+    if crate::security::is_secret_path(&resolved) {
+        anyhow::bail!(
+            "Access to secret path '{}' is disabled for git {}",
+            arg,
+            subcommand
+        );
+    }
+    Ok(())
+}
+
+/// Reject dangerous shell-executing flags and sub-subcommands across all
+/// allowlisted Git subcommands.
+fn validate_dangerous_git_flags(args: &[String]) -> Result<()> {
+    let Some(subcommand) = args.first().map(String::as_str) else {
+        return Ok(());
+    };
+    let options_end = args.iter().position(|arg| arg == "--").unwrap_or(args.len());
+    let pre_sep = &args[1..options_end];
+
+    for arg in pre_sep {
+        if arg == "--upload-pack" || arg.starts_with("--upload-pack=") {
+            anyhow::bail!("--upload-pack is disabled for Git commands");
+        }
+        if arg == "--receive-pack" || arg.starts_with("--receive-pack=") {
+            anyhow::bail!("--receive-pack is disabled for Git commands");
+        }
+        if arg == "--exec" || arg.starts_with("--exec=") {
+            anyhow::bail!("--exec is disabled for Git commands");
+        }
+
+        if subcommand == "clone" {
+            if arg == "--config" || arg.starts_with("--config=") {
+                anyhow::bail!("--config is disabled for git clone");
+            }
+            if short_option_cluster_has(arg, &['q', 'v', 'n', 'l', 's', '4', '6'], &['u']) {
+                anyhow::bail!("-u (--upload-pack) is disabled for git clone");
+            }
+            if short_option_cluster_has(arg, &['q', 'v', 'n', 'l', 's', '4', '6'], &['c']) {
+                anyhow::bail!("-c (--config) is disabled for git clone");
+            }
+        }
+
+        if subcommand == "rebase"
+            && short_option_cluster_has(arg, &['i', 'm', 'f', 'q', 'v', 'r', 'p', 'k'], &['x'])
+        {
+            anyhow::bail!("-x (--exec) is disabled for git rebase");
+        }
+    }
+
+    if subcommand == "bisect" {
+        if let Some(first_positional) = pre_sep.iter().find(|a| !a.starts_with('-')) {
+            if first_positional == "run" {
+                anyhow::bail!("git bisect run is disabled");
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Extract the path arguments from `git grep` (`-f`/`--file` targets plus any
+/// non-pattern pathspecs before or after `--`).
+fn collect_git_grep_paths(args: &[String]) -> Vec<&str> {
+    const VALUE_FLAGS: &[&str] = &[
+        "-e",
+        "--regexp",
+        "-f",
+        "--file",
+        "-m",
+        "--max-count",
+        "-A",
+        "-B",
+        "-C",
+        "--after-context",
+        "--before-context",
+        "--context",
+        "--threads",
+        "--max-depth",
+        "--parent-basename",
+    ];
+
+    let options_end = args.iter().position(|a| a == "--").unwrap_or(args.len());
+    let pre_sep = &args[1..options_end];
+    let mut paths = Vec::new();
+    let mut has_explicit_pattern = false;
+    let mut seen_positional_pattern = false;
+    let mut i = 0;
+
+    while i < pre_sep.len() {
+        let arg = pre_sep[i].as_str();
+        if arg == "-f" || arg == "--file" {
+            has_explicit_pattern = true;
+            if let Some(file_arg) = pre_sep.get(i + 1) {
+                paths.push(file_arg.as_str());
+                i += 2;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if let Some(file_arg) = arg.strip_prefix("--file=") {
+            has_explicit_pattern = true;
+            paths.push(file_arg);
+            i += 1;
+            continue;
+        }
+        if arg.starts_with("-f") && arg.len() > 2 && !arg.starts_with("--") {
+            has_explicit_pattern = true;
+            paths.push(&arg[2..]);
+            i += 1;
+            continue;
+        }
+        if arg == "-e" || arg == "--regexp" {
+            has_explicit_pattern = true;
+            i += 2;
+            continue;
+        }
+        if arg.starts_with("--regexp=") || (arg.starts_with("-e") && arg.len() > 2 && !arg.starts_with("--")) {
+            has_explicit_pattern = true;
+            i += 1;
+            continue;
+        }
+        if VALUE_FLAGS.contains(&arg) {
+            i += 2;
+            continue;
+        }
+        if arg.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        if !has_explicit_pattern && !seen_positional_pattern {
+            seen_positional_pattern = true;
+        } else {
+            paths.push(arg);
+        }
+        i += 1;
+    }
+
+    if options_end < args.len() {
+        for arg in &args[options_end + 1..] {
+            paths.push(arg.as_str());
+        }
+    }
+    paths
+}
+
+/// Keep read-only diff/grep output inside this process and block dangerous
+/// Git flags/sub-subcommands. Git can otherwise invoke configured external
+/// diff and text conversion programs, write arbitrary files via `--output`,
+/// diff/grep paths outside the repository via `--no-index` / `--untracked`,
+/// or execute arbitrary commands via `--upload-pack`, `--receive-pack`,
+/// `--exec`/`-x`, `clone -c/-u`, or `bisect run`.
 fn harden_read_only_args(args: &[String]) -> Result<Vec<String>> {
     let Some(subcommand) = args.first().map(String::as_str) else {
         return Ok(Vec::new());
     };
+    validate_dangerous_git_flags(args)?;
+
+    let options_end = args.iter().position(|arg| arg == "--").unwrap_or(args.len());
+
+    if subcommand == "grep" {
+        for arg in &args[1..options_end] {
+            if matches!(
+                arg.as_str(),
+                "--no-index" | "--untracked" | "--no-exclude-standard" | "--textconv"
+            ) {
+                anyhow::bail!("{} is disabled for git grep", arg);
+            }
+            if arg == "--open-files-in-pager"
+                || arg.starts_with("--open-files-in-pager=")
+                || (arg.starts_with("-O") && !arg.starts_with("--"))
+            {
+                anyhow::bail!("Pager execution options are disabled for git grep");
+            }
+        }
+        for path_arg in collect_git_grep_paths(args) {
+            validate_static_path_arg("grep", path_arg, false)?;
+        }
+        let mut hardened = Vec::with_capacity(args.len() + 1);
+        hardened.push(args[0].clone());
+        hardened.push("--no-textconv".to_string());
+        hardened.extend(args[1..].iter().cloned());
+        return Ok(hardened);
+    }
+
     if !matches!(subcommand, "diff" | "log" | "show") {
         return Ok(args.to_vec());
     }
 
-    let options_end = args.iter().position(|arg| arg == "--").unwrap_or(args.len());
     for arg in &args[1..options_end] {
         if matches!(arg.as_str(), "--ext-diff" | "--textconv") {
             anyhow::bail!("External diff and textconv options are disabled for read-only Git commands");
@@ -197,12 +485,80 @@ fn harden_read_only_args(args: &[String]) -> Result<Vec<String>> {
         }
     }
 
+    if subcommand == "diff" {
+        for arg in &args[1..options_end] {
+            if !arg.starts_with('-') {
+                validate_static_path_arg("diff", arg, true)?;
+            }
+        }
+        if options_end < args.len() {
+            for arg in &args[options_end + 1..] {
+                validate_static_path_arg("diff", arg, true)?;
+            }
+        }
+    }
+
     let mut hardened = Vec::with_capacity(args.len() + 2);
     hardened.push(args[0].clone());
     hardened.push("--no-ext-diff".to_string());
     hardened.push("--no-textconv".to_string());
     hardened.extend(args[1..].iter().cloned());
     Ok(hardened)
+}
+
+/// Perform `cwd`-aware path and repository validation for `git diff` and
+/// `git grep` to prevent implicit `--no-index`, external path reads, and
+/// secret-file reads.
+fn validate_git_args_for_cwd(args: &[String], cwd: Option<&str>) -> Result<()> {
+    let Some(subcommand) = args.first().map(String::as_str) else {
+        return Ok(());
+    };
+    if !matches!(subcommand, "diff" | "grep") {
+        return Ok(());
+    }
+
+    let base_dir: PathBuf = match cwd {
+        Some(dir) => PathBuf::from(dir),
+        None => std::env::current_dir().context("Cannot determine current directory for git")?,
+    };
+    let canon_cwd = crate::permissions::canonical_or_normalized(&base_dir);
+
+    if subcommand == "diff" {
+        if !is_inside_git_worktree(&canon_cwd) {
+            anyhow::bail!(
+                "git diff requires a git repository (implicit --no-index is disabled)"
+            );
+        }
+        let options_end = args.iter().position(|arg| arg == "--").unwrap_or(args.len());
+        for arg in &args[1..options_end] {
+            if !arg.starts_with('-') {
+                validate_cwd_path_arg("diff", arg, &canon_cwd, true)?;
+            }
+        }
+        if options_end < args.len() {
+            for arg in &args[options_end + 1..] {
+                validate_cwd_path_arg("diff", arg, &canon_cwd, true)?;
+            }
+        }
+    } else if subcommand == "grep" {
+        for path_arg in collect_git_grep_paths(args) {
+            validate_cwd_path_arg("grep", path_arg, &canon_cwd, false)?;
+        }
+    }
+
+    Ok(())
+}
+
+async fn drain_git_stream<R: tokio::io::AsyncRead + Unpin>(
+    reader: Option<&mut R>,
+    buf: &mut Vec<u8>,
+) -> std::io::Result<()> {
+    if let Some(reader) = reader {
+        while reader.read_buf(buf).await? > 0 {
+            buf.truncate(MAX_GIT_CAPTURED_BYTES);
+        }
+    }
+    Ok(())
 }
 
 /// Execute a git command safely using Command::new without shell.
@@ -230,13 +586,17 @@ async fn execute_git_args_with_sandbox(
     cwd: Option<&str>,
     sandbox: Option<&OsSandboxConfig>,
 ) -> Result<String> {
+    let redacted_display = crate::security::redact(display_command, None);
     if args.is_empty() || !ALLOWED_GIT_SUBCOMMANDS.contains(&args[0].as_str()) {
         anyhow::bail!(
             "Git subcommand not allowed by allowlist: {}",
-            args.first().map(String::as_str).unwrap_or(display_command)
+            args.first()
+                .map(|s| crate::security::redact(s, None))
+                .unwrap_or(redacted_display)
         );
     }
 
+    validate_git_args_for_cwd(args, cwd)?;
     let args = harden_read_only_args(args)?;
 
     let timeout = timeout.clamp(1, MAX_TIMEOUT_SECS);
@@ -258,28 +618,68 @@ async fn execute_git_args_with_sandbox(
         crate::security::configure_child(&mut cmd);
         cmd
     };
-    cmd.stdout(Stdio::piped())
+
+    #[cfg(unix)]
+    cmd.process_group(0);
+
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .kill_on_drop(true);
-
-    let child = cmd
+        .kill_on_drop(true)
         .spawn()
-        .with_context(|| format!("Failed to spawn git {}", display_command))?;
+        .with_context(|| format!("Failed to spawn git {}", redacted_display))?;
 
-    let output = match tokio::time::timeout(Duration::from_secs(timeout), child.wait_with_output()).await {
-        Ok(result) => result.with_context(|| format!("Failed to run git {}", display_command))?,
+    let pgid = child.id();
+    let mut stdout = child.stdout.take();
+    let mut stderr = child.stderr.take();
+    // Declared after `child` so dropping this future kills the entire process
+    // group before `child` is dropped or reaped.
+    #[cfg(unix)]
+    let mut pg_guard = ProcessGroupGuard::new(pgid);
+    #[cfg(not(unix))]
+    let _ = pgid;
+
+    let (mut stdout_bytes, mut stderr_bytes) = (Vec::new(), Vec::new());
+    let wait_result = tokio::time::timeout(Duration::from_secs(timeout), async {
+        tokio::try_join!(
+            drain_git_stream(stdout.as_mut(), &mut stdout_bytes),
+            drain_git_stream(stderr.as_mut(), &mut stderr_bytes),
+        )?;
+        child.wait().await
+    })
+    .await;
+
+    let status = match wait_result {
+        Ok(result) => {
+            if result.is_ok() {
+                #[cfg(unix)]
+                pg_guard.disarm();
+            } else {
+                #[cfg(unix)]
+                kill_process_group(&mut child, &mut pg_guard).await;
+                #[cfg(not(unix))]
+                kill_process_group(&mut child).await;
+            }
+            result.with_context(|| format!("Failed to run git {}", redacted_display))?
+        }
         Err(_elapsed) => {
+            #[cfg(unix)]
+            kill_process_group(&mut child, &mut pg_guard).await;
+            #[cfg(not(unix))]
+            kill_process_group(&mut child).await;
             anyhow::bail!(
                 "Command timed out after {}s and was killed: git {}\n\
                  (Increase the timeout.)",
-                timeout, display_command
+                timeout,
+                redacted_display
             );
         }
     };
 
-    let stdout_str = String::from_utf8_lossy(&output.stdout).to_string();
-    let stderr_str = String::from_utf8_lossy(&output.stderr).to_string();
-    let exit_code = output.status.code().unwrap_or(-1);
+    let stdout_str = String::from_utf8_lossy(&stdout_bytes).to_string();
+    let stderr_str = String::from_utf8_lossy(&stderr_bytes).to_string();
+    let exit_code = status.code().unwrap_or(-1);
 
     let mut combined = String::new();
     if !stdout_str.is_empty() {
@@ -292,6 +692,7 @@ async fn execute_git_args_with_sandbox(
         combined.push_str(&stderr_str);
     }
 
+    let combined = crate::security::redact(&combined, None);
     let combined = truncate_or_offload("git", &combined, MAX_GIT_OUTPUT_CHARS);
 
     if exit_code != 0 {
@@ -905,6 +1306,204 @@ mod tests {
         let dir = temp_repo();
         let error = execute_git_command("show missing-revision", 30, dir.to_str()).await.unwrap_err();
         assert!(error.to_string().contains("exited with code"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn git_diff_blocks_implicit_no_index_external_and_secret_paths() {
+        let repo = temp_repo();
+        let outside_dir = std::env::temp_dir().join(format!(
+            "cricket-git-outside-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&outside_dir).unwrap();
+        let outside_file = outside_dir.join("outside.txt");
+        std::fs::write(&outside_file, "outside-secret\n").unwrap();
+
+        Command::new("git").args(["config", "user.name", "Test User"]).current_dir(&repo).output().unwrap();
+        Command::new("git").args(["config", "user.email", "test@example.invalid"]).current_dir(&repo).output().unwrap();
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        std::fs::write(repo.join("src/a.rs"), "fn a() {}\n").unwrap();
+        std::fs::write(repo.join(".env"), "API=1\n").unwrap();
+        Command::new("git").args(["add", "src/a.rs"]).current_dir(&repo).output().unwrap();
+        Command::new("git").args(["commit", "-m", "init"]).current_dir(&repo).output().unwrap();
+        std::fs::write(repo.join("src/a.rs"), "fn a() { 1; }\n").unwrap();
+
+        // Legitimate diffs must continue to work.
+        let d1 = execute_git_command("diff HEAD", 30, repo.to_str()).await.unwrap();
+        assert!(d1.contains("fn a() { 1; }"));
+        let d2 = execute_git_command("diff src/a.rs", 30, repo.to_str()).await.unwrap();
+        assert!(d2.contains("fn a() { 1; }"));
+        let d3 = execute_git_command("diff -- src/a.rs", 30, repo.to_str()).await.unwrap();
+        assert!(d3.contains("fn a() { 1; }"));
+        let d4 = execute_git_command("diff HEAD..HEAD", 30, repo.to_str()).await.unwrap();
+        assert!(d4.is_empty());
+
+        // /dev/null, external absolute paths, .. escapes, and secret paths must be rejected (even after --).
+        let abs_cmd = format!("diff {} /dev/null", outside_file.display());
+        let abs_after_sep = format!("diff -- {} src/a.rs", outside_file.display());
+        for bad in [
+            "diff /dev/null src/a.rs",
+            "diff -- /dev/null src/a.rs",
+            abs_cmd.as_str(),
+            abs_after_sep.as_str(),
+            "diff ../outside.txt src/a.rs",
+            "diff -- ../outside.txt",
+            "diff .env",
+            "diff HEAD -- .env",
+        ] {
+            assert!(
+                execute_git_command(bad, 30, repo.to_str()).await.is_err(),
+                "expected git command to be rejected: {bad}"
+            );
+        }
+
+        // Running git diff outside any git repo must be rejected (prevents implicit --no-index).
+        assert!(
+            execute_git_command("diff outside.txt outside.txt", 30, outside_dir.to_str())
+                .await
+                .is_err()
+        );
+
+        std::fs::remove_dir_all(&repo).ok();
+        std::fs::remove_dir_all(&outside_dir).ok();
+    }
+
+    #[tokio::test]
+    async fn git_grep_blocks_dangerous_flags_and_secret_or_external_paths() {
+        let repo = temp_repo();
+        Command::new("git").args(["config", "user.name", "Test User"]).current_dir(&repo).output().unwrap();
+        Command::new("git").args(["config", "user.email", "test@example.invalid"]).current_dir(&repo).output().unwrap();
+        std::fs::write(repo.join("lib.rs"), "const key: i32 = 42;\n").unwrap();
+        Command::new("git").args(["add", "lib.rs"]).current_dir(&repo).output().unwrap();
+        Command::new("git").args(["commit", "-m", "init"]).current_dir(&repo).output().unwrap();
+
+        // Searching for the pattern "key" (not a pathspec) must still work!
+        let found = execute_git_command("grep key", 30, repo.to_str()).await.unwrap();
+        assert!(found.contains("lib.rs"));
+
+        // Dangerous grep flags & secret/external targets must be rejected.
+        for bad in [
+            "grep --no-index foo /etc",
+            "grep --untracked foo",
+            "grep --no-exclude-standard foo",
+            "grep --textconv foo",
+            "grep -O foo",
+            "grep --open-files-in-pager=sh foo",
+            "grep -f /etc/passwd",
+            "grep --file=/etc/passwd",
+            "grep -f .env",
+            "grep foo .env",
+            "grep foo -- .env",
+            "grep foo -- ../outside",
+        ] {
+            assert!(
+                execute_git_command(bad, 30, repo.to_str()).await.is_err(),
+                "expected git grep to be rejected: {bad}"
+            );
+        }
+
+        std::fs::remove_dir_all(&repo).ok();
+    }
+
+    #[test]
+    fn blocks_shell_executing_git_flags_and_bisect_run() {
+        let blocked_cases: &[&[&str]] = &[
+            &["fetch", "--upload-pack", "sh -c id"],
+            &["fetch", "--upload-pack=sh -c id"],
+            &["pull", "--upload-pack=id"],
+            &["clone", "--upload-pack=id", "repo"],
+            &["clone", "-u", "id", "repo"],
+            &["clone", "-uid", "repo"],
+            &["clone", "-qu", "id", "repo"],
+            &["clone", "-c", "core.fsmonitor=id", "repo"],
+            &["clone", "-ccore.fsmonitor=id", "repo"],
+            &["clone", "-qc", "core.fsmonitor=id", "repo"],
+            &["clone", "--config", "core.fsmonitor=id", "repo"],
+            &["clone", "--config=core.fsmonitor=id", "repo"],
+            &["push", "--receive-pack", "id"],
+            &["push", "--receive-pack=id"],
+            &["push", "--exec=id"],
+            &["rebase", "--exec", "id"],
+            &["rebase", "--exec=id"],
+            &["rebase", "-x", "id"],
+            &["rebase", "-xid"],
+            &["rebase", "-ix", "id"],
+            &["bisect", "run", "./pwn.sh"],
+            &["bisect", "--no-checkout", "run", "./pwn.sh"],
+        ];
+
+        for case in blocked_cases {
+            let owned: Vec<String> = case.iter().map(|s| (*s).to_string()).collect();
+            assert!(
+                harden_read_only_args(&owned).is_err(),
+                "expected git args to be blocked: {case:?}"
+            );
+        }
+
+        // Benign usages remain allowed (e.g. flags after `--`, or `bisect good run`).
+        assert!(harden_read_only_args(&["bisect".into(), "good".into(), "run".into()]).is_ok());
+        assert!(harden_read_only_args(&["clone".into(), "--".into(), "--config=foo".into()]).is_ok());
+        assert!(harden_read_only_args(&["rebase".into(), "main".into()]).is_ok());
+    }
+
+    #[tokio::test]
+    async fn git_output_and_errors_redact_registered_secrets() {
+        let dir = temp_repo();
+        let secret = "cricket-git-test-secret-token-xyz789";
+        crate::security::register_secret(secret);
+
+        Command::new("git").args(["config", "user.name", "Test User"]).current_dir(&dir).output().unwrap();
+        Command::new("git").args(["config", "user.email", "test@example.invalid"]).current_dir(&dir).output().unwrap();
+        std::fs::write(dir.join("note.txt"), format!("token={secret}\n")).unwrap();
+        Command::new("git").args(["add", "note.txt"]).current_dir(&dir).output().unwrap();
+        Command::new("git").args(["commit", "-m", "add note"]).current_dir(&dir).output().unwrap();
+
+        let out = execute_git_command("show HEAD", 30, dir.to_str()).await.unwrap();
+        assert!(!out.contains(secret), "secret leaked in git stdout: {out}");
+        assert!(out.contains("<redacted>"), "expected <redacted> in output: {out}");
+
+        // Error output containing the secret (e.g. nonexistent rev) must also be redacted.
+        let err = execute_git_command(&format!("show {secret}"), 30, dir.to_str())
+            .await
+            .unwrap_err();
+        let err_str = format!("{err:#}");
+        assert!(!err_str.contains(secret), "secret leaked in git error: {err_str}");
+
+        crate::security::unregister_secret(secret);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn git_timeout_kills_process_group_including_grandchildren() {
+        let dir = temp_repo();
+        let marker = dir.join("grandchild-survived");
+        let hook_path = dir.join(".git/hooks/pre-commit");
+        std::fs::write(
+            &hook_path,
+            format!("#!/bin/sh\n(sleep 1.5; touch '{}') & wait\n", marker.display()),
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&hook_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        Command::new("git").args(["config", "user.name", "Test User"]).current_dir(&dir).output().unwrap();
+        Command::new("git").args(["config", "user.email", "test@example.invalid"]).current_dir(&dir).output().unwrap();
+        std::fs::write(dir.join("a.txt"), "hello\n").unwrap();
+        Command::new("git").args(["add", "a.txt"]).current_dir(&dir).output().unwrap();
+
+        let err = execute_git_command("commit -m test", 1, dir.to_str())
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("timed out"), "got: {err}");
+
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert!(
+            !marker.exists(),
+            "grandchild process survived git timeout and created marker"
+        );
+
         std::fs::remove_dir_all(&dir).ok();
     }
 }

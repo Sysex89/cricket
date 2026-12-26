@@ -143,11 +143,14 @@ pub fn parse_plan_items(args: &HashMap<String, Value>) -> Result<Vec<PlanItem>> 
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .ok_or_else(|| anyhow::anyhow!("items[{}].task must be a non-empty string", idx))?;
-        let status_str = obj
-            .get("status")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .unwrap_or("pending");
+        let status_str = match obj.get("status") {
+            None | Some(Value::Null) => "pending",
+            Some(Value::String(s)) => s.trim(),
+            Some(_) => bail!(
+                "items[{}].status must be a string ('pending', 'in_progress', or 'done')",
+                idx
+            ),
+        };
         let status = match status_str {
             "pending" => PlanItemStatus::Pending,
             "in_progress" => PlanItemStatus::InProgress,
@@ -164,4 +167,46 @@ pub fn parse_plan_items(args: &HashMap<String, Value>) -> Result<Vec<PlanItem>> 
         });
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args_with(items: Value) -> HashMap<String, Value> {
+        let mut map = HashMap::new();
+        map.insert("items".to_string(), items);
+        map
+    }
+
+    #[test]
+    fn parse_plan_items_defaults_only_missing_or_null_status() {
+        let items = parse_plan_items(&args_with(json!([
+            {"task": "Step 1"},
+            {"task": "Step 2", "status": null},
+            {"task": "Step 3", "status": " in_progress "},
+            {"task": "Step 4", "status": "done"}
+        ])))
+        .unwrap();
+        assert_eq!(items.len(), 4);
+        assert_eq!(items[0].status, PlanItemStatus::Pending);
+        assert_eq!(items[1].status, PlanItemStatus::Pending);
+        assert_eq!(items[2].status, PlanItemStatus::InProgress);
+        assert_eq!(items[3].status, PlanItemStatus::Done);
+    }
+
+    #[test]
+    fn parse_plan_items_rejects_non_string_status() {
+        for bad in [json!(123), json!(true), json!({}), json!(["pending"])] {
+            let err = parse_plan_items(&args_with(json!([
+                {"task": "Step 1", "status": bad}
+            ])))
+            .unwrap_err()
+            .to_string();
+            assert!(
+                err.contains("items[0].status must be a string"),
+                "unexpected error for {bad}: {err}"
+            );
+        }
+    }
 }

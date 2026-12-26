@@ -885,6 +885,18 @@ fn sanitize_oauth_error(text: &str, code: &str, verifier: &str) -> String {
     out
 }
 
+fn browser_launch_spec(target_os: &str, url: &str) -> Option<(&'static str, Vec<String>)> {
+    match target_os {
+        "linux" => Some(("xdg-open", vec![url.to_string()])),
+        "macos" => Some(("open", vec![url.to_string()])),
+        "windows" => Some((
+            "rundll32",
+            vec!["url.dll,FileProtocolHandler".to_string(), url.to_string()],
+        )),
+        _ => None,
+    }
+}
+
 fn try_open_browser(url: &str) -> Result<()> {
     #[cfg(target_os = "linux")]
     {
@@ -897,42 +909,20 @@ fn try_open_browser(url: &str) -> Result<()> {
         if !has_display {
             anyhow::bail!("No DISPLAY/WAYLAND_DISPLAY available");
         }
-        StdCommand::new("xdg-open")
-            .arg(url)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .context("Failed to launch xdg-open")?;
-        Ok(())
     }
-    #[cfg(target_os = "macos")]
-    {
-        StdCommand::new("open")
-            .arg(url)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .context("Failed to launch open")?;
-        Ok(())
-    }
-    #[cfg(target_os = "windows")]
-    {
-        StdCommand::new("cmd")
-            .args(["/C", "start", "", url])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .context("Failed to launch browser")?;
-        Ok(())
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
-    {
-        let _ = url;
+
+    let Some((program, args)) = browser_launch_spec(std::env::consts::OS, url) else {
         anyhow::bail!("Browser launch unsupported on this platform");
-    }
+    };
+
+    StdCommand::new(program)
+        .args(&args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .with_context(|| format!("Failed to launch {program}"))?;
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -2065,5 +2055,29 @@ mod tests {
         let masked = mask_key_preview(full);
         assert_eq!(masked, "sk-o...7890");
         assert!(!masked.contains("abcdef"));
+    }
+
+    #[test]
+    fn windows_browser_launch_avoids_cmd_and_preserves_ampersand_query_params() {
+        let oauth_url = "https://openrouter.ai/auth?callback_url=http%3A%2F%2F127.0.0.1%3A3000%2Fcb&code_challenge=abc123&code_challenge_method=S256";
+        let (prog, args) = browser_launch_spec("windows", oauth_url).unwrap();
+        assert_eq!(prog, "rundll32");
+        assert_ne!(prog, "cmd");
+        assert_eq!(
+            args,
+            vec![
+                "url.dll,FileProtocolHandler".to_string(),
+                oauth_url.to_string(),
+            ]
+        );
+        assert_eq!(
+            browser_launch_spec("linux", oauth_url),
+            Some(("xdg-open", vec![oauth_url.to_string()]))
+        );
+        assert_eq!(
+            browser_launch_spec("macos", oauth_url),
+            Some(("open", vec![oauth_url.to_string()]))
+        );
+        assert!(browser_launch_spec("plan9", oauth_url).is_none());
     }
 }

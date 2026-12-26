@@ -300,6 +300,145 @@ pub fn restore_tree(repo_root: &Path, entry: &GitUndoEntry) -> Result<RestoreSum
     })
 }
 
+/// Parse a single Git C-quoted path (`"..."`), decoding standard C escapes and
+/// octal byte sequences (`\303\251` -> UTF-8 `é`). Returns the decoded path
+/// and the unparsed remainder of `input`.
+fn parse_git_c_quoted(input: &str) -> Option<(String, &str)> {
+    let bytes = input.as_bytes();
+    if bytes.first() != Some(&b'"') {
+        return None;
+    }
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 1;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => {
+                let decoded = String::from_utf8_lossy(&out).into_owned();
+                return Some((decoded, &input[i + 1..]));
+            }
+            b'\\' => {
+                i += 1;
+                if i >= bytes.len() {
+                    break;
+                }
+                match bytes[i] {
+                    b'\\' => out.push(b'\\'),
+                    b'"' => out.push(b'"'),
+                    b'a' => out.push(0x07),
+                    b'b' => out.push(0x08),
+                    b'f' => out.push(0x0c),
+                    b'n' => out.push(b'\n'),
+                    b'r' => out.push(b'\r'),
+                    b't' => out.push(b'\t'),
+                    b'v' => out.push(0x0b),
+                    b'0'..=b'7' => {
+                        let mut val = (bytes[i] - b'0') as u16;
+                        for _ in 0..2 {
+                            if i + 1 < bytes.len() && matches!(bytes[i + 1], b'0'..=b'7') {
+                                i += 1;
+                                val = val * 8 + (bytes[i] - b'0') as u16;
+                            } else {
+                                break;
+                            }
+                        }
+                        out.push((val & 0xff) as u8);
+                    }
+                    other => out.push(other),
+                }
+                i += 1;
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    // Unterminated quote: return best-effort decoded prefix so secret checks still run.
+    Some((String::from_utf8_lossy(&out).into_owned(), ""))
+}
+
+/// Extract the unquoted file paths (without leading `a/` or `b/`) from the
+/// portion of a unified diff header following `"diff --git "`.
+fn parse_diff_git_header_paths(rest: &str) -> Vec<String> {
+    let strip_ab = |s: &str| -> String {
+        s.strip_prefix("a/")
+            .or_else(|| s.strip_prefix("b/"))
+            .unwrap_or(s)
+            .to_string()
+    };
+
+    let rest = rest.trim();
+    if rest.is_empty() {
+        return Vec::new();
+    }
+
+    // Case 1: Left path is C-quoted (`"a/..." ...`).
+    if rest.starts_with('"') {
+        let mut paths = Vec::new();
+        if let Some((left, rem)) = parse_git_c_quoted(rest) {
+            paths.push(strip_ab(&left));
+            let rem = rem.trim_start();
+            if !rem.is_empty() {
+                if rem.starts_with('"') {
+                    if let Some((right, _)) = parse_git_c_quoted(rem) {
+                        paths.push(strip_ab(&right));
+                    }
+                } else {
+                    paths.push(strip_ab(rem));
+                }
+            }
+        }
+        return paths;
+    }
+
+    // Case 2: Left path is unquoted, right path is C-quoted (`a/... "b/..."`).
+    if let Some(quote_idx) = rest.find('"') {
+        let mut paths = Vec::new();
+        let left = rest[..quote_idx].trim_end();
+        if !left.is_empty() {
+            paths.push(strip_ab(left));
+        }
+        if let Some((right, _)) = parse_git_c_quoted(&rest[quote_idx..]) {
+            paths.push(strip_ab(&right));
+        }
+        return paths;
+    }
+
+    // Case 3: Both paths are unquoted (`a/<p> b/<q>`).
+    // Fast exact match when old and new paths are identical (handles spaces and
+    // even filenames containing `" b/"`).
+    if rest.len() % 2 == 1 {
+        let mid = rest.len() / 2;
+        if rest.as_bytes()[mid] == b' ' {
+            let left = &rest[..mid];
+            let right = &rest[mid + 1..];
+            if let (Some(l), Some(r)) = (left.strip_prefix("a/"), right.strip_prefix("b/")) {
+                if l == r {
+                    return vec![l.to_string()];
+                }
+            }
+        }
+    }
+
+    // Fallback for unquoted renames (`a/<old> b/<new>`): collect candidate splits at `" b/"`.
+    let mut paths = Vec::new();
+    let mut search_from = 0;
+    while let Some(rel_idx) = rest[search_from..].find(" b/") {
+        let split_at = search_from + rel_idx;
+        let left = &rest[..split_at];
+        let right = &rest[split_at + 1..];
+        paths.push(strip_ab(left));
+        paths.push(strip_ab(right));
+        search_from = split_at + 3;
+    }
+    if !paths.is_empty() {
+        return paths;
+    }
+
+    // Last resort: whitespace split.
+    rest.split_whitespace().map(strip_ab).collect()
+}
+
 /// Filter a unified git diff to redact any secret-named file sections and
 /// apply runtime secret redaction, capping output at [`MAX_DIFF_PREVIEW_LINES`].
 fn sanitize_unified_diff(raw: &str) -> Vec<String> {
@@ -309,12 +448,9 @@ fn sanitize_unified_diff(raw: &str) -> Vec<String> {
 
     for line in raw.lines() {
         if let Some(rest) = line.strip_prefix("diff --git ") {
-            skip_secret_section = rest
-                .split_whitespace()
-                .any(|tok| {
-                    let trimmed = tok.strip_prefix("a/").or_else(|| tok.strip_prefix("b/")).unwrap_or(tok);
-                    crate::security::is_secret_path(Path::new(trimmed))
-                });
+            skip_secret_section = parse_diff_git_header_paths(rest)
+                .iter()
+                .any(|p| crate::security::is_secret_path(Path::new(p)));
             if skip_secret_section {
                 out.push("[secret file diff redacted]".to_string());
                 continue;
@@ -409,6 +545,8 @@ pub fn preview_restore(repo_root: &Path, entry: &GitUndoEntry) -> Result<UndoPre
     // Reverse patch (`after_tree -> before_tree`) shows exactly what undo applies.
     let patch_out = git_cmd(repo_root)
         .args([
+            "-c",
+            "core.quotePath=false",
             "diff-tree",
             "-p",
             "--no-renames",
@@ -446,7 +584,15 @@ pub fn workspace_diff(repo_root: &Path) -> Result<Vec<String>> {
     let mut lines = Vec::new();
     if has_head {
         let out = git_cmd(repo_root)
-            .args(["diff", "HEAD", "--", ".", ":(exclude).cricket"])
+            .args([
+                "-c",
+                "core.quotePath=false",
+                "diff",
+                "HEAD",
+                "--",
+                ".",
+                ":(exclude).cricket",
+            ])
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .output()
@@ -459,8 +605,23 @@ pub fn workspace_diff(repo_root: &Path) -> Result<Vec<String>> {
     } else {
         // Unborn branch: combine staged and unstaged diffs.
         for args in [
-            &["diff", "--cached", "--", ".", ":(exclude).cricket"][..],
-            &["diff", "--", ".", ":(exclude).cricket"][..],
+            &[
+                "-c",
+                "core.quotePath=false",
+                "diff",
+                "--cached",
+                "--",
+                ".",
+                ":(exclude).cricket",
+            ][..],
+            &[
+                "-c",
+                "core.quotePath=false",
+                "diff",
+                "--",
+                ".",
+                ":(exclude).cricket",
+            ][..],
         ] {
             let out = git_cmd(repo_root)
                 .args(args)
@@ -666,5 +827,103 @@ mod tests {
             std::fs::read_to_string(root.join("app.rs")).unwrap(),
             "fn main() { println!(\"v1\"); }\n"
         );
+    }
+
+    #[test]
+    fn sanitize_unified_diff_redacts_secret_paths_with_spaces_and_c_quoting() {
+        let raw = "\
+diff --git a/my dir/.env b/my dir/.env
+--- a/my dir/.env
++++ b/my dir/.env
+@@ -1 +1 @@
++SPACE_SECRET=leak1
+diff --git \"a/my dir/.env\" \"b/my dir/.env\"
+--- \"a/my dir/.env\"
++++ \"b/my dir/.env\"
+@@ -1 +1 @@
++QUOTED_SPACE_SECRET=leak2
+diff --git \"a/caf\\303\\251/.env\" \"b/caf\\303\\251/.env\"
+--- \"a/caf\\303\\251/.env\"
++++ \"b/caf\\303\\251/.env\"
+@@ -1 +1 @@
++NON_ASCII_SECRET=leak3
+diff --git \"a/caf\\303\\251/my key.pem\" \"b/caf\\303\\251/my key.pem\"
+--- \"a/caf\\303\\251/my key.pem\"
++++ \"b/caf\\303\\251/my key.pem\"
+@@ -1 +1 @@
++PEM_SECRET=leak4
+diff --git a/my dir/safe.rs b/my dir/safe.rs
+--- a/my dir/safe.rs
++++ b/my dir/safe.rs
+@@ -1 +1 @@
++pub fn ok() {}
+diff --git \"a/caf\\303\\251/safe.rs\" \"b/caf\\303\\251/safe.rs\"
+--- \"a/caf\\303\\251/safe.rs\"
++++ \"b/caf\\303\\251/safe.rs\"
+@@ -1 +1 @@
++pub fn cafe_ok() {}
+";
+
+        let sanitized = sanitize_unified_diff(raw).join("\n");
+        for leak in ["SPACE_SECRET", "QUOTED_SPACE_SECRET", "NON_ASCII_SECRET", "PEM_SECRET"] {
+            assert!(
+                !sanitized.contains(leak),
+                "secret {leak} leaked through sanitize_unified_diff:\n{sanitized}"
+            );
+        }
+        assert_eq!(
+            sanitized.matches("[secret file diff redacted]").count(),
+            4,
+            "expected all 4 secret sections redacted:\n{sanitized}"
+        );
+        assert!(sanitized.contains("pub fn ok() {}"));
+        assert!(sanitized.contains("pub fn cafe_ok() {}"));
+    }
+
+    #[test]
+    fn workspace_diff_and_preview_restore_redact_spaced_and_non_ascii_secret_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        init_repo(&root);
+
+        let spaced_dir = root.join("my dir");
+        let utf8_dir = root.join("café");
+        std::fs::create_dir_all(&spaced_dir).unwrap();
+        std::fs::create_dir_all(&utf8_dir).unwrap();
+        std::fs::write(spaced_dir.join(".env"), "OLD_SPACE=1\n").unwrap();
+        std::fs::write(utf8_dir.join(".env"), "OLD_UTF8=1\n").unwrap();
+        std::fs::write(utf8_dir.join("note.txt"), "hello v0\n").unwrap();
+        Command::new("git")
+            .arg("-C")
+            .arg(&root)
+            .args(["add", "."])
+            .output()
+            .unwrap();
+        Command::new("git")
+            .arg("-C")
+            .arg(&root)
+            .args(["commit", "-q", "-m", "init"])
+            .output()
+            .unwrap();
+
+        let before_tree = capture_tree(&root).unwrap();
+        std::fs::write(spaced_dir.join(".env"), "NEW_SPACE_SECRET=leak\n").unwrap();
+        std::fs::write(utf8_dir.join(".env"), "NEW_UTF8_SECRET=leak\n").unwrap();
+        std::fs::write(utf8_dir.join("note.txt"), "hello v1\n").unwrap();
+        let after_tree = capture_tree(&root).unwrap();
+
+        let diff = workspace_diff(&root).unwrap().join("\n");
+        assert!(!diff.contains("NEW_SPACE_SECRET"), "spaced .env leaked: {diff}");
+        assert!(!diff.contains("NEW_UTF8_SECRET"), "non-ASCII .env leaked: {diff}");
+        assert!(diff.contains("+hello v1"), "non-secret UTF-8 file should show: {diff}");
+
+        let entry = GitUndoEntry {
+            before_tree,
+            after_tree,
+        };
+        let preview = preview_restore(&root, &entry).unwrap().diff_lines.join("\n");
+        assert!(!preview.contains("NEW_SPACE_SECRET"), "spaced .env leaked in preview: {preview}");
+        assert!(!preview.contains("NEW_UTF8_SECRET"), "non-ASCII .env leaked in preview: {preview}");
+        assert!(preview.contains("+hello v0"), "non-secret UTF-8 file should show in preview: {preview}");
     }
 }

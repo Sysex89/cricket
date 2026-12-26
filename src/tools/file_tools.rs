@@ -2,9 +2,10 @@ use anyhow::{Context, Result};
 use async_trait::async_trait;
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::fs;
-use std::io::{BufRead, BufReader};
-use std::path::PathBuf;
+use std::fs::{self, OpenOptions};
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::{offload::truncate_or_offload, Tool};
 use crate::security::is_secret_path;
@@ -641,6 +642,7 @@ fn replace_line_span(
         .find(|e| !e.is_empty())
         .unwrap_or("\n");
 
+    let has_trailing_eol = replacement.ends_with("\r\n") || replacement.ends_with('\n');
     let body = replacement
         .strip_suffix("\r\n")
         .or_else(|| replacement.strip_suffix('\n'))
@@ -652,7 +654,15 @@ fn replace_line_span(
         .collect::<Vec<_>>()
         .join(eol);
 
-    format!("{}{}{}{}", prefix, normalized, span_end_eol, suffix)
+    let trailing_eol = if !span_end_eol.is_empty() {
+        span_end_eol
+    } else if has_trailing_eol {
+        eol
+    } else {
+        ""
+    };
+
+    format!("{}{}{}{}", prefix, normalized, trailing_eol, suffix)
 }
 
 /// Pure edit planner shared by `edit_file` / `edit_file_with_anchors` and
@@ -870,6 +880,89 @@ pub async fn read_file(path: &str, offset: usize, limit: Option<usize>) -> Resul
     Ok(truncate_or_offload("read_file", &output, MAX_FILE_OUTPUT_CHARS))
 }
 
+/// Atomically write `content` to `path` via a uniquely named temporary file
+/// (`create_new(true)`) in the same parent directory, preserving existing file
+/// permissions when overwriting a regular file and cleaning up the temp file on
+/// any failure. Existing symlinks resolve to their target when possible (or
+/// fall back to direct writes for dangling links) so symlink semantics remain
+/// intact.
+fn atomic_write_file(path: &Path, content: &str) -> Result<()> {
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    let target: PathBuf = match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => match fs::canonicalize(path) {
+            Ok(resolved) if resolved.is_file() => resolved,
+            _ => {
+                fs::write(path, content)?;
+                return Ok(());
+            }
+        },
+        _ => path.to_path_buf(),
+    };
+
+    let existing_perms = fs::symlink_metadata(&target)
+        .ok()
+        .filter(|m| m.file_type().is_file())
+        .map(|m| m.permissions());
+
+    let parent = target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+
+    let pid = std::process::id();
+    let (mut file, tmp_path) = {
+        let mut created = None;
+        for _ in 0..128 {
+            let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let mut rand_bytes = [0u8; 4];
+            let _ = getrandom::getrandom(&mut rand_bytes);
+            let rand_hex = u32::from_ne_bytes(rand_bytes);
+            let candidate = parent.join(format!(".cricket-tmp-{pid}-{seq}-{rand_hex:08x}"));
+            match OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&candidate)
+            {
+                Ok(f) => {
+                    created = Some((f, candidate));
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e.into()),
+            }
+        }
+        created.ok_or_else(|| {
+            anyhow::anyhow!(
+                "Failed to create unique temporary file in {}",
+                parent.display()
+            )
+        })?
+    };
+
+    let write_res: Result<()> = (|| {
+        if let Some(perms) = existing_perms {
+            file.set_permissions(perms)?;
+        }
+        file.write_all(content.as_bytes())?;
+        file.flush()?;
+        Ok(())
+    })();
+
+    drop(file);
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    if let Err(err) = fs::rename(&tmp_path, &target) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err.into());
+    }
+
+    Ok(())
+}
+
 /// Write content to a file
 pub async fn write_file(path: &str, content: &str, overwrite: bool) -> Result<String> {
     let path = PathBuf::from(path);
@@ -893,7 +986,7 @@ pub async fn write_file(path: &str, content: &str, overwrite: bool) -> Result<St
         }
     }
 
-    fs::write(&path, content)
+    atomic_write_file(&path, content)
         .with_context(|| format!("Failed to write file: {}", path.display()))?;
 
     let mut msg = format!("Successfully wrote {} bytes to {}", content.len(), path.display());
@@ -951,7 +1044,7 @@ pub async fn edit_file_with_anchors(
         _ => err,
     })?;
 
-    fs::write(&path, &outcome.updated)
+    atomic_write_file(&path, &outcome.updated)
         .with_context(|| format!("Failed to write file: {}", path.display()))?;
 
     let plural = if outcome.replacements == 1 { "" } else { "s" };
@@ -1551,10 +1644,37 @@ mod tests {
         fs::write(&file, "a\r\nb\r\nc\r\nd").unwrap();
         let start = format!("2:{}", line_hash("b"));
         let end = format!("4:{}", line_hash("d"));
-        edit_file_with_anchors(p, None, "B1\nB2\n", false, Some(&start), Some(&end))
+        edit_file_with_anchors(p, None, "B1\nB2", false, Some(&start), Some(&end))
             .await
             .unwrap();
         assert_eq!(fs::read_to_string(&file).unwrap(), "a\r\nB1\r\nB2");
+
+        // Multi-line replacement on final line without trailing newline preserves explicit trailing newline (in file's EOL style)
+        fs::write(&file, "a\r\nb\r\nc\r\nd").unwrap();
+        edit_file_with_anchors(p, None, "B1\nB2\n", false, Some(&start), Some(&end))
+            .await
+            .unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), "a\r\nB1\r\nB2\r\n");
+
+        // Editing final line without trailing newline: replacing with "\n", "b\n", or "x\n" preserves the newline
+        fs::write(&file, "a\nb").unwrap();
+        let b2 = format!("2:{}", line_hash("b"));
+        edit_file_with_anchors(p, None, "\n", false, Some(&b2), None)
+            .await
+            .unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), "a\n\n");
+
+        fs::write(&file, "a\nb").unwrap();
+        edit_file_with_anchors(p, None, "b\n", false, Some(&b2), None)
+            .await
+            .unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), "a\nb\n");
+
+        fs::write(&file, "a\nb").unwrap();
+        edit_file_with_anchors(p, None, "x\n", false, Some(&b2), None)
+            .await
+            .unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), "a\nx\n");
 
         // Deletion leaves no spurious blank line (trailing newline preserved)
         fs::write(&file, "a\nb\nc\n").unwrap();
@@ -1694,6 +1814,54 @@ mod tests {
             fs::read_to_string(&file).unwrap(),
             "fn a() {\n2:aa|    let x = 4;\n    // keep literal\n}\n"
         );
+
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn atomic_writes_preserve_permissions_symlinks_and_clean_up_temps() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = temp_dir("atomic-write");
+        let script = dir.join("run.sh");
+        let p = script.to_str().unwrap();
+
+        write_file(p, "#!/bin/sh\necho v1\n", false).await.unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Overwriting via write_file preserves mode and leaves no temp files.
+        write_file(p, "#!/bin/sh\necho v2\n", true).await.unwrap();
+        assert_eq!(fs::read_to_string(&script).unwrap(), "#!/bin/sh\necho v2\n");
+        assert_eq!(fs::metadata(&script).unwrap().permissions().mode() & 0o777, 0o755);
+
+        // Editing via edit_file preserves mode and leaves no temp files.
+        edit_file(p, "echo v2", "echo v3", false).await.unwrap();
+        assert_eq!(fs::read_to_string(&script).unwrap(), "#!/bin/sh\necho v3\n");
+        assert_eq!(fs::metadata(&script).unwrap().permissions().mode() & 0o777, 0o755);
+
+        // Symlink overwrite updates target atomically without replacing the symlink itself.
+        let link = dir.join("alias.sh");
+        std::os::unix::fs::symlink(&script, &link).unwrap();
+        write_file(link.to_str().unwrap(), "#!/bin/sh\necho v4\n", true)
+            .await
+            .unwrap();
+        assert!(fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+        assert_eq!(fs::read_to_string(&script).unwrap(), "#!/bin/sh\necho v4\n");
+        assert_eq!(fs::metadata(&script).unwrap().permissions().mode() & 0o777, 0o755);
+
+        // Failed rename over a directory cleans up its temp file.
+        let sub = dir.join("a_dir");
+        fs::create_dir(&sub).unwrap();
+        assert!(write_file(sub.to_str().unwrap(), "nope", true).await.is_err());
+
+        // No stray `.cricket-tmp-*` files remain.
+        let leftovers: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".cricket-tmp-"))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover temp files: {leftovers:?}");
 
         fs::remove_dir_all(&dir).ok();
     }

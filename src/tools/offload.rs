@@ -10,8 +10,8 @@ use anyhow::{bail, ensure, Context, Result};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use crate::security::redact;
 
@@ -28,9 +28,16 @@ pub const DEFAULT_MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
 
 const SCRATCH_PARENT: &str = ".cricket";
 const SCRATCH_SUBDIR: &str = "scratch";
+const CAP_NOTICE: &[u8] = b"\n... [scratch file capped]\n";
 
 tokio::task_local! {
     static CURRENT_OFFLOADER: Arc<OutputOffloader>;
+}
+
+#[derive(Debug, Default)]
+struct QuotaUsage {
+    files_written: usize,
+    bytes_written: u64,
 }
 
 /// Manages session-scoped scratch files inside `<root>/.cricket/scratch/<sid>`.
@@ -44,8 +51,7 @@ pub struct OutputOffloader {
     max_total_bytes: u64,
     max_file_bytes: u64,
     next_seq: AtomicUsize,
-    files_written: AtomicUsize,
-    bytes_written: AtomicU64,
+    usage: Mutex<QuotaUsage>,
 }
 
 impl OutputOffloader {
@@ -67,8 +73,7 @@ impl OutputOffloader {
             max_total_bytes: DEFAULT_MAX_TOTAL_BYTES,
             max_file_bytes: DEFAULT_MAX_FILE_BYTES,
             next_seq: AtomicUsize::new(1),
-            files_written: AtomicUsize::new(0),
-            bytes_written: AtomicU64::new(0),
+            usage: Mutex::new(QuotaUsage::default()),
         }
     }
 
@@ -89,65 +94,113 @@ impl OutputOffloader {
 
     /// Spill `text` (after redacting known API keys) to a private `0o600` file
     /// and return its project-relative path (forward-slash display form).
+    #[cfg(test)]
     pub fn save(&self, tool_name: &str, text: &str) -> Result<(String, usize, bool)> {
         ensure!(self.enabled, "output offloading is disabled");
-        ensure!(
-            self.files_written.load(Ordering::Relaxed) < self.max_files,
-            "scratch file count quota reached"
-        );
-        ensure!(
-            self.bytes_written.load(Ordering::Relaxed) < self.max_total_bytes,
-            "scratch byte quota reached"
-        );
+        let redacted = redact(text, self.explicit_key.as_deref());
+        self.save_redacted(tool_name, &redacted)
+    }
+
+    fn save_redacted(&self, tool_name: &str, redacted: &str) -> Result<(String, usize, bool)> {
+        ensure!(self.enabled, "output offloading is disabled");
 
         let safe_session = sanitize_segment(&self.session_id);
         let safe_tool = sanitize_segment(tool_name);
-        let dot_dir = self.root.join(SCRATCH_PARENT);
-        let scratch_dir = dot_dir.join(SCRATCH_SUBDIR);
-        let sess_dir = scratch_dir.join(&safe_session);
-
-        ensure_real_dir(&dot_dir)?;
-        ensure_real_dir(&scratch_dir)?;
-        ensure_real_dir(&sess_dir)?;
-
-        let redacted = redact(text, self.explicit_key.as_deref());
         let line_count = redacted.lines().count();
 
-        let remaining_budget = self
-            .max_total_bytes
-            .saturating_sub(self.bytes_written.load(Ordering::Relaxed));
-        let cap = self.max_file_bytes.min(remaining_budget) as usize;
-        let (payload, file_capped) = cap_utf8(&redacted, cap);
+        let (payload_len, write_cap_notice, file_capped, reserved_bytes) = {
+            let mut usage = self
+                .usage
+                .lock()
+                .map_err(|_| anyhow::anyhow!("scratch quota lock poisoned"))?;
+            ensure!(
+                usage.files_written < self.max_files,
+                "scratch file count quota reached"
+            );
+            ensure!(
+                usage.bytes_written < self.max_total_bytes,
+                "scratch byte quota reached"
+            );
 
-        let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
-        let filename = format!("{:04}_{}.txt", seq, safe_tool);
-        let full_path = sess_dir.join(&filename);
+            let remaining_budget = self.max_total_bytes.saturating_sub(usage.bytes_written);
+            let max_bytes = self.max_file_bytes.min(remaining_budget) as usize;
+            ensure!(max_bytes > 0, "scratch byte quota reached");
 
-        let mut opts = OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
+            let (payload, write_cap_notice, file_capped) = if redacted.len() <= max_bytes {
+                (redacted, false, false)
+            } else if max_bytes >= CAP_NOTICE.len() {
+                let (capped, _) = cap_utf8(redacted, max_bytes - CAP_NOTICE.len());
+                (capped, true, true)
+            } else {
+                let (capped, _) = cap_utf8(redacted, max_bytes);
+                ensure!(!capped.is_empty(), "scratch byte quota reached");
+                (capped, false, true)
+            };
+
+            let reserved = payload.len() as u64
+                + if write_cap_notice {
+                    CAP_NOTICE.len() as u64
+                } else {
+                    0
+                };
+            usage.files_written += 1;
+            usage.bytes_written += reserved;
+            (payload.len(), write_cap_notice, file_capped, reserved)
+        };
+
+        let write_result = (|| -> Result<String> {
+            let dot_dir = self.root.join(SCRATCH_PARENT);
+            let scratch_dir = dot_dir.join(SCRATCH_SUBDIR);
+            let sess_dir = scratch_dir.join(&safe_session);
+
+            ensure_real_dir(&dot_dir)?;
+            ensure_real_dir(&scratch_dir)?;
+            ensure_real_dir(&sess_dir)?;
+
+            let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
+            let filename = format!("{:04}_{}.txt", seq, safe_tool);
+            let full_path = sess_dir.join(&filename);
+
+            let mut opts = OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut file = opts.open(&full_path).with_context(|| {
+                format!("Failed to create scratch file {}", full_path.display())
+            })?;
+            let payload = &redacted[..payload_len];
+            let io_res = (|| -> std::io::Result<()> {
+                file.write_all(payload.as_bytes())?;
+                if write_cap_notice {
+                    file.write_all(CAP_NOTICE)?;
+                }
+                file.flush()
+            })();
+            if let Err(err) = io_res {
+                drop(file);
+                let _ = fs::remove_file(&full_path);
+                return Err(err.into());
+            }
+
+            Ok(format!(
+                "{}/{}/{}/{}",
+                SCRATCH_PARENT, SCRATCH_SUBDIR, safe_session, filename
+            ))
+        })();
+
+        match write_result {
+            Ok(rel) => Ok((rel, line_count, file_capped)),
+            Err(err) => {
+                if let Ok(mut usage) = self.usage.lock() {
+                    usage.files_written = usage.files_written.saturating_sub(1);
+                    usage.bytes_written = usage.bytes_written.saturating_sub(reserved_bytes);
+                }
+                Err(err)
+            }
         }
-        let mut file = opts
-            .open(&full_path)
-            .with_context(|| format!("Failed to create scratch file {}", full_path.display()))?;
-        file.write_all(payload.as_bytes())?;
-        if file_capped {
-            file.write_all(b"\n... [scratch file capped]\n")?;
-        }
-        file.flush()?;
-
-        let written = payload.len() as u64;
-        self.files_written.fetch_add(1, Ordering::Relaxed);
-        self.bytes_written.fetch_add(written, Ordering::Relaxed);
-
-        let rel = format!(
-            "{}/{}/{}/{}",
-            SCRATCH_PARENT, SCRATCH_SUBDIR, safe_session, filename
-        );
-        Ok((rel, line_count, file_capped))
     }
 
     /// Remove this session's scratch directory and any empty parent dirs
@@ -182,23 +235,28 @@ where
 /// embed its project-relative path and `read_file` hint inside the elision
 /// marker. Always falls back cleanly to [`truncate_output`] on any error.
 pub fn truncate_or_offload(tool_name: &str, text: &str, max_chars: usize) -> String {
-    let total = text.chars().count();
+    let explicit_key = CURRENT_OFFLOADER
+        .try_with(|offloader| offloader.explicit_key.clone())
+        .ok()
+        .flatten();
+    let redacted = redact(text, explicit_key.as_deref());
+    let total = redacted.chars().count();
     if total <= max_chars {
-        return text.to_string();
+        return redacted;
     }
 
     let spilled = CURRENT_OFFLOADER
-        .try_with(|offloader| offloader.save(tool_name, text).ok())
+        .try_with(|offloader| offloader.save_redacted(tool_name, &redacted).ok())
         .ok()
         .flatten();
 
     let Some((rel_path, line_count, file_capped)) = spilled else {
-        return truncate_output(text, max_chars);
+        return truncate_output(&redacted, max_chars);
     };
 
     let head_len = max_chars * 2 / 3;
     let tail_len = max_chars.saturating_sub(head_len);
-    let chars: Vec<char> = text.chars().collect();
+    let chars: Vec<char> = redacted.chars().collect();
     let head: String = chars[..head_len].iter().collect();
     let tail: String = chars[total - tail_len..].iter().collect();
     let omitted = total - head_len - tail_len;
@@ -236,27 +294,35 @@ fn is_real_dir(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
+fn verify_real_dir(path: &Path, meta: &fs::Metadata) -> Result<()> {
+    if meta.file_type().is_symlink() {
+        bail!("Refusing symlinked scratch directory: {}", path.display());
+    }
+    if !meta.file_type().is_dir() {
+        bail!("Scratch path is not a directory: {}", path.display());
+    }
+    Ok(())
+}
+
 fn ensure_real_dir(path: &Path) -> Result<()> {
     match fs::symlink_metadata(path) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() {
-                bail!("Refusing symlinked scratch directory: {}", path.display());
+        Ok(meta) => verify_real_dir(path, &meta),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => match fs::create_dir(path) {
+            Ok(()) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o700));
+                }
+                Ok(())
             }
-            if !meta.file_type().is_dir() {
-                bail!("Scratch path is not a directory: {}", path.display());
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                let meta = fs::symlink_metadata(path)?;
+                verify_real_dir(path, &meta)
             }
-            Ok(())
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            fs::create_dir(path)
-                .with_context(|| format!("Failed to create scratch directory {}", path.display()))?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o700));
-            }
-            Ok(())
-        }
+            Err(e) => Err(e)
+                .with_context(|| format!("Failed to create scratch directory {}", path.display())),
+        },
         Err(e) => Err(e.into()),
     }
 }
@@ -369,5 +435,151 @@ mod tests {
         .await;
         assert!(out.contains("characters truncated to save tokens"));
         assert!(fs::read_dir(outside.path()).unwrap().next().is_none());
+    }
+
+    #[tokio::test]
+    async fn truncate_or_offload_redacts_head_and_tail_previews() {
+        let tmp = tempfile::tempdir().unwrap();
+        let reg_secret = "sk-registered-offload-preview-secret-998877";
+        let explicit_secret = "sk-explicit-offload-preview-secret-112233";
+        crate::security::register_secret(reg_secret);
+
+        let off = Arc::new(OutputOffloader::new(
+            tmp.path().to_path_buf(),
+            "redact-preview",
+            true,
+            Some(explicit_secret.to_string()),
+        ));
+        let body = format!(
+            "HEAD reg={reg_secret} exp={explicit_secret}\n{}\nTAIL reg={reg_secret} exp={explicit_secret}\n",
+            "middle-padding-line\n".repeat(40)
+        );
+
+        let out = with_offloader(Arc::clone(&off), async {
+            truncate_or_offload("bash", &body, 220)
+        })
+        .await;
+
+        // Neither inline head/tail preview nor spilled scratch file may leak secrets.
+        assert!(!out.contains(reg_secret), "registered secret leaked in preview: {out}");
+        assert!(!out.contains(explicit_secret), "explicit secret leaked in preview: {out}");
+        assert!(out.contains("<redacted>"), "expected redaction marker in preview: {out}");
+        assert!(out.contains(".cricket/scratch/redact-preview/0001_bash.txt"));
+
+        let saved = fs::read_to_string(
+            tmp.path().join(".cricket/scratch/redact-preview/0001_bash.txt"),
+        )
+        .unwrap();
+        assert!(!saved.contains(reg_secret), "registered secret leaked to file");
+        assert!(!saved.contains(explicit_secret), "explicit secret leaked to file");
+
+        // Fallback without an active offloader also redacts registered secrets in head/tail.
+        let fallback = truncate_or_offload("bash", &body, 220);
+        assert!(!fallback.contains(reg_secret), "registered secret leaked in fallback: {fallback}");
+        assert!(fallback.contains("<redacted>"));
+
+        off.cleanup();
+        crate::security::unregister_secret(reg_secret);
+    }
+
+    #[test]
+    fn concurrent_saves_respect_file_and_byte_quotas_including_cap_notice() {
+        use std::sync::Barrier;
+
+        // 1. Concurrent file-count quota enforcement.
+        let tmp1 = tempfile::tempdir().unwrap();
+        let max_files = 4usize;
+        let off1 = Arc::new(
+            OutputOffloader::new(tmp1.path().to_path_buf(), "conc-files", true, None)
+                .with_limits(max_files, 100_000, 10_000),
+        );
+        let threads = 20usize;
+        let barrier1 = Arc::new(Barrier::new(threads));
+        let handles: Vec<_> = (0..threads)
+            .map(|i| {
+                let off = Arc::clone(&off1);
+                let b = Arc::clone(&barrier1);
+                std::thread::spawn(move || {
+                    b.wait();
+                    off.save("grep", &format!("payload-{i}-{}", "a".repeat(200)))
+                })
+            })
+            .collect();
+        let ok_count = handles
+            .into_iter()
+            .map(|h| h.join().unwrap())
+            .filter(Result::is_ok)
+            .count();
+        assert_eq!(ok_count, max_files);
+        let sess_dir1 = tmp1.path().join(".cricket/scratch/conc-files");
+        let actual_files1 = fs::read_dir(&sess_dir1).unwrap().count();
+        assert_eq!(actual_files1, max_files);
+        off1.cleanup();
+
+        // 2. Concurrent total-byte quota + cap-notice suffix accounting.
+        let tmp2 = tempfile::tempdir().unwrap();
+        let max_total_bytes = 250u64;
+        let max_file_bytes = 100u64;
+        let off2 = Arc::new(
+            OutputOffloader::new(tmp2.path().to_path_buf(), "conc-bytes", true, None)
+                .with_limits(20, max_total_bytes, max_file_bytes),
+        );
+        let barrier2 = Arc::new(Barrier::new(16));
+        let handles2: Vec<_> = (0..16)
+            .map(|_| {
+                let off = Arc::clone(&off2);
+                let b = Arc::clone(&barrier2);
+                std::thread::spawn(move || {
+                    b.wait();
+                    off.save("bash", &"z".repeat(500))
+                })
+            })
+            .collect();
+        let results2: Vec<_> = handles2
+            .into_iter()
+            .map(|h| h.join().unwrap())
+            .filter_map(Result::ok)
+            .collect();
+        assert!(!results2.is_empty());
+
+        let sess_dir2 = tmp2.path().join(".cricket/scratch/conc-bytes");
+        let mut disk_files = 0usize;
+        let mut disk_bytes = 0u64;
+        for entry in fs::read_dir(&sess_dir2).unwrap() {
+            let entry = entry.unwrap();
+            let bytes = fs::read(entry.path()).unwrap();
+            assert!(
+                bytes.len() as u64 <= max_file_bytes,
+                "single file exceeded max_file_bytes: {} > {}",
+                bytes.len(),
+                max_file_bytes
+            );
+            disk_files += 1;
+            disk_bytes += bytes.len() as u64;
+        }
+        assert_eq!(disk_files, results2.len());
+        assert!(
+            disk_bytes <= max_total_bytes,
+            "total spilled bytes exceeded quota: {disk_bytes} > {max_total_bytes}"
+        );
+        let usage = off2.usage.lock().unwrap();
+        assert_eq!(usage.files_written, disk_files);
+        assert_eq!(usage.bytes_written, disk_bytes);
+        drop(usage);
+        off2.cleanup();
+
+        // 3. Failed save rolls back quota reservation.
+        #[cfg(unix)]
+        {
+            let tmp3 = tempfile::tempdir().unwrap();
+            let outside = tempfile::tempdir().unwrap();
+            std::os::unix::fs::symlink(outside.path(), tmp3.path().join(".cricket")).unwrap();
+            let off3 = OutputOffloader::new(tmp3.path().to_path_buf(), "rollback", true, None)
+                .with_limits(1, 500, 500);
+            assert!(off3.save("bash", "some data").is_err());
+            let usage3 = off3.usage.lock().unwrap();
+            assert_eq!(usage3.files_written, 0);
+            assert_eq!(usage3.bytes_written, 0);
+        }
     }
 }

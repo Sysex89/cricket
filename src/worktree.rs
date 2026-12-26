@@ -161,14 +161,15 @@ fn validate_slug(raw: &str) -> Result<String> {
     ensure!(
         !raw.is_empty()
             && raw.len() <= 64
-            && raw != "."
-            && raw != ".."
             && !raw.starts_with('-')
+            && !raw.starts_with('.')
+            && !raw.ends_with('.')
+            && !raw.ends_with(".lock")
             && !raw.contains("..")
             && raw
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.')),
-        "Invalid worktree name '{}': use 1..=64 characters from [A-Za-z0-9._-] without '..'",
+        "Invalid worktree name '{}': use 1..=64 characters from [A-Za-z0-9._-] without leading/trailing '.', '..', or '.lock'",
         raw
     );
     Ok(raw.to_string())
@@ -285,10 +286,38 @@ mod tests {
 
     #[test]
     fn rejects_unsafe_names_and_existing_branch() {
-        let (_tmp, repo) = init_temp_repo();
-        for bad in ["../escape", "a/b", "-flag", "a..b", "bad name", ""] {
+        let (tmp, repo) = init_temp_repo();
+        for bad in [
+            "../escape",
+            "a/b",
+            "-flag",
+            "a..b",
+            "bad name",
+            "",
+            ".",
+            "..",
+            ".hidden",
+            "trailing.",
+            "foo.lock",
+            "a.b.lock",
+        ] {
             assert!(validate_slug(bad).is_err(), "expected error for {bad:?}");
         }
+        // Git-invalid ref names must fail early before creating `.cricket-worktrees/`.
+        for bad in [".hidden", "trailing.", "foo.lock"] {
+            assert!(
+                WorktreeSession::create(&repo, Some(bad)).is_err(),
+                "expected create() error for {bad:?}"
+            );
+            assert!(
+                !tmp.path().join(WORKTREES_DIR_NAME).exists(),
+                ".cricket-worktrees should not be created when slug {bad:?} is rejected"
+            );
+        }
+        // Valid slugs containing interior dots still work.
+        assert_eq!(validate_slug("v1.2.3-fix").unwrap(), "v1.2.3-fix");
+        assert_eq!(validate_slug("lock.foo").unwrap(), "lock.foo");
+
         let wt = WorktreeSession::create(&repo, Some("dup")).unwrap();
         assert!(WorktreeSession::create(&repo, Some("dup")).is_err());
         let _ = wt.finish();

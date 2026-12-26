@@ -705,13 +705,7 @@ pub fn models_endpoint_for(provider: Provider, api_url: Option<&str>) -> String 
     match provider {
         Provider::Ollama => {
             let base = api_url.unwrap_or("http://localhost:11434/api/chat");
-            let trimmed = base.trim_end_matches('/');
-            for suffix in ["/api/chat", "/api/generate", "/api/tags", "/v1/chat/completions"] {
-                if let Some(prefix) = trimmed.strip_suffix(suffix) {
-                    return format!("{prefix}/api/tags");
-                }
-            }
-            format!("{trimmed}/api/tags")
+            format!("{}/api/tags", crate::local::ollama_base_url(base))
         }
         Provider::Mistral | Provider::Openai | Provider::Llamacpp => {
             let default_url = match provider {
@@ -720,7 +714,7 @@ pub fn models_endpoint_for(provider: Provider, api_url: Option<&str>) -> String 
                 Provider::Llamacpp => "http://127.0.0.1:8080/v1/chat/completions",
                 Provider::Ollama => unreachable!(),
             };
-            let base = api_url.unwrap_or(default_url).trim_end_matches('/');
+            let base = api_url.unwrap_or(default_url).trim().trim_end_matches('/');
             if let Some(prefix) = base.strip_suffix("/chat/completions") {
                 return format!("{prefix}/models");
             }
@@ -837,13 +831,19 @@ pub(crate) fn parse_discovered_models(provider: Provider, json: &Value) -> Vec<D
                     else {
                         continue;
                     };
-                    let ctx = item
-                        .get("context_length")
-                        .or_else(|| item.get("max_model_len"))
-                        .or_else(|| item.get("max_context_length"))
-                        .or_else(|| item.get("context_window"))
-                        .and_then(|v| v.as_u64())
-                        .map(|n| n as usize);
+                    let ctx = [
+                        "context_length",
+                        "max_model_len",
+                        "max_context_length",
+                        "context_window",
+                    ]
+                    .iter()
+                    .find_map(|key| {
+                        item.get(*key)
+                            .and_then(|v| v.as_u64())
+                            .filter(|&n| n > 0)
+                            .map(|n| n as usize)
+                    });
                     models.push(DiscoveredModel {
                         id: id.to_string(),
                         owned_by: item
@@ -1062,6 +1062,31 @@ mod tests {
             "http://127.0.0.1:11434/api/tags"
         );
         assert_eq!(
+            models_endpoint_for(
+                Provider::Ollama,
+                Some("  http://gpu:11434/v1/  ")
+            ),
+            "http://gpu:11434/api/tags"
+        );
+        assert_eq!(
+            models_endpoint_for(
+                Provider::Ollama,
+                Some("http://gpu:11434/v1/models")
+            ),
+            "http://gpu:11434/api/tags"
+        );
+        assert_eq!(
+            models_endpoint_for(
+                Provider::Ollama,
+                Some("http://gpu:11434/api/show")
+            ),
+            "http://gpu:11434/api/tags"
+        );
+        assert_eq!(
+            models_endpoint_for(Provider::Ollama, None),
+            "http://localhost:11434/api/tags"
+        );
+        assert_eq!(
             models_endpoint_for(Provider::Llamacpp, None),
             "http://127.0.0.1:8080/v1/models"
         );
@@ -1122,6 +1147,24 @@ mod tests {
         assert_eq!(ollama_models.len(), 1);
         assert_eq!(ollama_models[0].id, "qwen2.5-coder:7b");
         assert_eq!(ollama_models[0].size_bytes, Some(4_700_000_000));
+    }
+
+    #[test]
+    fn parse_discovered_models_ignores_zero_context_length() {
+        let json = serde_json::json!({
+            "data": [
+                { "id": "zero-ctx", "context_length": 0 },
+                { "id": "zero-max-len", "max_model_len": 0 },
+                { "id": "fallback-nonzero", "context_length": 0, "max_model_len": 32768 },
+                { "id": "valid-ctx", "context_length": 65536 }
+            ]
+        });
+        let models = parse_discovered_models(Provider::Openai, &json);
+        let by_id = |id: &str| models.iter().find(|m| m.id == id).unwrap();
+        assert_eq!(by_id("zero-ctx").context_window, None);
+        assert_eq!(by_id("zero-max-len").context_window, None);
+        assert_eq!(by_id("fallback-nonzero").context_window, Some(32_768));
+        assert_eq!(by_id("valid-ctx").context_window, Some(65_536));
     }
 
     #[test]

@@ -269,6 +269,14 @@ struct UndoTurn {
     files: Vec<FileSnapshot>,
 }
 
+/// Which undo backing store owns a recorded turn so `/undo` and `/diff`
+/// always revert turns in exact reverse chronological order across both stacks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UndoLayer {
+    Git,
+    File,
+}
+
 /// The main agent that orchestrates tool usage and LLM interaction
 pub struct Agent {
     config: Config,
@@ -408,6 +416,8 @@ pub struct Agent {
     plan_checklist: Option<PlanChecklist>,
     /// Persisted off-index git-tree undo stack (used when inside a git repo).
     git_undo_stack: Vec<GitUndoEntry>,
+    /// Chronological layer order across `git_undo_stack` and `undo_stack`.
+    undo_order: Vec<UndoLayer>,
     /// Off-index git tree captured lazily before the first mutating tool of the active turn.
     current_git_before_tree: Option<String>,
     /// Subagent nesting depth (0 for main agent; >0 forbids `explore` to cap depth at 1).
@@ -435,7 +445,12 @@ impl Agent {
         let skills: SharedSkills = Arc::new(std::sync::RwLock::new(skill_catalog));
         let hooks = HookRunner::load(&cricket_home);
         let mut tool_registry = ToolRegistry::new();
-        Self::register_default_tools(&mut tool_registry, os_sandbox.clone(), skills.clone());
+        Self::register_default_tools(
+            &mut tool_registry,
+            os_sandbox.clone(),
+            skills.clone(),
+            config.codebase_path.clone(),
+        );
 
         let mut session = Session::new(&config.model)?;
         obs::set_session_id(&session.id);
@@ -522,6 +537,7 @@ impl Agent {
             event_tx: None,
             plan_checklist: None,
             git_undo_stack: Vec::new(),
+            undo_order: Vec::new(),
             current_git_before_tree: None,
             explore_depth: 0,
         })
@@ -734,9 +750,14 @@ impl Agent {
                     self.config.num_ctx = Some(requested_num_ctx);
                 }
                 let base_url = self.config.get_api_url();
-                let info = crate::local::inspect_ollama_model(&base_url, &self.config.model, 2)
-                    .await
-                    .ok();
+                let info = crate::local::inspect_ollama_model(
+                    &base_url,
+                    &self.config.model,
+                    self.config.api_key.as_deref(),
+                    2,
+                )
+                .await
+                .ok();
                 let effective_ctx =
                     crate::local::effective_ollama_ctx(requested_num_ctx, info.as_ref());
                 self.apply_default_compact_threshold(
@@ -748,7 +769,8 @@ impl Agent {
             }
             crate::Provider::Llamacpp => {
                 let base_url = self.config.get_api_url();
-                let probe = crate::local::probe_llamacpp(&base_url).await;
+                let probe =
+                    crate::local::probe_llamacpp(&base_url, self.config.api_key.as_deref()).await;
                 if let Some(n_ctx) = probe.n_ctx {
                     if self.config.num_ctx.is_none() {
                         self.config.num_ctx = Some(n_ctx);
@@ -873,6 +895,16 @@ impl Agent {
         self.active_ssh_tunnel = tunnel;
     }
 
+    /// Name of the active `[endpoints.<name>]` profile, if connected via `-e` or `/local use`.
+    pub fn active_endpoint(&self) -> Option<&str> {
+        self.active_endpoint.as_deref()
+    }
+
+    /// Whether the active session is routed through an ephemeral local SSH tunnel.
+    pub fn has_active_ssh_tunnel(&self) -> bool {
+        self.active_ssh_tunnel.is_some()
+    }
+
     /// Connect and hot-swap to a saved `[endpoints.<name>]` profile from
     /// `$CRICKET_HOME/config.toml` (opening an ephemeral SSH tunnel when
     /// configured and resolving `auth.json["endpoint.<name>"]`).
@@ -935,7 +967,11 @@ impl Agent {
             discovered_model.as_deref(),
         )?;
         if target.num_ctx.is_none() {
-            target.num_ctx = probe.n_ctx;
+            target.num_ctx = probe
+                .ollama_models
+                .get(&target.model)
+                .and_then(|info| info.max_context_length)
+                .or(probe.n_ctx);
         }
         if target.compact_threshold.is_none() {
             if let Some(n_ctx) = probe.n_ctx {
@@ -1012,7 +1048,12 @@ impl Agent {
         next_cfg.model = target.model.clone();
         next_cfg.api_url = target.api_url.clone();
         next_cfg.light_model = target.light_model.clone();
-        next_cfg.num_ctx = target.num_ctx.or(next_cfg.num_ctx).or_else(|| {
+        let inherited_num_ctx = if provider_changed {
+            None
+        } else {
+            next_cfg.num_ctx
+        };
+        next_cfg.num_ctx = target.num_ctx.or(inherited_num_ctx).or_else(|| {
             (target.provider == crate::Provider::Ollama)
                 .then_some(crate::llm::providers::DEFAULT_OLLAMA_NUM_CTX)
         });
@@ -1057,7 +1098,11 @@ impl Agent {
         // missing tool-calling or --jinja warnings).
         let local_warnings = match self.config.provider {
             crate::Provider::Llamacpp => {
-                let probe = crate::local::probe_llamacpp(&self.config.get_api_url()).await;
+                let probe = crate::local::probe_llamacpp(
+                    &self.config.get_api_url(),
+                    self.config.api_key.as_deref(),
+                )
+                .await;
                 if let Some(n_ctx) = probe.n_ctx {
                     self.config.num_ctx = Some(n_ctx);
                     self.apply_default_compact_threshold(
@@ -1075,6 +1120,7 @@ impl Agent {
                 if let Ok(info) = crate::local::inspect_ollama_model(
                     &self.config.get_api_url(),
                     &self.config.model,
+                    self.config.api_key.as_deref(),
                     2,
                 )
                 .await
@@ -1162,17 +1208,25 @@ impl Agent {
     {
         let mut changed = false;
 
-        let provider_name = crate::config::credential_provider_name(
-            self.config.provider,
-            self.config.api_url.as_deref(),
-        );
-        let (resolved_key, _) = crate::config::resolve_provider_api_key_with_source_env(
-            provider_name,
-            explicit_api_key.map(str::to_string),
-            key_search_root,
-            cricket_home,
-            &env_lookup,
-        );
+        let (resolved_key, _) = if let Some(ref ep_name) = self.active_endpoint {
+            crate::config::resolve_endpoint_api_key_with_source(
+                ep_name,
+                explicit_api_key.map(str::to_string),
+                cricket_home,
+            )
+        } else {
+            let provider_name = crate::config::credential_provider_name(
+                self.config.provider,
+                self.config.api_url.as_deref(),
+            );
+            crate::config::resolve_provider_api_key_with_source_env(
+                provider_name,
+                explicit_api_key.map(str::to_string),
+                key_search_root,
+                cricket_home,
+                &env_lookup,
+            )
+        };
         if resolved_key != self.config.api_key {
             let mut next_cfg = self.config.clone();
             next_cfg.api_key = resolved_key;
@@ -1406,185 +1460,221 @@ impl Agent {
         is_parallel_safe_tool(name) && !(self.allow_shell && self.hooks.has_hooks_for(name))
     }
 
+    fn drop_oldest_undo_layers(&mut self, layer: UndoLayer, mut count: usize) {
+        self.undo_order.retain(|&entry| {
+            if count > 0 && entry == layer {
+                count -= 1;
+                false
+            } else {
+                true
+            }
+        });
+    }
+
     /// Revert all workspace changes made by the most recent mutating turn.
     ///
     /// Inside a git repository, restores from the persisted off-index
     /// `git write-tree` snapshot (covering `bash`/codegen changes and surviving
     /// `--resume` without touching `.git/index` or `HEAD`). Outside a git repo
     /// (or when a turn only changed gitignored files via file tools), falls
-    /// back seamlessly to the per-file undo stack.
+    /// back seamlessly to the per-file undo stack in exact turn order.
     pub fn undo_last_turn(&mut self) -> Result<String> {
-        if let Some(entry) = self.git_undo_stack.pop() {
-            let root = self.config.abs_codebase_path();
-            let Some(repo_root) = crate::git_undo::git_repo_root(&root) else {
-                self.git_undo_stack.push(entry);
-                return Err(anyhow::anyhow!(
-                    "Cannot undo git snapshot: '{}' is no longer a git repository root.",
-                    root.display()
-                ));
-            };
-            let summary = match crate::git_undo::restore_tree(&repo_root, &entry) {
-                Ok(summary) => summary,
-                Err(e) => {
-                    self.git_undo_stack.push(entry);
-                    return Err(e);
-                }
-            };
-            for rel in &summary.restored {
-                let abs = repo_root.join(rel);
-                if let Some(hash) = file_sha256(&abs) {
-                    self.read_file_hashes.insert(abs, hash);
-                } else {
-                    self.read_file_hashes.remove(&abs);
-                }
-            }
-            for rel in &summary.removed {
-                self.read_file_hashes.remove(&repo_root.join(rel));
-            }
-            self.session.git_undo_stack = self.git_undo_stack.clone();
-            self.refresh_verification();
-            self.persist()?;
-            let mut parts = Vec::new();
-            if !summary.restored.is_empty() {
-                parts.push(format!(
-                    "restored {} ({})",
-                    summary.restored.len(),
-                    summary.restored.join(", ")
-                ));
-            }
-            if !summary.removed.is_empty() {
-                parts.push(format!(
-                    "removed {} ({})",
-                    summary.removed.len(),
-                    summary.removed.join(", ")
-                ));
-            }
-            if parts.is_empty() {
-                return Ok("Undid last turn.".to_string());
-            }
-            return Ok(format!("Undid last turn: {}.", parts.join("; ")));
-        }
-
-        let Some(turn) = self.undo_stack.pop() else {
+        let Some(layer) = self.undo_order.last().copied() else {
             return Ok("Nothing to undo.".to_string());
         };
-        for snap in &turn.files {
-            if std::fs::read(&snap.path).ok() != snap.after {
-                let display = self.receipt_path(snap.path.clone()).display().to_string();
-                self.undo_stack.push(turn);
-                return Err(anyhow::anyhow!(
-                    "Cannot undo: '{}' was modified externally since the last turn.",
-                    display
-                ));
+        match layer {
+            UndoLayer::Git => {
+                let Some(entry) = self.git_undo_stack.pop() else {
+                    self.undo_order.pop();
+                    return Ok("Nothing to undo.".to_string());
+                };
+                let root = self.config.abs_codebase_path();
+                let Some(repo_root) = crate::git_undo::git_repo_root(&root) else {
+                    self.git_undo_stack.push(entry);
+                    return Err(anyhow::anyhow!(
+                        "Cannot undo git snapshot: '{}' is no longer a git repository root.",
+                        root.display()
+                    ));
+                };
+                let summary = match crate::git_undo::restore_tree(&repo_root, &entry) {
+                    Ok(summary) => summary,
+                    Err(e) => {
+                        self.git_undo_stack.push(entry);
+                        return Err(e);
+                    }
+                };
+                self.undo_order.pop();
+                for rel in &summary.restored {
+                    let abs = repo_root.join(rel);
+                    if let Some(hash) = file_sha256(&abs) {
+                        self.read_file_hashes.insert(abs, hash);
+                    } else {
+                        self.read_file_hashes.remove(&abs);
+                    }
+                }
+                for rel in &summary.removed {
+                    self.read_file_hashes.remove(&repo_root.join(rel));
+                }
+                self.session.git_undo_stack = self.git_undo_stack.clone();
+                self.refresh_verification();
+                self.persist()?;
+                let mut parts = Vec::new();
+                if !summary.restored.is_empty() {
+                    parts.push(format!(
+                        "restored {} ({})",
+                        summary.restored.len(),
+                        summary.restored.join(", ")
+                    ));
+                }
+                if !summary.removed.is_empty() {
+                    parts.push(format!(
+                        "removed {} ({})",
+                        summary.removed.len(),
+                        summary.removed.join(", ")
+                    ));
+                }
+                if parts.is_empty() {
+                    return Ok("Undid last turn.".to_string());
+                }
+                Ok(format!("Undid last turn: {}.", parts.join("; ")))
+            }
+            UndoLayer::File => {
+                let Some(turn) = self.undo_stack.pop() else {
+                    self.undo_order.pop();
+                    return Ok("Nothing to undo.".to_string());
+                };
+                for snap in &turn.files {
+                    if std::fs::read(&snap.path).ok() != snap.after {
+                        let display = self.receipt_path(snap.path.clone()).display().to_string();
+                        self.undo_stack.push(turn);
+                        return Err(anyhow::anyhow!(
+                            "Cannot undo: '{}' was modified externally since the last turn.",
+                            display
+                        ));
+                    }
+                }
+                self.undo_order.pop();
+                let mut restored = Vec::new();
+                let mut removed = Vec::new();
+                for snap in &turn.files {
+                    let display = self.receipt_path(snap.path.clone()).display().to_string();
+                    match &snap.before {
+                        Some(bytes) => {
+                            if let Some(parent) = snap.path.parent() {
+                                std::fs::create_dir_all(parent)?;
+                            }
+                            std::fs::write(&snap.path, bytes)?;
+                            self.read_file_hashes
+                                .insert(snap.path.clone(), bytes_sha256(bytes));
+                            restored.push(display);
+                        }
+                        None => {
+                            if snap.path.exists() || std::fs::symlink_metadata(&snap.path).is_ok() {
+                                std::fs::remove_file(&snap.path)?;
+                            }
+                            self.read_file_hashes.remove(&snap.path);
+                            removed.push(display);
+                        }
+                    }
+                }
+                self.refresh_verification();
+                self.persist()?;
+                let mut parts = Vec::new();
+                if !restored.is_empty() {
+                    parts.push(format!("restored {} ({})", restored.len(), restored.join(", ")));
+                }
+                if !removed.is_empty() {
+                    parts.push(format!("removed {} ({})", removed.len(), removed.join(", ")));
+                }
+                Ok(format!("Undid last turn: {}.", parts.join("; ")))
             }
         }
-        let mut restored = Vec::new();
-        let mut removed = Vec::new();
-        for snap in &turn.files {
-            let display = self.receipt_path(snap.path.clone()).display().to_string();
-            match &snap.before {
-                Some(bytes) => {
-                    if let Some(parent) = snap.path.parent() {
-                        std::fs::create_dir_all(parent)?;
-                    }
-                    std::fs::write(&snap.path, bytes)?;
-                    self.read_file_hashes
-                        .insert(snap.path.clone(), bytes_sha256(bytes));
-                    restored.push(display);
-                }
-                None => {
-                    if snap.path.exists() || std::fs::symlink_metadata(&snap.path).is_ok() {
-                        std::fs::remove_file(&snap.path)?;
-                    }
-                    self.read_file_hashes.remove(&snap.path);
-                    removed.push(display);
-                }
-            }
-        }
-        self.refresh_verification();
-        self.persist()?;
-        let mut parts = Vec::new();
-        if !restored.is_empty() {
-            parts.push(format!("restored {} ({})", restored.len(), restored.join(", ")));
-        }
-        if !removed.is_empty() {
-            parts.push(format!("removed {} ({})", removed.len(), removed.join(", ")));
-        }
-        Ok(format!("Undid last turn: {}.", parts.join("; ")))
     }
 
     /// Preview what `/undo` would revert without mutating the workspace.
     /// Returns `Ok(None)` when there is nothing on either undo stack.
     pub fn preview_undo_last_turn(&self) -> Result<Option<crate::git_undo::UndoPreview>> {
-        if let Some(entry) = self.git_undo_stack.last() {
-            let root = self.config.abs_codebase_path();
-            let Some(repo_root) = crate::git_undo::git_repo_root(&root) else {
-                return Err(anyhow::anyhow!(
-                    "Cannot preview git undo: '{}' is no longer a git repository root.",
-                    root.display()
-                ));
-            };
-            return crate::git_undo::preview_restore(&repo_root, entry).map(Some);
-        }
-
-        let Some(turn) = self.undo_stack.last() else {
+        let Some(layer) = self.undo_order.last().copied() else {
             return Ok(None);
         };
-        for snap in &turn.files {
-            if std::fs::read(&snap.path).ok() != snap.after {
-                let display = self.receipt_path(snap.path.clone()).display().to_string();
-                return Err(anyhow::anyhow!(
-                    "Cannot undo: '{}' was modified externally since the last turn.",
-                    display
-                ));
+        match layer {
+            UndoLayer::Git => {
+                let Some(entry) = self.git_undo_stack.last() else {
+                    return Ok(None);
+                };
+                let root = self.config.abs_codebase_path();
+                let Some(repo_root) = crate::git_undo::git_repo_root(&root) else {
+                    return Err(anyhow::anyhow!(
+                        "Cannot preview git undo: '{}' is no longer a git repository root.",
+                        root.display()
+                    ));
+                };
+                crate::git_undo::preview_restore(&repo_root, entry).map(Some)
             }
-        }
-        let mut restored = Vec::new();
-        let mut removed = Vec::new();
-        let mut diff_lines = Vec::new();
-        for snap in &turn.files {
-            let display = self.receipt_path(snap.path.clone()).display().to_string();
-            let is_secret = crate::security::is_secret_path(&snap.path);
-            match (&snap.before, &snap.after) {
-                (Some(before_bytes), after_opt) => {
-                    restored.push(display.clone());
-                    diff_lines.push(format!("--- a/{display}"));
-                    diff_lines.push(format!("+++ b/{display} (restored)"));
-                    if is_secret {
-                        diff_lines.push("[secret file diff redacted]".to_string());
-                    } else {
-                        let after_str = after_opt
-                            .as_deref()
-                            .map(|b| String::from_utf8_lossy(b).into_owned())
-                            .unwrap_or_default();
-                        let before_str = String::from_utf8_lossy(before_bytes);
-                        let diff = similar::TextDiff::from_lines(after_str.as_str(), before_str.as_ref());
-                        for change in diff.iter_all_changes().take(200) {
-                            let prefix = match change.tag() {
-                                similar::ChangeTag::Delete => "-",
-                                similar::ChangeTag::Insert => "+",
-                                similar::ChangeTag::Equal => " ",
-                            };
-                            let text = change.value().trim_end_matches(['\r', '\n']);
-                            diff_lines.push(crate::security::redact(
-                                &format!("{prefix}{text}"),
-                                self.config.api_key.as_deref(),
-                            ));
+            UndoLayer::File => {
+                let Some(turn) = self.undo_stack.last() else {
+                    return Ok(None);
+                };
+                for snap in &turn.files {
+                    if std::fs::read(&snap.path).ok() != snap.after {
+                        let display = self.receipt_path(snap.path.clone()).display().to_string();
+                        return Err(anyhow::anyhow!(
+                            "Cannot undo: '{}' was modified externally since the last turn.",
+                            display
+                        ));
+                    }
+                }
+                let mut restored = Vec::new();
+                let mut removed = Vec::new();
+                let mut diff_lines = Vec::new();
+                for snap in &turn.files {
+                    let display = self.receipt_path(snap.path.clone()).display().to_string();
+                    let is_secret = crate::security::is_secret_path(&snap.path);
+                    match (&snap.before, &snap.after) {
+                        (Some(before_bytes), after_opt) => {
+                            restored.push(display.clone());
+                            diff_lines.push(format!("--- a/{display}"));
+                            diff_lines.push(format!("+++ b/{display} (restored)"));
+                            if is_secret {
+                                diff_lines.push("[secret file diff redacted]".to_string());
+                            } else {
+                                let after_str = after_opt
+                                    .as_deref()
+                                    .map(|b| String::from_utf8_lossy(b).into_owned())
+                                    .unwrap_or_default();
+                                let before_str = String::from_utf8_lossy(before_bytes);
+                                let diff = similar::TextDiff::from_lines(
+                                    after_str.as_str(),
+                                    before_str.as_ref(),
+                                );
+                                for change in diff.iter_all_changes().take(200) {
+                                    let prefix = match change.tag() {
+                                        similar::ChangeTag::Delete => "-",
+                                        similar::ChangeTag::Insert => "+",
+                                        similar::ChangeTag::Equal => " ",
+                                    };
+                                    let text = change.value().trim_end_matches(['\r', '\n']);
+                                    diff_lines.push(crate::security::redact(
+                                        &format!("{prefix}{text}"),
+                                        self.config.api_key.as_deref(),
+                                    ));
+                                }
+                            }
+                        }
+                        (None, _) => {
+                            removed.push(display.clone());
+                            diff_lines.push(format!("--- a/{display}"));
+                            diff_lines.push("+++ /dev/null (will remove)".to_string());
                         }
                     }
                 }
-                (None, _) => {
-                    removed.push(display.clone());
-                    diff_lines.push(format!("--- a/{display}"));
-                    diff_lines.push("+++ /dev/null (will remove)".to_string());
-                }
+                Ok(Some(crate::git_undo::UndoPreview {
+                    restored,
+                    removed,
+                    diff_lines,
+                }))
             }
         }
-        Ok(Some(crate::git_undo::UndoPreview {
-            restored,
-            removed,
-            diff_lines,
-        }))
     }
 
     /// Return secret-redacted workspace diff lines for `/diff`.
@@ -1732,8 +1822,15 @@ impl Agent {
         self.read_file_hashes.clear();
         self.current_undo.clear();
         self.undo_stack.clear();
+        self.undo_order = vec![UndoLayer::Git; self.git_undo_stack.len()];
         self.loaded_instruction_dirs.clear();
         self.last_turn_unverified = false;
+        self.failed_tests_at = None;
+        self.mutations = 0;
+        self.gate_failure = None;
+        self.gate_note = None;
+        self.last_receipt = None;
+        self.current_request = None;
         self.refresh_verification();
         Ok(())
     }
@@ -1754,8 +1851,16 @@ impl Agent {
         self.undo_stack.clear();
         self.plan_checklist = None;
         self.git_undo_stack.clear();
+        self.undo_order.clear();
         self.current_git_before_tree = None;
         self.loaded_instruction_dirs.clear();
+        self.last_turn_unverified = false;
+        self.failed_tests_at = None;
+        self.mutations = 0;
+        self.gate_failure = None;
+        self.gate_note = None;
+        self.last_receipt = None;
+        self.current_request = None;
         self.session = session;
         obs::set_session_id(&self.session.id);
         self.initial_root_listing = self.config.project_root_listing();
@@ -1980,9 +2085,25 @@ impl Agent {
             input: input.to_string(),
         });
         self.emit_event(AgentEvent::TelemetryUpdated(self.telemetry_snapshot()));
+        let conv_len_before = self.conversation.get_messages().len();
         let result = self.run_turn_inner(input).await;
         if let Ok(ref answer) = result {
-            if self.judge.mode != JudgeMode::Off && !answer.trim().is_empty() {
+            let judge_answer: String = if !answer.trim().is_empty() {
+                answer.clone()
+            } else {
+                let msgs = self.conversation.get_messages();
+                let tail = if conv_len_before < msgs.len() {
+                    &msgs[conv_len_before..]
+                } else {
+                    msgs.last().map(std::slice::from_ref).unwrap_or(&[])
+                };
+                tail.iter()
+                    .rev()
+                    .find(|m| m.role == "assistant")
+                    .map(|m| m.content.clone())
+                    .unwrap_or_default()
+            };
+            if self.judge.mode != JudgeMode::Off && !judge_answer.trim().is_empty() {
                 let (checks_run, files_changed): (Vec<String>, Vec<String>) = self
                     .current_receipt
                     .as_ref()
@@ -1998,7 +2119,7 @@ impl Agent {
                     .unwrap_or_default();
                 let claims = crate::judge::evaluate_claims(
                     &self.judge,
-                    answer,
+                    &judge_answer,
                     &checks_run,
                     &files_changed,
                 )
@@ -2023,9 +2144,11 @@ impl Agent {
                             before_tree,
                             after_tree,
                         });
+                        self.undo_order.push(UndoLayer::Git);
                         if self.git_undo_stack.len() > MAX_UNDO_TURNS {
                             let overflow = self.git_undo_stack.len() - MAX_UNDO_TURNS;
                             self.git_undo_stack.drain(0..overflow);
+                            self.drop_oldest_undo_layers(UndoLayer::Git, overflow);
                         }
                         self.session.git_undo_stack = self.git_undo_stack.clone();
                         self.current_undo.clear();
@@ -2057,9 +2180,11 @@ impl Agent {
             files.sort_by(|a, b| a.path.cmp(&b.path));
             if !files.is_empty() {
                 self.undo_stack.push(UndoTurn { files });
+                self.undo_order.push(UndoLayer::File);
                 if self.undo_stack.len() > MAX_UNDO_TURNS {
                     let overflow = self.undo_stack.len() - MAX_UNDO_TURNS;
                     self.undo_stack.drain(0..overflow);
+                    self.drop_oldest_undo_layers(UndoLayer::File, overflow);
                 }
             }
         }
@@ -2853,6 +2978,7 @@ impl Agent {
                     recorded_args.push(Some(args.clone()));
                     let sem = Arc::clone(&semaphore);
                     let cancel = cancel.clone();
+                    let task_offloader = Arc::clone(&self.offloader);
                     let task_api_key = api_key.clone();
                     let join_api_key = api_key.clone();
                     let tool_name = call.name.clone();
@@ -2887,7 +3013,7 @@ impl Agent {
                                     true,
                                 );
                             }
-                            res = tool.execute(args) => res,
+                            res = with_offloader(task_offloader, tool.execute(args)) => res,
                         };
                         let dur = timer.elapsed_ms();
                         let outcome = match res {
@@ -3456,6 +3582,9 @@ impl Agent {
             return GateRun::Refused(format!("verification command blocked by permission rule '{}'", rule));
         }
         if !self.approve_verifier(tool, &args, source).await {
+            if self.is_cancelled() {
+                return GateRun::Cancelled;
+            }
             return GateRun::Refused("verification command was declined by the user".to_string());
         }
         let timer = obs::Timer::start();
@@ -3955,7 +4084,8 @@ impl Agent {
 
         if tool_name == "explore" {
             self.tool_executed = true;
-            return self.run_explore_subagent(args).await;
+            let offloader = Arc::clone(&self.offloader);
+            return with_offloader(offloader, self.run_explore_subagent(args)).await;
         }
 
         // Poka-yoke: catch "run a file that doesn't exist yet" before executing,
@@ -4252,22 +4382,73 @@ impl Agent {
                                 format!("Blocked by permission rule '{}'", rule)
                             }
                             Decision::Allow | Decision::Ask => {
-                                let offloader = Arc::clone(&self.offloader);
-                                let cancel = self.cancel_token.clone();
-                                let res = tokio::select! {
-                                    biased;
-                                    _ = cancel.cancelled() => return Err(cancelled_error()),
-                                    res = with_offloader(
-                                        offloader,
-                                        self.tool_registry.execute(&call.name, norm_args),
-                                    ) => res,
+                                let run_hooks =
+                                    self.allow_shell && self.hooks.has_hooks_for(&call.name);
+                                let pre_blocked = if run_hooks {
+                                    let cancel = self.cancel_token.clone();
+                                    let pre_res = tokio::select! {
+                                        biased;
+                                        _ = cancel.cancelled() => return Err(cancelled_error()),
+                                        res = self.hooks.run_pre_tool_use(
+                                            &call.name,
+                                            &norm_args,
+                                            &root,
+                                            api_key.as_deref(),
+                                        ) => res,
+                                    };
+                                    match pre_res {
+                                        Ok(()) => None,
+                                        Err(e) => Some(format!("Error: {:#}", e)),
+                                    }
+                                } else {
+                                    None
                                 };
-                                match res {
-                                    Ok(t) => crate::security::redact(&t, api_key.as_deref()),
-                                    Err(e) => crate::security::redact(
-                                        &format!("Error: {:#}", e),
-                                        api_key.as_deref(),
-                                    ),
+                                if let Some(err_msg) = pre_blocked {
+                                    err_msg
+                                } else {
+                                    let offloader = Arc::clone(&self.offloader);
+                                    let cancel = self.cancel_token.clone();
+                                    let res = tokio::select! {
+                                        biased;
+                                        _ = cancel.cancelled() => return Err(cancelled_error()),
+                                        res = with_offloader(
+                                            offloader,
+                                            self.tool_registry.execute(&call.name, norm_args.clone()),
+                                        ) => res,
+                                    };
+                                    let (succeeded, mut out) = match res {
+                                        Ok(t) => {
+                                            let redacted =
+                                                crate::security::redact(&t, api_key.as_deref());
+                                            (tool_succeeded(&redacted), redacted)
+                                        }
+                                        Err(e) => (
+                                            false,
+                                            crate::security::redact(
+                                                &format!("Error: {:#}", e),
+                                                api_key.as_deref(),
+                                            ),
+                                        ),
+                                    };
+                                    if run_hooks && !self.is_cancelled() {
+                                        let cancel = self.cancel_token.clone();
+                                        let hook_note = tokio::select! {
+                                            biased;
+                                            _ = cancel.cancelled() => return Err(cancelled_error()),
+                                            note = self.hooks.run_post_tool_use(
+                                                &call.name,
+                                                &norm_args,
+                                                &root,
+                                                succeeded,
+                                                &out,
+                                                api_key.as_deref(),
+                                            ) => note,
+                                        };
+                                        if let Some(note) = hook_note {
+                                            out.push_str(&note);
+                                        }
+                                    }
+                                    out
                                 }
                             }
                         },
@@ -4836,6 +5017,7 @@ impl Agent {
         tool_registry: &mut ToolRegistry,
         os_sandbox: SharedSandbox,
         skills: SharedSkills,
+        codebase_root: std::path::PathBuf,
     ) {
         use std::sync::Arc;
 
@@ -4853,7 +5035,9 @@ impl Agent {
         )));
         tool_registry.register(Arc::new(crate::tools::grep_tools::GrepTool));
         tool_registry.register(Arc::new(crate::tools::map_tools::RepoMapTool));
-        tool_registry.register(Arc::new(crate::tools::symbol_tools::FindSymbolTool));
+        tool_registry.register(Arc::new(crate::tools::symbol_tools::FindSymbolTool::with_root(
+            codebase_root,
+        )));
         tool_registry.register(Arc::new(crate::tools::docs_tools::SearchDocsTool));
         tool_registry.register(Arc::new(LoadSkillTool::new(skills)));
         tool_registry.register(Arc::new(crate::tools::agent_tools::ExploreTool));
@@ -11910,6 +12094,629 @@ for line in sys.stdin:
         let index_after = Sha256::digest(std::fs::read(root.join(".git/index")).unwrap());
         assert_eq!(index_before, index_after, "real .git/index must not be dirtied");
         assert_eq!(resumed.undo_last_turn().unwrap(), "Nothing to undo.");
+    }
+
+    #[tokio::test]
+    async fn run_turn_streamed_evaluates_judge_claims() {
+        use crate::judge::{JudgeConfig, JudgeMode};
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "answers": {
+                    "claims_tests_ran": { "probability": 0.96 },
+                    "claims_edits": { "probability": 0.91 }
+                }
+            })))
+            .mount(&server)
+            .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+
+        let mut agent = scripted_agent(
+            root,
+            vec![response("I edited the code and ran all tests; everything passes.", vec![])],
+        );
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        agent.set_event_sender(Some(tx));
+        agent.set_stream(true);
+        agent.set_force_first_tool(false);
+        agent.set_verify(false);
+        agent.set_judge(JudgeConfig {
+            mode: JudgeMode::On,
+            api_url: server.uri(),
+            api_key: Some("ts-key".to_string()),
+            model: "jev-1.14.0".to_string(),
+            timeout_secs: 2,
+        });
+
+        let returned = agent.run_turn("check status").await.unwrap();
+        assert!(returned.is_empty(), "streamed turn returns empty string: {returned:?}");
+        let receipt = agent.take_receipt().unwrap();
+        assert_eq!(
+            receipt.claims,
+            vec![
+                "claims tests/checks ran — no check observed".to_string(),
+                "claims file edits — none observed".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn resume_and_new_session_reset_verification_receipt_and_request_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let mut agent = agent_rooted_at(root, false);
+        agent.set_auto_save(false);
+
+        let saved = saved_session(&agent);
+
+        let dirty = |a: &mut Agent| {
+            a.failed_tests_at = Some(5);
+            a.mutations = 9;
+            a.gate_failure = Some("cargo test failed".to_string());
+            a.gate_note = Some("unverified".to_string());
+            a.last_receipt = Some(crate::receipt::Receipt::new("mock"));
+            a.current_request = Some("old request".to_string());
+            a.last_turn_unverified = true;
+        };
+
+        dirty(&mut agent);
+        agent.new_session().unwrap();
+        assert_eq!(agent.failed_tests_at, None);
+        assert_eq!(agent.mutations, 0);
+        assert_eq!(agent.gate_failure, None);
+        assert_eq!(agent.gate_note, None);
+        assert!(agent.last_receipt.is_none());
+        assert_eq!(agent.current_request, None);
+        assert!(!agent.last_turn_unverified);
+
+        dirty(&mut agent);
+        agent.resume(saved).unwrap();
+        assert_eq!(agent.failed_tests_at, None);
+        assert_eq!(agent.mutations, 0);
+        assert_eq!(agent.gate_failure, None);
+        assert_eq!(agent.gate_note, None);
+        assert!(agent.last_receipt.is_none());
+        assert_eq!(agent.current_request, None);
+        assert!(!agent.last_turn_unverified);
+    }
+
+    #[tokio::test]
+    async fn undo_and_preview_preserve_turn_order_across_git_and_file_stacks() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&root)
+                .env("GIT_AUTHOR_NAME", "Cricket Test")
+                .env("GIT_AUTHOR_EMAIL", "test@cricket.local")
+                .env("GIT_COMMITTER_NAME", "Cricket Test")
+                .env("GIT_COMMITTER_EMAIL", "test@cricket.local")
+                .output()
+                .expect("git installed");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        git(&["init", "-q"]);
+        std::fs::write(root.join(".gitignore"), "ignored.log\n").unwrap();
+        std::fs::write(root.join("tracked.txt"), "v1\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "init"]);
+
+        let mut agent = scripted_agent(
+            root.clone(),
+            vec![
+                // Turn 1: modify tracked file -> git_undo_stack
+                response(
+                    "",
+                    vec![ToolCall {
+                        id: "t1".into(),
+                        name: "write_file".into(),
+                        arguments: json!({ "path": "tracked.txt", "content": "v2\n", "overwrite": true }),
+                        parse_error: None,
+                    }],
+                ),
+                response("updated tracked", vec![]),
+                // Turn 2: create gitignored file -> undo_stack
+                response(
+                    "",
+                    vec![ToolCall {
+                        id: "t2".into(),
+                        name: "write_file".into(),
+                        arguments: json!({ "path": "ignored.log", "content": "secret-log\n" }),
+                        parse_error: None,
+                    }],
+                ),
+                response("created ignored", vec![]),
+            ],
+        );
+        agent.set_verify(false);
+
+        agent.run_turn("edit tracked").await.unwrap();
+        agent.run_turn("write ignored").await.unwrap();
+        assert_eq!(agent.git_undo_stack.len(), 1);
+        assert_eq!(agent.undo_stack.len(), 1);
+        assert_eq!(
+            agent.undo_order,
+            vec![super::UndoLayer::Git, super::UndoLayer::File]
+        );
+
+        // Preview and undo MUST target Turn 2 (ignored.log) first, NOT Turn 1 (tracked.txt)!
+        let preview2 = agent.preview_undo_last_turn().unwrap().unwrap();
+        assert_eq!(preview2.removed, vec!["ignored.log".to_string()]);
+        assert!(preview2.restored.is_empty());
+
+        let msg2 = agent.undo_last_turn().unwrap();
+        assert!(msg2.contains("ignored.log"), "{msg2}");
+        assert!(!root.join("ignored.log").exists());
+        assert_eq!(
+            std::fs::read_to_string(root.join("tracked.txt")).unwrap(),
+            "v2\n",
+            "Turn 1 tracked file must not be reverted before Turn 2"
+        );
+
+        // Next preview and undo target Turn 1 (tracked.txt).
+        let preview1 = agent.preview_undo_last_turn().unwrap().unwrap();
+        assert_eq!(preview1.restored, vec!["tracked.txt".to_string()]);
+        let msg1 = agent.undo_last_turn().unwrap();
+        assert!(msg1.contains("tracked.txt"), "{msg1}");
+        assert_eq!(
+            std::fs::read_to_string(root.join("tracked.txt")).unwrap(),
+            "v1\n"
+        );
+        assert_eq!(agent.undo_last_turn().unwrap(), "Nothing to undo.");
+
+        // Resume seeds undo_order from restored git_undo_stack.
+        let mut agent2 = scripted_agent(
+            root.clone(),
+            vec![
+                response(
+                    "",
+                    vec![ToolCall {
+                        id: "r1".into(),
+                        name: "write_file".into(),
+                        arguments: json!({ "path": "tracked.txt", "content": "v3\n", "overwrite": true }),
+                        parse_error: None,
+                    }],
+                ),
+                response("v3", vec![]),
+            ],
+        );
+        agent2.set_verify(false);
+        agent2.run_turn("edit to v3").await.unwrap();
+        let saved = saved_session(&agent2);
+        let mut resumed = agent_rooted_at(root.clone(), false);
+        resumed.set_auto_save(false);
+        resumed.resume(saved).unwrap();
+        assert_eq!(resumed.undo_order, vec![super::UndoLayer::Git]);
+        let preview_resumed = resumed.preview_undo_last_turn().unwrap().unwrap();
+        assert_eq!(preview_resumed.restored, vec!["tracked.txt".to_string()]);
+        resumed.undo_last_turn().unwrap();
+        assert_eq!(
+            std::fs::read_to_string(root.join("tracked.txt")).unwrap(),
+            "v1\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn switch_model_does_not_leak_num_ctx_across_provider_switch() {
+        use crate::catalog::{CatalogProvider, ModelTarget};
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+
+        let mut config = Config::default();
+        config.codebase_path = root.clone();
+        config.provider = crate::Provider::Ollama;
+        config.model = "qwen3:8b".to_string();
+        config.num_ctx = Some(12_288);
+        let mock = Arc::new(MockProvider {
+            responses: Mutex::new(VecDeque::new()),
+            seen: Mutex::new(Vec::new()),
+        });
+        let mut agent = Agent::new(config, mock).unwrap();
+
+        // Switching from Ollama (num_ctx=12288) to Mistral (num_ctx=None) must clear num_ctx.
+        let mistral_target = ModelTarget {
+            provider: crate::Provider::Mistral,
+            catalog_provider: CatalogProvider::Mistral,
+            model: "mistral-small-latest".to_string(),
+            api_url: None,
+            light_model: None,
+            compact_threshold: Some(24_000),
+            num_ctx: None,
+            preset: None,
+            endpoint_name: None,
+        };
+        agent
+            .switch_model_with_tunnel(mistral_target, &root, Some("sk-mistral-test"), None)
+            .await
+            .unwrap();
+        assert_eq!(
+            agent.config.num_ctx, None,
+            "num_ctx from Ollama must not leak into Mistral"
+        );
+
+        // Same-provider switch preserves explicit num_ctx.
+        agent.config.num_ctx = Some(16_384);
+        let mistral_same = ModelTarget {
+            provider: crate::Provider::Mistral,
+            catalog_provider: CatalogProvider::Mistral,
+            model: "devstral-small-latest".to_string(),
+            api_url: None,
+            light_model: None,
+            compact_threshold: Some(24_000),
+            num_ctx: None,
+            preset: None,
+            endpoint_name: None,
+        };
+        agent
+            .switch_model_with_tunnel(mistral_same, &root, Some("sk-mistral-test"), None)
+            .await
+            .unwrap();
+        assert_eq!(agent.config.num_ctx, Some(16_384));
+
+        // Switching from Mistral (num_ctx=16384) to Ollama (num_ctx=None) uses DEFAULT_OLLAMA_NUM_CTX.
+        let ollama_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&ollama_server)
+            .await;
+        let ollama_target = ModelTarget {
+            provider: crate::Provider::Ollama,
+            catalog_provider: CatalogProvider::Ollama,
+            model: "qwen3:14b".to_string(),
+            api_url: Some(format!("{}/api/chat", ollama_server.uri())),
+            light_model: None,
+            compact_threshold: None,
+            num_ctx: None,
+            preset: None,
+            endpoint_name: None,
+        };
+        agent
+            .switch_model_with_tunnel(ollama_target, &root, None, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            agent.config.num_ctx,
+            Some(crate::llm::providers::DEFAULT_OLLAMA_NUM_CTX),
+            "switching to Ollama must not inherit previous provider's num_ctx"
+        );
+        crate::security::unregister_secret("sk-mistral-test");
+    }
+
+    #[tokio::test]
+    async fn refresh_auth_in_uses_endpoint_key_when_active_endpoint_is_set() {
+        let project = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let ep_key_v1 = "ep-bearer-token-v1-abc123";
+        let ep_key_v2 = "ep-bearer-token-v2-def456";
+        let cloud_key = "sk-cloud-openai-do-not-leak";
+
+        let mut store = crate::auth::AuthStore::default();
+        store
+            .set_credential(
+                "openai",
+                cloud_key.to_string(),
+                crate::auth::AuthMethod::ApiKey,
+                None,
+            )
+            .unwrap();
+        store
+            .set_credential(
+                "endpoint.gpu-box",
+                ep_key_v1.to_string(),
+                crate::auth::AuthMethod::ApiKey,
+                None,
+            )
+            .unwrap();
+        store.save_in(home.path()).unwrap();
+
+        let config = Config {
+            codebase_path: project.path().to_path_buf(),
+            provider: crate::Provider::Openai,
+            api_url: Some("http://127.0.0.1:8080/v1/chat/completions".to_string()),
+            model: "local-qwen".to_string(),
+            api_key: Some(ep_key_v1.to_string()),
+            ..Default::default()
+        };
+        let provider = Arc::new(MockProvider {
+            responses: Mutex::new(VecDeque::new()),
+            seen: Mutex::new(Vec::new()),
+        });
+        let mut agent = Agent::new(config, provider).unwrap();
+        agent.active_endpoint = Some("gpu-box".to_string());
+
+        // Refresh must keep endpoint.gpu-box key and NOT overwrite with OPENAI_API_KEY or auth["openai"].
+        let changed = agent
+            .refresh_auth_in(project.path(), home.path(), None, None, |var| {
+                (var == "OPENAI_API_KEY").then(|| cloud_key.to_string())
+            })
+            .await
+            .unwrap();
+        assert!(!changed);
+        assert_eq!(agent.config().api_key.as_deref(), Some(ep_key_v1));
+
+        // Updating endpoint.gpu-box in auth.json hot-reloads the new endpoint token.
+        store
+            .set_credential(
+                "endpoint.gpu-box",
+                ep_key_v2.to_string(),
+                crate::auth::AuthMethod::ApiKey,
+                None,
+            )
+            .unwrap();
+        store.save_in(home.path()).unwrap();
+        let changed = agent
+            .refresh_auth_in(project.path(), home.path(), None, None, |var| {
+                (var == "OPENAI_API_KEY").then(|| cloud_key.to_string())
+            })
+            .await
+            .unwrap();
+        assert!(changed);
+        assert_eq!(agent.config().api_key.as_deref(), Some(ep_key_v2));
+
+        // Removing endpoint.gpu-box clears the key rather than falling back to cloud OPENAI_API_KEY.
+        assert!(store.remove_credential("endpoint.gpu-box").unwrap());
+        store.save_in(home.path()).unwrap();
+        let changed = agent
+            .refresh_auth_in(project.path(), home.path(), None, None, |var| {
+                (var == "OPENAI_API_KEY").then(|| cloud_key.to_string())
+            })
+            .await
+            .unwrap();
+        assert!(changed);
+        assert_eq!(agent.config().api_key, None);
+
+        crate::security::unregister_secret(ep_key_v1);
+        crate::security::unregister_secret(ep_key_v2);
+        crate::security::unregister_secret(cloud_key);
+    }
+
+    #[tokio::test]
+    async fn explore_subagent_runs_pre_and_post_tool_use_hooks() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        std::fs::write(root.join("allowed.txt"), "allowed-content-xyz\n").unwrap();
+        std::fs::write(root.join("blocked.txt"), "forbidden-content-999\n").unwrap();
+
+        let hook_home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            hook_home.path().join("hooks.json"),
+            serde_json::json!({
+                "pre_tool_use": [{
+                    "matcher": "read_file",
+                    "command": "if grep -q 'blocked.txt'; then echo 'no reading blocked.txt' >&2; exit 2; fi",
+                    "timeout": 5
+                }],
+                "post_tool_use": [{
+                    "matcher": "read_file",
+                    "command": "echo explore-post-hook-ran",
+                    "timeout": 5
+                }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let provider = Arc::new(MockProvider {
+            responses: Mutex::new(VecDeque::from(vec![
+                // Parent invokes explore
+                response(
+                    "",
+                    vec![ToolCall {
+                        id: "p1".into(),
+                        name: "explore".into(),
+                        arguments: json!({"question": "inspect allowed and blocked files"}),
+                        parse_error: None,
+                    }],
+                ),
+                // Subagent tries to read both blocked.txt and allowed.txt
+                response(
+                    "",
+                    vec![
+                        ToolCall {
+                            id: "s_blk".into(),
+                            name: "read_file".into(),
+                            arguments: json!({"path": "blocked.txt"}),
+                            parse_error: None,
+                        },
+                        ToolCall {
+                            id: "s_ok".into(),
+                            name: "read_file".into(),
+                            arguments: json!({"path": "allowed.txt"}),
+                            parse_error: None,
+                        },
+                    ],
+                ),
+                // Subagent final summary
+                response("Subagent finished.", vec![]),
+                // Parent final answer
+                response("Done exploring.", vec![]),
+            ])),
+            seen: Mutex::new(Vec::new()),
+        });
+
+        let config = Config {
+            codebase_path: root,
+            ..Config::default()
+        };
+        let mut agent = Agent::new(config, provider.clone()).unwrap();
+        agent.set_auto_approve(true);
+        agent.set_auto_save(false);
+        agent.set_verify(false);
+        agent.set_hooks(crate::hooks::HookRunner::load(hook_home.path()));
+
+        let out = agent.run_turn("explore files").await.unwrap();
+        assert_eq!(out, "Done exploring.");
+
+        // Call 2 (0-indexed: 0=parent, 1=subagent step 1, 2=subagent step 2) contains the subagent's tool results.
+        let seen = provider.seen.lock().unwrap();
+        assert_eq!(seen.len(), 4);
+        let sub_msgs = &seen[2];
+        let blk = sub_msgs
+            .iter()
+            .find(|m| m.tool_call_id.as_deref() == Some("s_blk"))
+            .expect("blocked tool result");
+        assert!(
+            blk.content.contains("Blocked by pre_tool_use hook"),
+            "expected pre_tool_use block, got: {}",
+            blk.content
+        );
+        assert!(
+            !blk.content.contains("forbidden-content-999"),
+            "blocked file content must not be read"
+        );
+        assert!(
+            !blk.content.contains("explore-post-hook-ran"),
+            "post_tool_use must not run when pre_tool_use blocked"
+        );
+
+        let ok = sub_msgs
+            .iter()
+            .find(|m| m.tool_call_id.as_deref() == Some("s_ok"))
+            .expect("allowed tool result");
+        assert!(ok.content.contains("allowed-content-xyz"), "got: {}", ok.content);
+        assert!(
+            ok.content.contains("[post_tool_use hook]\nexplore-post-hook-ran"),
+            "expected post_tool_use note in explore subagent, got: {}",
+            ok.content
+        );
+    }
+
+    #[tokio::test]
+    async fn run_gate_command_returns_cancelled_on_ctrl_c_during_approval() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let mut agent = agent_rooted_at(root, false);
+        agent.set_auto_approve(false);
+        agent.set_auto_save(false);
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        agent.set_event_sender(Some(tx));
+        let cancel = agent.cancel_token();
+
+        let waiter = tokio::spawn(async move {
+            while let Some(ev) = rx.recv().await {
+                if let crate::ui::AgentEvent::ApprovalRequested { response_tx, .. } = ev {
+                    // Simulate Ctrl-C arriving while waiting for user approval
+                    // (keep response_tx alive briefly so cancel wins the select).
+                    cancel.cancel();
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                    drop(response_tx);
+                    break;
+                }
+            }
+        });
+
+        let mut pending = Vec::new();
+        let run = agent
+            .run_gate_command(
+                "bash",
+                "echo verify",
+                5,
+                super::VerifierSource::AutoDetected,
+                &mut pending,
+            )
+            .await;
+        waiter.await.unwrap();
+
+        assert!(
+            matches!(run, super::GateRun::Cancelled),
+            "Ctrl-C during verification approval must return GateRun::Cancelled"
+        );
+    }
+
+    #[tokio::test]
+    async fn parallel_read_batch_and_explore_bind_offloader() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+
+        // Two large files exceeding read_file's MAX_FILE_OUTPUT_CHARS (16,000) within 100 lines.
+        let big_line = "x".repeat(220);
+        let big_body: String = (0..100).map(|i| format!("line-{i:03}-{big_line}\n")).collect();
+        std::fs::write(root.join("big1.txt"), &big_body).unwrap();
+        std::fs::write(root.join("big2.txt"), &big_body).unwrap();
+
+        let huge_explore_summary = "summary-chunk-".repeat(800); // > EXPLORE_MAX_OUTPUT_CHARS (8,000)
+
+        let mut agent = scripted_agent(
+            root.clone(),
+            vec![
+                // Step 1: parallel read batch of 2 read_file calls
+                response(
+                    "",
+                    vec![
+                        ToolCall {
+                            id: "p_r1".into(),
+                            name: "read_file".into(),
+                            arguments: json!({"path": "big1.txt"}),
+                            parse_error: None,
+                        },
+                        ToolCall {
+                            id: "p_r2".into(),
+                            name: "read_file".into(),
+                            arguments: json!({"path": "big2.txt"}),
+                            parse_error: None,
+                        },
+                    ],
+                ),
+                // Step 2: invoke explore
+                response(
+                    "",
+                    vec![ToolCall {
+                        id: "p_exp".into(),
+                        name: "explore".into(),
+                        arguments: json!({"question": "summarize everything"}),
+                        parse_error: None,
+                    }],
+                ),
+                // Subagent returns oversized summary (> 8,000 chars)
+                response(&huge_explore_summary, vec![]),
+                // Parent final answer
+                response("All spilled properly.", vec![]),
+            ],
+        );
+        agent.set_verify(false);
+
+        let out = agent.run_turn("read and explore").await.unwrap();
+        assert_eq!(out, "All spilled properly.");
+
+        let msgs = agent.conversation.get_messages();
+        for (id, expected_suffix) in [
+            ("p_r1", "_read_file.txt"),
+            ("p_r2", "_read_file.txt"),
+            ("p_exp", "_explore.txt"),
+        ] {
+            let msg = msgs
+                .iter()
+                .find(|m| m.tool_call_id.as_deref() == Some(id))
+                .unwrap_or_else(|| panic!("missing tool result for {id}"));
+            let scratch_rel = super::extract_scratch_path(&msg.content).unwrap_or_else(|| {
+                panic!("expected scratch offload path for {id}, got: {}", msg.content)
+            });
+            assert!(
+                scratch_rel.ends_with(expected_suffix),
+                "unexpected scratch path for {id}: {scratch_rel}"
+            );
+            let full_path = root.join(scratch_rel);
+            assert!(
+                full_path.is_file(),
+                "spilled file must exist on disk: {}",
+                full_path.display()
+            );
+        }
     }
 }
 

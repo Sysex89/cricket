@@ -18,6 +18,13 @@ use crate::session::SessionMeta;
 use crate::tui::clipboard;
 use crate::ui::{AgentEvent, ApprovalDecision, TelemetrySnapshot};
 
+/// Saturating `usize` to `u16` conversion so large line/column counts clamp
+/// instead of wrapping modulo 65,536.
+#[inline]
+fn sat_u16(n: usize) -> u16 {
+    n.min(u16::MAX as usize) as u16
+}
+
 /// Maximum number of workspace files indexed for `@`-file fuzzy completion.
 const MAX_INDEXED_FILES: usize = 5_000;
 
@@ -403,10 +410,13 @@ impl Composer {
     /// Replace a char-index range `[start_char..end_char]` with `replacement`
     /// and place the cursor immediately after it.
     pub fn replace_char_range(&mut self, start_char: usize, end_char: usize, replacement: &str) {
-        let start_b = self.byte_index_at(start_char);
-        let end_b = self.byte_index_at(end_char);
+        let len = self.char_len();
+        let start = start_char.min(len);
+        let end = end_char.min(len).max(start);
+        let start_b = self.byte_index_at(start);
+        let end_b = self.byte_index_at(end);
         self.text.replace_range(start_b..end_b, replacement);
-        self.cursor = start_char + replacement.chars().count();
+        self.cursor = start + replacement.chars().count();
         self.history_idx = None;
     }
 
@@ -1348,6 +1358,9 @@ impl TuiApp {
             }
             return;
         }
+        if self.viewer_modal.is_some() {
+            return;
+        }
         if let Some(picker) = self.picker_modal.as_mut() {
             let clean = text.replace(['\r', '\n'], " ");
             if let Some(ref mut ren) = picker.rename_mode {
@@ -1381,11 +1394,11 @@ impl TuiApp {
             }
             MouseEventKind::ScrollDown => {
                 if let Some(modal) = self.approval_modal.as_mut() {
-                    let max_s = modal.preview_lines.len().saturating_sub(1) as u16;
+                    let max_s = sat_u16(modal.preview_lines.len().saturating_sub(1));
                     modal.scroll = modal.scroll.saturating_add(3).min(max_s);
                     self.mark_dirty();
                 } else if let Some(viewer) = self.viewer_modal.as_mut() {
-                    let max_s = viewer.lines.len().saturating_sub(1) as u16;
+                    let max_s = sat_u16(viewer.lines.len().saturating_sub(1));
                     viewer.scroll = viewer.scroll.saturating_add(3).min(max_s);
                     self.mark_dirty();
                 } else {
@@ -1550,7 +1563,7 @@ impl TuiApp {
             return TuiAction::None;
         }
 
-        let max_scroll = modal.preview_lines.len().saturating_sub(1) as u16;
+        let max_scroll = sat_u16(modal.preview_lines.len().saturating_sub(1));
         match key.code {
             KeyCode::Char('y') | KeyCode::Char('Y') => {
                 modal.respond(ApprovalDecision::ApproveOnce);
@@ -1604,7 +1617,7 @@ impl TuiApp {
         let Some(viewer) = self.viewer_modal.as_mut() else {
             return TuiAction::None;
         };
-        let max_scroll = viewer.lines.len().saturating_sub(1) as u16;
+        let max_scroll = sat_u16(viewer.lines.len().saturating_sub(1));
         let is_undo = matches!(viewer.kind, ViewerKind::UndoConfirm { .. });
 
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
@@ -1931,6 +1944,11 @@ impl TuiApp {
                 if let Some(selected_path) = popup.matches.get(popup.selected).cloned() {
                     let trigger = popup.trigger_char;
                     let end = self.composer.cursor_char();
+                    if end < trigger || trigger > self.composer.char_len() {
+                        self.file_popup = None;
+                        self.mark_dirty();
+                        return false;
+                    }
                     self.composer
                         .replace_char_range(trigger, end, &format!("{selected_path} "));
                     self.file_popup = None;
@@ -1975,10 +1993,12 @@ impl TuiApp {
             match key.code {
                 KeyCode::Char('a') => {
                     self.composer.move_line_start();
+                    self.refresh_popups();
                     self.mark_dirty();
                 }
                 KeyCode::Char('e') => {
                     self.composer.move_line_end();
+                    self.refresh_popups();
                     self.mark_dirty();
                 }
                 KeyCode::Char('k') => {
@@ -2020,10 +2040,12 @@ impl TuiApp {
             }
             KeyCode::Home => {
                 self.composer.move_line_start();
+                self.refresh_popups();
                 self.mark_dirty();
             }
             KeyCode::End => {
                 self.composer.move_line_end();
+                self.refresh_popups();
                 self.mark_dirty();
             }
             KeyCode::Up => {
@@ -2358,5 +2380,195 @@ pub fn detect_git_branch(start_dir: &Path) -> Option<String> {
         }
 
         cur = cur.parent()?;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
+    use tokio::sync::oneshot;
+
+    fn key(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    fn ctrl(c: char) -> KeyEvent {
+        KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL)
+    }
+
+    fn mouse_scroll_down() -> MouseEvent {
+        MouseEvent {
+            kind: MouseEventKind::ScrollDown,
+            column: 0,
+            row: 0,
+            modifiers: KeyModifiers::NONE,
+        }
+    }
+
+    fn test_app() -> TuiApp {
+        let mut app = TuiApp::new(
+            PathBuf::from("/tmp/cricket-app-test"),
+            TelemetrySnapshot::default(),
+            None,
+        );
+        app.set_workspace_files_for_test(vec![
+            "Cargo.toml".into(),
+            "src/tui/app.rs".into(),
+            "src/tui/render.rs".into(),
+        ]);
+        app
+    }
+
+    #[test]
+    fn composer_replace_char_range_clamps_inverted_and_oob_bounds() {
+        let mut c = Composer::new();
+        c.set_text("hello world");
+        // Inverted range: start > end should clamp end up to start without panicking.
+        c.replace_char_range(5, 2, "!");
+        assert_eq!(c.text(), "hello! world");
+        assert_eq!(c.cursor_char(), 6);
+
+        // Out-of-bounds range should clamp to char_len().
+        c.replace_char_range(100, 200, "?");
+        assert_eq!(c.text(), "hello! world?");
+        assert_eq!(c.cursor_char(), 13);
+
+        // Multibyte UTF-8 text with inverted bounds must not panic on byte boundaries.
+        c.set_text("αβγδε");
+        c.replace_char_range(4, 1, "Ω");
+        assert_eq!(c.text(), "αβγδΩε");
+        assert_eq!(c.cursor_char(), 5);
+    }
+
+    #[test]
+    fn at_file_popup_refreshes_on_home_end_ctrl_a_ctrl_e_without_panicking() {
+        let mut app = test_app();
+        for ch in "inspect @trn".chars() {
+            app.handle_key(key(KeyCode::Char(ch)));
+        }
+        assert!(app.file_popup.is_some());
+
+        // Home moves cursor before `@` and must dismiss the popup so Tab cannot panic.
+        app.handle_key(key(KeyCode::Home));
+        assert!(app.file_popup.is_none());
+        assert_eq!(app.composer.cursor_char(), 0);
+        app.handle_key(key(KeyCode::Tab));
+        assert_eq!(app.composer.text(), "inspect @trn");
+
+        // End moves cursor back to the end of `@trn`, refreshing the popup.
+        app.handle_key(key(KeyCode::End));
+        assert!(app.file_popup.is_some());
+        assert_eq!(app.composer.cursor_char(), "inspect @trn".len());
+
+        // Ctrl-A moves cursor to line start and closes the popup.
+        app.handle_key(ctrl('a'));
+        assert!(app.file_popup.is_none());
+        app.handle_key(key(KeyCode::Tab));
+        assert_eq!(app.composer.text(), "inspect @trn");
+
+        // When text follows `@trn`, Ctrl-E moves past `@trn` onto a non-`@` token and closes popup.
+        app.composer.set_text("inspect @trn suffix");
+        // Move cursor right after `@trn` (index 12).
+        for _ in 0.." suffix".len() {
+            app.handle_key(key(KeyCode::Left));
+        }
+        assert!(app.file_popup.is_some());
+        app.handle_key(ctrl('e'));
+        assert!(app.file_popup.is_none());
+        app.handle_key(key(KeyCode::Tab));
+        assert_eq!(app.composer.text(), "inspect @trn suffix");
+    }
+
+    #[test]
+    fn stale_file_popup_with_inverted_or_oob_trigger_closes_cleanly() {
+        let mut app = test_app();
+        app.composer.set_text("hello @trn");
+        app.composer.move_line_start();
+        // Force a stale popup with trigger_char (6) > cursor_char (0).
+        app.file_popup = Some(FilePopup {
+            trigger_char: 6,
+            query: "trn".into(),
+            matches: vec!["src/tui/render.rs".into()],
+            selected: 0,
+        });
+        assert_eq!(app.handle_key(key(KeyCode::Tab)), TuiAction::None);
+        assert!(app.file_popup.is_none());
+        assert_eq!(app.composer.text(), "hello @trn");
+
+        // Out-of-bounds trigger_char (> char_len) also closes cleanly.
+        app.file_popup = Some(FilePopup {
+            trigger_char: 99,
+            query: "trn".into(),
+            matches: vec!["src/tui/render.rs".into()],
+            selected: 0,
+        });
+        assert_eq!(app.handle_key(key(KeyCode::Tab)), TuiAction::None);
+        assert!(app.file_popup.is_none());
+        assert_eq!(app.composer.text(), "hello @trn");
+    }
+
+    #[test]
+    fn bracketed_paste_is_ignored_while_viewer_modal_is_open() {
+        let mut app = test_app();
+        app.composer.set_text("existing draft");
+
+        // Diff viewer modal open -> paste must not mutate hidden composer.
+        app.open_diff_modal(vec!["--- a/x.rs".into(), "+line".into()]);
+        assert!(app.viewer_modal.is_some());
+        app.handle_paste("pasted while viewing diff");
+        assert_eq!(app.composer.text(), "existing draft");
+
+        // Undo preview modal open -> paste must not mutate hidden composer.
+        app.viewer_modal = None;
+        app.open_undo_preview_modal(UndoPreview {
+            restored: vec!["x.rs".into()],
+            removed: vec![],
+            diff_lines: vec!["-a".into(), "+b".into()],
+        });
+        app.handle_paste("pasted while viewing undo");
+        assert_eq!(app.composer.text(), "existing draft");
+
+        // Closing viewer modal restores normal paste into composer.
+        app.viewer_modal = None;
+        app.handle_paste(" + pasted");
+        assert_eq!(app.composer.text(), "existing draft + pasted");
+    }
+
+    #[test]
+    fn modal_scroll_limits_saturate_above_u16_max() {
+        let mut app = test_app();
+        // 65,537 lines => len.saturating_sub(1) == 65,536, which wrapped to 0 with bare `as u16`.
+        let huge_lines = vec!["+line".to_string(); 65_537];
+
+        // ApprovalModal keyboard + mouse scrolling
+        let (tx, _rx) = oneshot::channel();
+        app.approval_modal = Some(ApprovalModal {
+            header: "Approve?".into(),
+            tool_name: "edit_file".into(),
+            args_summary: "path=\"huge.rs\"".into(),
+            preview_lines: huge_lines.clone(),
+            scroll: 0,
+            session_choices: false,
+            feedback_mode: false,
+            feedback_input: String::new(),
+            response_tx: Some(tx),
+        });
+        app.handle_key(key(KeyCode::Down));
+        assert_eq!(app.approval_modal.as_ref().unwrap().scroll, 1);
+        app.handle_mouse(mouse_scroll_down());
+        assert_eq!(app.approval_modal.as_ref().unwrap().scroll, 4);
+        app.handle_key(key(KeyCode::End));
+        assert_eq!(app.approval_modal.as_ref().unwrap().scroll, u16::MAX);
+        app.approval_modal = None;
+
+        // ViewerModal keyboard + mouse scrolling
+        app.open_diff_modal(huge_lines);
+        app.handle_key(key(KeyCode::Down));
+        assert_eq!(app.viewer_modal.as_ref().unwrap().scroll, 1);
+        app.handle_mouse(mouse_scroll_down());
+        assert_eq!(app.viewer_modal.as_ref().unwrap().scroll, 4);
+        app.handle_key(key(KeyCode::End));
+        assert_eq!(app.viewer_modal.as_ref().unwrap().scroll, u16::MAX);
     }
 }

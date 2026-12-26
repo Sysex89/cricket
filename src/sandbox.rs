@@ -136,10 +136,14 @@ pub(crate) fn cargo_target_dir_outside_root(canonical_root: &Path) -> Option<Pat
         canonical_root.join(path)
     };
     let canon = std::fs::canonicalize(&abs).ok()?;
-    if !canon.exists() || canon.starts_with(canonical_root) || canonical_root.starts_with(&canon) {
+    if !canon.exists()
+        || canon == Path::new("/")
+        || canon.starts_with(canonical_root)
+        || canonical_root.starts_with(&canon)
+    {
         return None;
     }
-    Some(abs)
+    Some(canon)
 }
 
 #[cfg(target_os = "linux")]
@@ -231,7 +235,17 @@ pub fn probe_os_sandbox() -> Result<PathBuf> {
 }
 
 fn push_env_ro_bind(args: &mut Vec<OsString>, var_name: &str, canonical_root: &Path) {
-    let Some(val) = std::env::var_os(var_name) else {
+    let val = std::env::var_os(var_name);
+    push_env_ro_bind_value(args, var_name, val.as_deref(), canonical_root);
+}
+
+fn push_env_ro_bind_value(
+    args: &mut Vec<OsString>,
+    var_name: &str,
+    val: Option<&std::ffi::OsStr>,
+    canonical_root: &Path,
+) {
+    let Some(val) = val else {
         return;
     };
     if val.is_empty() {
@@ -243,10 +257,31 @@ fn push_env_ro_bind(args: &mut Vec<OsString>, var_name: &str, canonical_root: &P
     } else {
         canonical_root.join(path)
     };
-    if abs.exists() && abs != Path::new("/") {
-        args.push(OsString::from("--ro-bind"));
-        args.push(abs.as_os_str().to_os_string());
-        args.push(abs.into_os_string());
+    let Ok(canon) = std::fs::canonicalize(&abs) else {
+        return;
+    };
+    if canon == Path::new("/")
+        || canon.starts_with(canonical_root)
+        || canonical_root.starts_with(&canon)
+    {
+        return;
+    }
+    args.push(OsString::from("--ro-bind"));
+    args.push(canon.as_os_str().to_os_string());
+    args.push(canon.as_os_str().to_os_string());
+
+    if var_name == "CARGO_HOME" {
+        for cred_name in ["credentials", "credentials.toml"] {
+            let cred_path = canon.join(cred_name);
+            if let Ok(meta) = std::fs::symlink_metadata(&cred_path) {
+                let ft = meta.file_type();
+                if ft.is_file() || ft.is_symlink() {
+                    args.push(OsString::from("--ro-bind"));
+                    args.push(OsString::from("/dev/null"));
+                    args.push(cred_path.into_os_string());
+                }
+            }
+        }
     }
 }
 
@@ -396,6 +431,14 @@ pub fn build_bwrap_args(
     args.push(OsString::from("--setenv"));
     args.push(OsString::from("TMPDIR"));
     args.push(OsString::from("/tmp"));
+    args.push(OsString::from("--setenv"));
+    args.push(OsString::from("TMP"));
+    args.push(OsString::from("/tmp"));
+    args.push(OsString::from("--setenv"));
+    args.push(OsString::from("TEMP"));
+    args.push(OsString::from("/tmp"));
+    args.push(OsString::from("--unsetenv"));
+    args.push(OsString::from("USERPROFILE"));
 
     // Read-only toolchain mounts.
     push_env_ro_bind(&mut args, "CARGO_HOME", &canonical_root);
@@ -410,6 +453,7 @@ pub fn build_bwrap_args(
             return;
         };
         if !canon.exists()
+            || canon == Path::new("/")
             || canon.starts_with(&canonical_root)
             || canonical_root.starts_with(&canon)
         {
@@ -418,10 +462,10 @@ pub fn build_bwrap_args(
         if mounted_writable.contains(&canon) {
             return;
         }
-        mounted_writable.push(canon);
         target_args.push(OsString::from("--bind"));
-        target_args.push(path.as_os_str().to_os_string());
-        target_args.push(path.as_os_str().to_os_string());
+        target_args.push(canon.as_os_str().to_os_string());
+        target_args.push(canon.as_os_str().to_os_string());
+        mounted_writable.push(canon);
     };
 
     if let Some(target_dir) = cargo_target_dir_outside_root(&canonical_root) {
@@ -437,9 +481,19 @@ pub fn build_bwrap_args(
         push_writable(extra, &mut args);
     }
 
-    // Mask existing secret regular files inside the project root (recursively).
-    // Uses symlink_metadata so symlinks are never followed outside the root.
-    let secret_files = collect_sandbox_secret_files(&canonical_root)?;
+    // Mask existing secret regular files inside the project root and any
+    // mounted extra writable directories (recursively). Uses symlink_metadata
+    // so symlinks are never followed outside those trees.
+    let mut secret_files = collect_sandbox_secret_files(&canonical_root)?;
+    for writable_dir in &mounted_writable {
+        if writable_dir.is_dir() {
+            secret_files.extend(collect_sandbox_secret_files(writable_dir)?);
+        } else if crate::security::is_secret_name(writable_dir) {
+            secret_files.push(writable_dir.clone());
+        }
+    }
+    secret_files.sort();
+    secret_files.dedup();
     for path in secret_files {
         args.push(OsString::from("--ro-bind"));
         args.push(OsString::from("/dev/null"));
@@ -944,5 +998,184 @@ mod tests {
 
         std::fs::remove_dir_all(&root).ok();
         std::fs::remove_dir_all(&outside).ok();
+    }
+
+    #[test]
+    fn push_env_ro_bind_rejects_root_via_dotdot_and_masks_cargo_credentials() {
+        let root = temp_root("bwrap-cargo-home-root");
+
+        // CARGO_HOME="/usr/.." canonicalizes to "/" and must never be mounted.
+        {
+            let mut args = Vec::new();
+            push_env_ro_bind_value(
+                &mut args,
+                "CARGO_HOME",
+                Some(std::ffi::OsStr::new("/usr/..")),
+                &root,
+            );
+            assert!(
+                args.is_empty(),
+                "host '/' must never be ro-bound via CARGO_HOME=/usr/.., got: {args:?}"
+            );
+        }
+
+        // CARGO_HOME pointing inside or containing canonical_root must be skipped.
+        {
+            let inside = root.join(".cargo");
+            std::fs::create_dir_all(&inside).unwrap();
+            let mut args = Vec::new();
+            push_env_ro_bind_value(&mut args, "CARGO_HOME", Some(inside.as_os_str()), &root);
+            assert!(args.is_empty(), "CARGO_HOME inside root must be skipped");
+
+            if let Some(parent) = root.parent() {
+                let mut parent_args = Vec::new();
+                push_env_ro_bind_value(
+                    &mut parent_args,
+                    "CARGO_HOME",
+                    Some(parent.as_os_str()),
+                    &root,
+                );
+                assert!(
+                    parent_args.is_empty(),
+                    "CARGO_HOME containing root must be skipped"
+                );
+            }
+        }
+
+        // Valid CARGO_HOME mounts canonical path and masks credentials & credentials.toml.
+        {
+            let cargo_home = temp_root("bwrap-cargo-home-valid");
+            let sub = cargo_home.join("sub");
+            std::fs::create_dir_all(&sub).unwrap();
+            let creds = cargo_home.join("credentials");
+            let creds_toml = cargo_home.join("credentials.toml");
+            std::fs::write(&creds, "[registry]\ntoken = \"secret\"").unwrap();
+            std::fs::write(&creds_toml, "[registry]\ntoken = \"secret\"").unwrap();
+
+            // Supply an uncanonicalized path (`sub/..`) to verify canonicalization.
+            let uncanon = sub.join("..");
+            let mut args = Vec::new();
+            push_env_ro_bind_value(&mut args, "CARGO_HOME", Some(uncanon.as_os_str()), &root);
+
+            let ro_bind_idx = find_subsequence(
+                &args,
+                &[
+                    OsString::from("--ro-bind"),
+                    cargo_home.clone().into_os_string(),
+                    cargo_home.clone().into_os_string(),
+                ],
+            )
+            .expect("CARGO_HOME should be ro-bound using canonical path");
+
+            for cred in [&creds, &creds_toml] {
+                let mask_idx = find_subsequence(
+                    &args,
+                    &[
+                        OsString::from("--ro-bind"),
+                        OsString::from("/dev/null"),
+                        cred.clone().into_os_string(),
+                    ],
+                )
+                .unwrap_or_else(|| panic!("expected mask for {}", cred.display()));
+                assert!(mask_idx > ro_bind_idx);
+            }
+
+            std::fs::remove_dir_all(&cargo_home).ok();
+        }
+
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn build_bwrap_args_scrubs_tmp_temp_and_userprofile() {
+        let root = temp_root("bwrap-env-scrub");
+        let cfg = OsSandboxConfig {
+            bwrap_path: PathBuf::from("/usr/bin/bwrap"),
+            root: root.clone(),
+            allow_network: false,
+            writable_paths: Vec::new(),
+        };
+
+        let args = build_bwrap_args(&cfg, Path::new("."), "true", &[]).unwrap();
+        for var in ["TMPDIR", "TMP", "TEMP"] {
+            assert!(
+                find_subsequence(
+                    &args,
+                    &[
+                        OsString::from("--setenv"),
+                        OsString::from(var),
+                        OsString::from("/tmp"),
+                    ],
+                )
+                .is_some(),
+                "expected --setenv {var} /tmp"
+            );
+        }
+        assert!(
+            find_subsequence(
+                &args,
+                &[OsString::from("--unsetenv"), OsString::from("USERPROFILE")],
+            )
+            .is_some(),
+            "expected --unsetenv USERPROFILE"
+        );
+
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn build_bwrap_args_binds_canonical_writable_paths_and_masks_their_secrets() {
+        let root = temp_root("bwrap-writable-canon-root");
+        let extra = temp_root("bwrap-writable-canon-extra");
+        let extra_sub = extra.join("sub");
+        std::fs::create_dir_all(&extra_sub).unwrap();
+        let extra_secret = extra.join(".env");
+        std::fs::write(&extra_secret, "EXTRA_SECRET=1").unwrap();
+
+        // Supply an uncanonicalized path with `..` that resolves to `extra`.
+        let uncanon = extra_sub.join("..");
+        let cfg = OsSandboxConfig {
+            bwrap_path: PathBuf::from("/usr/bin/bwrap"),
+            root: root.clone(),
+            allow_network: false,
+            writable_paths: vec![uncanon.clone()],
+        };
+
+        let args = build_bwrap_args(&cfg, Path::new("."), "true", &[]).unwrap();
+        let extra_bind_idx = find_subsequence(
+            &args,
+            &[
+                OsString::from("--bind"),
+                extra.clone().into_os_string(),
+                extra.clone().into_os_string(),
+            ],
+        )
+        .expect("writable path should be bound using its canonical path");
+        assert!(
+            find_subsequence(
+                &args,
+                &[
+                    OsString::from("--bind"),
+                    uncanon.clone().into_os_string(),
+                    uncanon.into_os_string(),
+                ],
+            )
+            .is_none(),
+            "uncanonicalized writable path must not be passed to --bind"
+        );
+
+        let mask_idx = find_subsequence(
+            &args,
+            &[
+                OsString::from("--ro-bind"),
+                OsString::from("/dev/null"),
+                extra_secret.clone().into_os_string(),
+            ],
+        )
+        .expect("secret file inside writable_paths must be masked");
+        assert!(mask_idx > extra_bind_idx);
+
+        std::fs::remove_dir_all(&root).ok();
+        std::fs::remove_dir_all(&extra).ok();
     }
 }

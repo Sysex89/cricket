@@ -862,13 +862,19 @@ where
             None
         };
 
-        let (key_opt, source) = config::resolve_provider_api_key_with_source_env(
-            label,
-            explicit,
-            codebase_path,
-            cricket_home,
-            &env_lookup,
-        );
+        let (key_opt, source) = if let Some(ep_name) = label.strip_prefix("endpoint.") {
+            // Named self-hosted endpoints never fall back to cloud LLM_API_KEY
+            // or legacy `key` files; resolve strictly via endpoint precedence.
+            config::resolve_endpoint_api_key_with_source(ep_name, explicit, cricket_home)
+        } else {
+            config::resolve_provider_api_key_with_source_env(
+                label,
+                explicit,
+                codebase_path,
+                cricket_home,
+                &env_lookup,
+            )
+        };
 
         let stored_entry = store_ref.and_then(|s| s.get(label)).map(|(_, c)| c);
 
@@ -919,7 +925,7 @@ pub async fn probe_local_target(
 ) -> LocalProbeOutcome {
     match target {
         LocalTarget::Ollama => {
-            let ollama = local::probe_ollama(ollama_base).await;
+            let ollama = local::probe_ollama(ollama_base, None).await;
             let report = local::format_ollama_probe(&ollama, requested_num_ctx);
             LocalProbeOutcome {
                 report,
@@ -929,7 +935,7 @@ pub async fn probe_local_target(
             }
         }
         LocalTarget::Llamacpp => {
-            let llamacpp = local::probe_llamacpp(llamacpp_base).await;
+            let llamacpp = local::probe_llamacpp(llamacpp_base, None).await;
             let report = local::format_llamacpp_probe(&llamacpp);
             LocalProbeOutcome {
                 report,
@@ -998,11 +1004,47 @@ pub fn format_setup_summary(
     config_path: &Path,
     key_search_root: &Path,
     explicit_api_key: Option<&str>,
+    active_endpoint: Option<&str>,
+) -> String {
+    format_setup_summary_in(
+        cfg,
+        compact_threshold,
+        user_cfg,
+        config_path,
+        key_search_root,
+        &crate::session::cricket_home(),
+        explicit_api_key,
+        active_endpoint,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn format_setup_summary_in(
+    cfg: &config::Config,
+    compact_threshold: usize,
+    user_cfg: Option<&UserConfig>,
+    config_path: &Path,
+    key_search_root: &Path,
+    cricket_home: &Path,
+    explicit_api_key: Option<&str>,
+    active_endpoint: Option<&str>,
 ) -> String {
     let cp = CatalogProvider::from_config(cfg.provider, cfg.api_url.as_deref());
     let mut out = String::new();
     out.push_str("Cricket Setup Summary\n");
-    let _ = writeln!(out, "  Config file:       {} ({})", config_path.display(), if config_path.exists() { "exists" } else { "not created yet" });
+    let _ = writeln!(
+        out,
+        "  Config file:       {} ({})",
+        config_path.display(),
+        if config_path.exists() {
+            "exists"
+        } else {
+            "not created yet"
+        }
+    );
+    if let Some(ep) = active_endpoint {
+        let _ = writeln!(out, "  Active endpoint:   {ep}");
+    }
     let _ = writeln!(out, "  Active provider:   {} ({})", cp.display_name(), cfg.provider);
     let _ = writeln!(out, "  Active model:      {}", cfg.model);
     if let Some(ref light) = cfg.light_model {
@@ -1013,19 +1055,27 @@ pub fn format_setup_summary(
         "  API endpoint:      {}",
         config::redact_url_for_debug(&cfg.get_api_url())
     );
-    let (_, key_source) = config::resolve_api_key_with_source_for_endpoint(
-        cfg.provider,
-        cfg.api_url.as_deref(),
-        explicit_api_key.map(str::to_string),
-        key_search_root,
-    );
+    let (_, key_source) = if let Some(ep) = active_endpoint {
+        config::resolve_endpoint_api_key_with_source(
+            ep,
+            explicit_api_key.map(str::to_string),
+            cricket_home,
+        )
+    } else {
+        config::resolve_provider_api_key_with_source(
+            cp.as_str(),
+            explicit_api_key.map(str::to_string),
+            key_search_root,
+            cricket_home,
+        )
+    };
     let _ = writeln!(
         out,
         "  API key:           {}",
-        if matches!(cfg.provider, Provider::Ollama | Provider::Llamacpp) {
-            "not required (local)".to_string()
-        } else if cfg.api_key.is_some() {
+        if cfg.api_key.is_some() {
             format!("configured ({key_source})")
+        } else if matches!(cfg.provider, Provider::Ollama | Provider::Llamacpp) {
+            "not required (local)".to_string()
         } else {
             "not set".to_string()
         }
@@ -1036,7 +1086,7 @@ pub fn format_setup_summary(
     }
     if let Some(uc) = user_cfg {
         if uc != &UserConfig::default() {
-            out.push_str("  Saved config.toml: overrides active (precedence: CLI > env > config.toml > defaults)\n");
+            out.push_str("  Saved config.toml: overrides active (precedence: CLI > endpoint > env > config.toml > defaults)\n");
         }
     }
     out.push_str("\nActions:\n");
@@ -1426,5 +1476,114 @@ mod tests {
         crate::security::unregister_secret(env_secret);
         crate::security::unregister_secret(legacy_secret);
         crate::security::unregister_secret("sk-deepseek-custom-token-444444");
+    }
+
+    #[test]
+    fn auth_status_and_setup_summary_never_misreport_cloud_keys_for_endpoints() {
+        let dir = tempfile::tempdir().unwrap();
+        let cloud_env_secret = "sk-cloud-llm-env-token-112233";
+        let legacy_secret = "sk-legacy-generic-key-445566";
+        let ep_secret = "ep-gpu-bearer-token-998877";
+
+        let mut store = AuthStore::default();
+        store
+            .set_credential(
+                "endpoint.home-gpu",
+                ep_secret.to_string(),
+                auth::AuthMethod::ApiKey,
+                None,
+            )
+            .unwrap();
+        store.save_in(dir.path()).unwrap();
+        std::fs::write(dir.path().join("key"), legacy_secret).unwrap();
+
+        // /auth status: endpoint.home-gpu must report auth.json, NOT LLM_API_KEY
+        // and NOT legacy `key` file even when LLM_API_KEY is set.
+        let status = format_auth_status_with_env(
+            Provider::Openai,
+            Some("https://gpu.ts.net/v1/chat/completions"),
+            dir.path(),
+            dir.path(),
+            None,
+            None,
+            |var| match var {
+                "LLM_API_KEY" => Some(cloud_env_secret.to_string()),
+                _ => None,
+            },
+        );
+        let ep_line = status
+            .lines()
+            .find(|l| l.contains("endpoint.home-gpu"))
+            .unwrap_or_else(|| panic!("missing endpoint.home-gpu line in:\n{status}"));
+        assert!(
+            ep_line.contains("auth.json (api_key, ep-g...8877)"),
+            "endpoint line misreported source: {ep_line}"
+        );
+        assert!(
+            !ep_line.contains("LLM_API_KEY"),
+            "endpoint line leaked LLM_API_KEY: {ep_line}"
+        );
+        assert!(
+            !ep_line.contains("overrides auth.json"),
+            "endpoint line claimed env override: {ep_line}"
+        );
+        assert!(!status.contains(ep_secret));
+        assert!(!status.contains(cloud_env_secret));
+
+        // /setup summary for an active `-e home-gpu` session resolves via
+        // endpoint.home-gpu in auth.json, never cloud legacy `key` or LLM_API_KEY.
+        let cfg = config::Config {
+            codebase_path: dir.path().to_path_buf(),
+            provider: Provider::Openai,
+            model: "qwen3-coder-30b".to_string(),
+            api_key: Some(ep_secret.to_string()),
+            api_url: Some("https://gpu.ts.net/v1/chat/completions".to_string()),
+            ..Default::default()
+        };
+        let summary = format_setup_summary_in(
+            &cfg,
+            16_000,
+            None,
+            &dir.path().join("config.toml"),
+            dir.path(),
+            dir.path(),
+            None,
+            Some("home-gpu"),
+        );
+        assert!(summary.contains("Active endpoint:   home-gpu"), "{summary}");
+        assert!(
+            summary.contains("auth.json [endpoint.home-gpu]"),
+            "expected endpoint auth.json source, got:\n{summary}"
+        );
+        assert!(
+            !summary.contains("LLM_API_KEY") && !summary.contains("project file"),
+            "setup summary leaked cloud key source:\n{summary}"
+        );
+
+        // /setup summary for an unauthenticated `-e other-gpu` (provider=openai)
+        // must report "not set", not the legacy `key` file in dir.
+        let unauth_cfg = config::Config {
+            codebase_path: dir.path().to_path_buf(),
+            provider: Provider::Openai,
+            model: "qwen3-coder-30b".to_string(),
+            api_key: None,
+            api_url: Some("https://other.ts.net/v1/chat/completions".to_string()),
+            ..Default::default()
+        };
+        let unauth_summary = format_setup_summary_in(
+            &unauth_cfg,
+            16_000,
+            None,
+            &dir.path().join("config.toml"),
+            dir.path(),
+            dir.path(),
+            None,
+            Some("other-gpu"),
+        );
+        assert!(unauth_summary.contains("API key:           not set"), "{unauth_summary}");
+
+        crate::security::unregister_secret(cloud_env_secret);
+        crate::security::unregister_secret(legacy_secret);
+        crate::security::unregister_secret(ep_secret);
     }
 }

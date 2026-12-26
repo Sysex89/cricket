@@ -358,8 +358,10 @@ impl Session {
 
     fn load_in(dir: &Path, id: &str) -> Result<Session> {
         validate_id(id)?;
-        let storage = SessionStorage::acquire(dir, id)?;
         let path = dir.join(format!("{}.json", id));
+        anyhow::ensure!(!path.is_symlink(), "Session file must not be a symlink");
+        anyhow::ensure!(path.try_exists()?, "Session '{}' not found", id);
+        let storage = SessionStorage::acquire(dir, id)?;
         anyhow::ensure!(!path.is_symlink(), "Session file must not be a symlink");
         let data = fs::read_to_string(&path)
             .with_context(|| format!("Failed to read session: {}", path.display()))?;
@@ -413,15 +415,28 @@ pub fn delete_session(id: &str) -> Result<()> {
 pub(crate) fn delete_session_in(dir: &Path, id: &str) -> Result<()> {
     validate_id(id)?;
     let path = dir.join(format!("{}.json", id));
-    anyhow::ensure!(path.try_exists()?, "Session '{}' not found", id);
     anyhow::ensure!(!path.is_symlink(), "Session file must not be a symlink");
+    anyhow::ensure!(path.try_exists()?, "Session '{}' not found", id);
     let storage = SessionStorage::acquire(dir, id)?;
+    anyhow::ensure!(!path.is_symlink(), "Session file must not be a symlink");
     fs::remove_file(&path)
         .with_context(|| format!("Failed to delete session: {}", path.display()))?;
-    drop(storage);
     let lock_path = dir.join(format!("{}.lock", id));
-    if !lock_path.is_symlink() {
-        let _ = fs::remove_file(&lock_path);
+    #[cfg(unix)]
+    {
+        // Unlink the lock file while still holding the exclusive lock so no
+        // concurrent writer can acquire the lock between unlock and unlink.
+        if !lock_path.is_symlink() {
+            let _ = fs::remove_file(&lock_path);
+        }
+        drop(storage);
+    }
+    #[cfg(not(unix))]
+    {
+        drop(storage);
+        if !lock_path.is_symlink() {
+            let _ = fs::remove_file(&lock_path);
+        }
     }
     Ok(())
 }
@@ -1067,7 +1082,23 @@ mod tests {
         // Delete unlocked session s2 removes its JSON and lock file.
         delete_session_in(dir.path(), &id2).unwrap();
         assert!(!dir.path().join(format!("{id2}.json")).exists());
+        assert!(!dir.path().join(format!("{id2}.lock")).exists());
         assert_eq!(list_sessions_in(dir.path()).unwrap().len(), 1);
         drop(s1);
+    }
+
+    #[test]
+    fn load_nonexistent_session_does_not_create_orphan_lock_or_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let nested = dir.path().join("missing_sessions_dir");
+        assert!(Session::load_in(&nested, "does-not-exist").is_err());
+        assert!(!nested.exists(), "loading missing session must not create sessions dir");
+
+        fs::create_dir(&nested).unwrap();
+        assert!(Session::load_in(&nested, "does-not-exist").is_err());
+        assert!(
+            !nested.join("does-not-exist.lock").exists(),
+            "loading missing session must not leave an orphan .lock file"
+        );
     }
 }

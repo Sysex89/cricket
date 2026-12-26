@@ -167,15 +167,87 @@ pub fn truncate_output(text: &str, max_chars: usize) -> String {
 /// Parse a tool call from a string like "read_file(path='src/main.rs', limit=100)"
 pub fn parse_tool_call(input: &str) -> Option<(String, HashMap<String, Value>)> {
     let input = input.trim();
-    let body = input.strip_suffix(')')?;
-    let (name, args_str) = body.split_once('(')?;
+    let open_idx = input.find('(')?;
+    let name = &input[..open_idx];
     if !is_valid_tool_name(name) {
         return None;
     }
 
+    // Scan from the opening '(' tracking quotes and balanced (), [], {} so we
+    // reject trailing prose or chained calls like `read_file(...) and read_file(...)`.
+    let mut paren_depth: usize = 1;
+    let mut bracket_depth: usize = 0;
+    let mut brace_depth: usize = 0;
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    let mut matched_close: Option<usize> = None;
+
+    for (rel_idx, ch) in input[open_idx + 1..].char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match quote {
+            Some(q) => {
+                if ch == '\\' {
+                    escaped = true;
+                } else if ch == q {
+                    quote = None;
+                }
+            }
+            None => match ch {
+                '"' | '\'' => quote = Some(ch),
+                '(' => paren_depth += 1,
+                ')' => {
+                    if bracket_depth != 0 || brace_depth != 0 {
+                        return None;
+                    }
+                    paren_depth -= 1;
+                    if paren_depth == 0 {
+                        matched_close = Some(open_idx + 1 + rel_idx);
+                        break;
+                    }
+                }
+                '[' => bracket_depth += 1,
+                ']' => {
+                    if bracket_depth == 0 {
+                        return None;
+                    }
+                    bracket_depth -= 1;
+                }
+                '{' => brace_depth += 1,
+                '}' => {
+                    if brace_depth == 0 {
+                        return None;
+                    }
+                    brace_depth -= 1;
+                }
+                _ => {}
+            },
+        }
+    }
+
+    let args_str = if let Some(close_idx) = matched_close {
+        if close_idx + 1 != input.len() {
+            return None;
+        }
+        &input[open_idx + 1..close_idx]
+    } else if quote.is_some()
+        && paren_depth == 1
+        && bracket_depth == 0
+        && brace_depth == 0
+        && input.ends_with(')')
+    {
+        // Preserve lenient handling for unbalanced quotes inside a single call
+        // (e.g. `foo(x=")`), without panicking.
+        &input[open_idx + 1..input.len() - 1]
+    } else {
+        return None;
+    };
+
     let mut args = HashMap::new();
 
-    // Parse key=value pairs separated by commas outside quotes
+    // Parse key=value pairs separated by commas outside quotes and nested delimiters
     for pair in split_args(args_str) {
         let pair = pair.trim();
         if let Some((key, value_str)) = pair.split_once('=') {
@@ -189,11 +261,15 @@ pub fn parse_tool_call(input: &str) -> Option<(String, HashMap<String, Value>)> 
 }
 
 /// Split comma-separated tool arguments without splitting inside `'...'` or
-/// `"..."` strings. Backslash escapes are respected inside double quotes.
+/// `"..."` strings or nested `{...}` / `[...]` / `(...)` expressions.
+/// Backslash escapes are respected inside both single and double quotes.
 fn split_args(args_str: &str) -> Vec<&str> {
     let mut parts = Vec::new();
     let mut quote: Option<char> = None;
     let mut escaped = false;
+    let mut paren_depth: usize = 0;
+    let mut bracket_depth: usize = 0;
+    let mut brace_depth: usize = 0;
     let mut start = 0;
 
     for (i, ch) in args_str.char_indices() {
@@ -202,26 +278,27 @@ fn split_args(args_str: &str) -> Vec<&str> {
             continue;
         }
         match quote {
-            Some('"') => {
+            Some(q) => {
                 if ch == '\\' {
                     escaped = true;
-                } else if ch == '"' {
+                } else if ch == q {
                     quote = None;
                 }
             }
-            Some('\'') => {
-                if ch == '\'' {
-                    quote = None;
-                }
-            }
-            _ => {
-                if ch == '"' || ch == '\'' {
-                    quote = Some(ch);
-                } else if ch == ',' {
+            None => match ch {
+                '"' | '\'' => quote = Some(ch),
+                '(' => paren_depth += 1,
+                ')' => paren_depth = paren_depth.saturating_sub(1),
+                '[' => bracket_depth += 1,
+                ']' => bracket_depth = bracket_depth.saturating_sub(1),
+                '{' => brace_depth += 1,
+                '}' => brace_depth = brace_depth.saturating_sub(1),
+                ',' if paren_depth == 0 && bracket_depth == 0 && brace_depth == 0 => {
                     parts.push(&args_str[start..i]);
                     start = i + 1;
                 }
-            }
+                _ => {}
+            },
         }
     }
 
@@ -229,9 +306,9 @@ fn split_args(args_str: &str) -> Vec<&str> {
     parts
 }
 
-/// Unescape `\"`, `\'`, and `\\` inside a double-quoted argument value while
+/// Unescape `\"`, `\'`, and `\\` inside a quoted argument value while
 /// leaving other backslash sequences (such as `\n`) verbatim.
-fn unescape_double_quoted(s: &str) -> String {
+fn unescape_quoted(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut chars = s.chars();
     while let Some(ch) = chars.next() {
@@ -266,13 +343,20 @@ fn parse_value(s: &str) -> Value {
         .strip_prefix('"')
         .and_then(|rest| rest.strip_suffix('"'))
     {
-        return Value::String(unescape_double_quoted(inner));
+        return Value::String(unescape_quoted(inner));
     }
     if let Some(inner) = s
         .strip_prefix('\'')
         .and_then(|rest| rest.strip_suffix('\''))
     {
-        return Value::String(inner.to_string());
+        return Value::String(unescape_quoted(inner));
+    }
+
+    // Try to parse JSON objects or arrays
+    if s.starts_with('{') || s.starts_with('[') {
+        if let Ok(val) = serde_json::from_str::<Value>(s) {
+            return val;
+        }
     }
 
     // Try to parse as boolean
@@ -288,7 +372,9 @@ fn parse_value(s: &str) -> Value {
         return Value::from(num);
     }
     if let Ok(num) = s.parse::<f64>() {
-        return Value::from(num);
+        if num.is_finite() {
+            return Value::from(num);
+        }
     }
 
     // Default to string
@@ -424,6 +510,71 @@ mod tests {
         let (name, args) = parse_tool_call(r#"foo(x="a, y=2)"#).unwrap();
         assert_eq!(name, "foo");
         assert_eq!(args.get("x"), Some(&Value::String("\"a, y=2".to_string())));
+    }
+
+    #[test]
+    fn test_parse_tool_call_rejects_chained_and_unbalanced_calls() {
+        for input in [
+            "read_file(path='a.rs') and read_file(path='b.rs')",
+            "read_file(path='a.rs') && list_files(path='.')",
+            "read_file(path='a.rs'))",
+            "foo(a=(1, 2)",
+            "foo(a=[1, 2)",
+            "foo(a={1: 2)",
+            "foo(a=1])",
+            "foo(a=1})",
+        ] {
+            assert_eq!(parse_tool_call(input), None, "expected None for {input:?}");
+        }
+    }
+
+    #[test]
+    fn test_parse_tool_call_single_quoted_escapes_and_json_values() {
+        let (name, args) = parse_tool_call(
+            r"edit_file(path='a\\b.rs', old_string='it\'s, ok', new_string='done\n')",
+        )
+        .unwrap();
+        assert_eq!(name, "edit_file");
+        assert_eq!(args.get("path"), Some(&Value::String(r"a\b.rs".to_string())));
+        assert_eq!(args.get("old_string"), Some(&Value::String("it's, ok".to_string())));
+        assert_eq!(args.get("new_string"), Some(&Value::String(r"done\n".to_string())));
+
+        let (name, args) = parse_tool_call(
+            r#"update_plan(items=[{"task":"a, b","status":"pending"},{"task":"c","status":"done"}])"#,
+        )
+        .unwrap();
+        assert_eq!(name, "update_plan");
+        assert_eq!(
+            args.get("items"),
+            Some(&json!([
+                {"task": "a, b", "status": "pending"},
+                {"task": "c", "status": "done"}
+            ]))
+        );
+
+        let (name, args) = parse_tool_call(
+            r#"mcp_call(tool='t', arguments={"a":1,"b":2,"nested":{"c":[3,4]}})"#,
+        )
+        .unwrap();
+        assert_eq!(name, "mcp_call");
+        assert_eq!(args.get("tool"), Some(&Value::String("t".to_string())));
+        assert_eq!(
+            args.get("arguments"),
+            Some(&json!({"a": 1, "b": 2, "nested": {"c": [3, 4]}}))
+        );
+    }
+
+    #[test]
+    fn test_parse_value_non_finite_floats_stay_strings() {
+        for raw in ["inf", "-inf", "+inf", "infinity", "-Infinity", "nan", "NaN"] {
+            assert_eq!(
+                parse_value(raw),
+                Value::String(raw.to_string()),
+                "expected {raw:?} to remain a string"
+            );
+        }
+        assert_eq!(parse_value("3.5"), json!(3.5));
+        assert_eq!(parse_value("-0.25"), json!(-0.25));
     }
 
     #[test]

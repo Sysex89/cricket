@@ -315,12 +315,6 @@ pub fn load_user_config_from(dir: &Path) -> Result<UserConfig> {
     Ok(parsed)
 }
 
-/// Atomically save `$CRICKET_HOME/config.toml` with private `0o600` permissions,
-/// rejecting symlink destinations.
-pub fn save_user_config(cfg: &UserConfig) -> Result<PathBuf> {
-    save_user_config_in(&crate::session::cricket_home(), cfg)
-}
-
 /// Atomically save `config.toml` in an explicit directory with `0o600` permissions,
 /// rejecting symlink destinations.
 pub fn save_user_config_in(dir: &Path, cfg: &UserConfig) -> Result<PathBuf> {
@@ -961,25 +955,15 @@ clarify — call list_files on the root and read the README to answer."#
         /// Cap on instruction-file characters folded into the system prompt.
         const MAX_INSTRUCTION_CHARS: usize = 8_000;
 
-        for name in INSTRUCTION_CANDIDATES {
-            let path = self.codebase_path.join(name);
-            if let Ok(content) = std::fs::read_to_string(&path) {
-                let content = content.trim();
-                if content.is_empty() {
-                    continue;
-                }
-                if content.chars().count() > MAX_INSTRUCTION_CHARS {
-                    let truncated: String =
-                        content.chars().take(MAX_INSTRUCTION_CHARS).collect();
-                    return Some(format!(
-                        "{}\n\n[instructions truncated at {} characters]",
-                        truncated, MAX_INSTRUCTION_CHARS
-                    ));
-                }
-                return Some(content.to_string());
-            }
+        let content = read_first_instruction_file(&self.codebase_path)?;
+        if content.chars().count() > MAX_INSTRUCTION_CHARS {
+            let truncated: String = content.chars().take(MAX_INSTRUCTION_CHARS).collect();
+            return Some(format!(
+                "{}\n\n[instructions truncated at {} characters]",
+                truncated, MAX_INSTRUCTION_CHARS
+            ));
         }
-        None
+        Some(content)
     }
 
     /// Load nested project instruction files along the path from the codebase
@@ -1316,6 +1300,43 @@ mod tests {
         };
         assert!(config.get_system_prompt().contains("four-space indentation"));
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn root_project_instructions_skip_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let dir = temp_dir("symlink-instructions");
+        let outside = temp_dir("symlink-instructions-outside");
+        let secret_target = outside.join("id_rsa");
+        std::fs::write(&secret_target, "PRIVATE_KEY_DO_NOT_LEAK").unwrap();
+
+        // Symlinked CRICKET.md must be ignored, not read into the system prompt.
+        symlink(&secret_target, dir.join("CRICKET.md")).unwrap();
+        let config = Config {
+            codebase_path: dir.clone(),
+            ..Default::default()
+        };
+        let prompt = config.get_system_prompt();
+        assert!(!prompt.contains("PRIVATE_KEY_DO_NOT_LEAK"));
+        assert!(!prompt.contains("Project-specific instructions"));
+
+        // Symlinked AGENTS.md must also be skipped.
+        symlink(&secret_target, dir.join("AGENTS.md")).unwrap();
+        let prompt = config.get_system_prompt();
+        assert!(!prompt.contains("PRIVATE_KEY_DO_NOT_LEAK"));
+        assert!(!prompt.contains("Project-specific instructions"));
+
+        // Replacing AGENTS.md with a regular file falls through cleanly past symlinked CRICKET.md.
+        std::fs::remove_file(dir.join("AGENTS.md")).unwrap();
+        std::fs::write(dir.join("AGENTS.md"), "Safe regular instructions.").unwrap();
+        let prompt = config.get_system_prompt();
+        assert!(!prompt.contains("PRIVATE_KEY_DO_NOT_LEAK"));
+        assert!(prompt.contains("Safe regular instructions."));
+
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::remove_dir_all(&outside).ok();
     }
 
     #[test]

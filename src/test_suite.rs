@@ -6,7 +6,7 @@
 //! An exit code is not enough: `cargo test` and `go test` succeed when there is
 //! nothing to test, and pytest fails when there is nothing to test.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use crate::agent::shell_quote;
@@ -90,7 +90,7 @@ impl TestSuite {
                 // against the old code. It also keeps __pycache__ out of the project.
                 vec![
                     format!("{python} -B -m pytest -q"),
-                    format!("{python} -B -m unittest discover{}", unittest_start_dir(sources)),
+                    unittest_discover_command(python, sources),
                 ]
             }
             TestSuite::Node => {
@@ -202,17 +202,48 @@ fn is_python_test(path: &Path) -> bool {
     name.ends_with("_test.py") || (name.starts_with("test_") && name.ends_with(".py"))
 }
 
-/// The `-s` option unittest needs when no test file sits at the project root:
-/// it does not look inside directories that are not packages.
-fn unittest_start_dir(sources: &Sources) -> String {
-    let mut dirs = sources.keys().filter(|p| is_python_test(p)).filter_map(|p| p.parent());
-    match dirs.next() {
-        // Sorted order puts `tests/...` before `test_x.py`, so look at them all.
-        Some(first) if !first.as_os_str().is_empty() && dirs.all(|d| !d.as_os_str().is_empty()) => {
-            format!(" -s {}", shell_quote(&first.to_string_lossy()))
-        }
-        _ => String::new(),
+/// Build the `unittest discover` command covering all Python test directories.
+///
+/// `unittest discover` only descends into subdirectories that are Python
+/// packages (contain `__init__.py`). When tests live in one or more non-package
+/// subdirectories (e.g. `tests/`, or sibling `api/tests/` and `cli/tests/`),
+/// collapse any package subdirectories up to their enclosing discoverable root
+/// and run `-s <dir>` for each distinct start directory so sibling suites are
+/// never silently skipped.
+fn unittest_discover_command(python: &str, sources: &Sources) -> String {
+    let raw_dirs: Vec<&Path> = sources
+        .keys()
+        .filter(|p| is_python_test(p))
+        .filter_map(|p| p.parent())
+        .collect();
+
+    if raw_dirs.is_empty() || raw_dirs.iter().any(|d| d.as_os_str().is_empty()) {
+        return format!("{python} -B -m unittest discover");
     }
+
+    let mut start_dirs: BTreeSet<&Path> = BTreeSet::new();
+    for dir in raw_dirs {
+        let mut cur = dir;
+        while !cur.as_os_str().is_empty() && sources.contains_key(&cur.join("__init__.py")) {
+            cur = cur.parent().unwrap_or_else(|| Path::new(""));
+        }
+        start_dirs.insert(cur);
+    }
+
+    start_dirs
+        .into_iter()
+        .map(|dir| {
+            if dir.as_os_str().is_empty() {
+                format!("{python} -B -m unittest discover")
+            } else {
+                format!(
+                    "{python} -B -m unittest discover -s {}",
+                    shell_quote(&dir.to_string_lossy())
+                )
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" && ")
 }
 
 /// Whether package.json has a `test` script other than npm's failing placeholder.
@@ -312,6 +343,33 @@ mod tests {
             ["python3 -B -m pytest -q", "python3 -B -m unittest discover"]
         );
         assert_eq!(python(&["a.py", "tests/test_b.py"])[1], "python3 -B -m unittest discover -s 'tests'");
+        // Sibling non-package test directories are all discovered rather than silently skipping later dirs.
+        assert_eq!(
+            python(&["api/tests/test_api.py", "cli/tests/test_cli.py"])[1],
+            "python3 -B -m unittest discover -s 'api/tests' && python3 -B -m unittest discover -s 'cli/tests'"
+        );
+        // Nested package test subdirectories collapse to their shared enclosing start dir.
+        assert_eq!(
+            python(&[
+                "tests/unit/__init__.py",
+                "tests/unit/test_a.py",
+                "tests/integration/__init__.py",
+                "tests/integration/test_b.py",
+            ])[1],
+            "python3 -B -m unittest discover -s 'tests'"
+        );
+        // Full package trees under the project root discover from root so relative imports work.
+        assert_eq!(
+            python(&[
+                "api/__init__.py",
+                "api/tests/__init__.py",
+                "api/tests/test_api.py",
+                "cli/__init__.py",
+                "cli/tests/__init__.py",
+                "cli/tests/test_cli.py",
+            ])[1],
+            "python3 -B -m unittest discover"
+        );
         // A directory name from the repository must not reach the shell unquoted.
         assert_eq!(
             python(&["a; touch pwned/test_b.py"])[1],

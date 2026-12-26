@@ -1,5 +1,5 @@
 use anyhow::{Context, Result};
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use dirs;
 use env_logger;
 use log::{debug, error, info, warn};
@@ -368,7 +368,121 @@ fn parse_receipt_format(raw: &str) -> Result<ReceiptFormat> {
     }
 }
 
-fn resolve_effective_settings(args: &Args, user_cfg: &UserConfig) -> Result<EffectiveSettings> {
+/// Tracks which CLI options were supplied explicitly on the command line
+/// (`ValueSource::CommandLine`) rather than via environment variables so
+/// precedence `CLI flag > selected --endpoint > env var > config.toml > default`
+/// is enforced accurately.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct CliArgSources {
+    provider: bool,
+    model: bool,
+    api_url: bool,
+    num_ctx: bool,
+    light_model: bool,
+    compact_threshold: bool,
+}
+
+impl CliArgSources {
+    fn from_matches(matches: &clap::ArgMatches) -> Self {
+        let is_cli = |id: &str| {
+            matches.value_source(id) == Some(clap::parser::ValueSource::CommandLine)
+        };
+        Self {
+            provider: is_cli("provider"),
+            model: is_cli("model"),
+            api_url: is_cli("api_url"),
+            num_ctx: is_cli("num_ctx"),
+            light_model: is_cli("light_model"),
+            compact_threshold: is_cli("compact_threshold"),
+        }
+    }
+}
+
+#[cfg(test)]
+fn parse_args_from<I, T>(itr: I) -> clap::error::Result<(Args, CliArgSources)>
+where
+    I: IntoIterator<Item = T>,
+    T: Into<std::ffi::OsString> + Clone,
+{
+    let matches = Args::command().try_get_matches_from(itr)?;
+    let sources = CliArgSources::from_matches(&matches);
+    let args = Args::from_arg_matches(&matches)?;
+    Ok((args, sources))
+}
+
+fn default_model_for_provider(cp: CatalogProvider) -> &'static str {
+    catalog::presets_for_provider(cp)
+        .first()
+        .map(|p| p.id)
+        .unwrap_or(match cp {
+            CatalogProvider::Openai => "gpt-4o-mini",
+            _ => "mistral-small-latest",
+        })
+}
+
+fn should_open_ssh_tunnel(
+    prof: &config::EndpointProfile,
+    cli_sources: &CliArgSources,
+) -> bool {
+    prof.uses_ssh_tunnel() && !cli_sources.api_url
+}
+
+/// RAII guard that ensures an isolated `--worktree` created during startup
+/// is cleaned up via `WorktreeSession::finish()` on any early return (such as
+/// `--list-tools`, validation/provider/sandbox/MCP/resume errors, or panics).
+struct WorktreeGuard {
+    session: Option<worktree::WorktreeSession>,
+}
+
+impl WorktreeGuard {
+    fn new(session: worktree::WorktreeSession) -> Self {
+        Self {
+            session: Some(session),
+        }
+    }
+
+    fn session(&self) -> Option<&worktree::WorktreeSession> {
+        self.session.as_ref()
+    }
+
+    /// Explicitly finalize the worktree and disarm the drop guard, returning
+    /// the human-readable status message.
+    fn finish_and_disarm(&mut self) -> Option<String> {
+        self.session.take().map(|wt| wt.finish())
+    }
+}
+
+impl Drop for WorktreeGuard {
+    fn drop(&mut self) {
+        if let Some(wt) = self.session.take() {
+            eprintln!("{}", wt.finish());
+        }
+    }
+}
+
+fn resolve_effective_settings(
+    args: &Args,
+    sources: &CliArgSources,
+    user_cfg: &UserConfig,
+) -> Result<EffectiveSettings> {
+    let cli_provider = sources.provider.then_some(args.provider).flatten();
+    let env_provider = (!sources.provider).then_some(args.provider).flatten();
+    let cli_model = sources.model.then(|| args.model.clone()).flatten();
+    let env_model = (!sources.model).then(|| args.model.clone()).flatten();
+    let cli_api_url = sources.api_url.then(|| args.api_url.clone()).flatten();
+    let env_api_url = (!sources.api_url).then(|| args.api_url.clone()).flatten();
+    let cli_num_ctx = sources.num_ctx.then_some(args.num_ctx).flatten();
+    let env_num_ctx = (!sources.num_ctx).then_some(args.num_ctx).flatten();
+    let cli_light_model = sources.light_model.then(|| args.light_model.clone()).flatten();
+    let env_light_model = (!sources.light_model).then(|| args.light_model.clone()).flatten();
+    let cli_compact_threshold = sources
+        .compact_threshold
+        .then_some(args.compact_threshold)
+        .flatten();
+    let env_compact_threshold = (!sources.compact_threshold)
+        .then_some(args.compact_threshold)
+        .flatten();
+
     let selected_endpoint = match args.endpoint.as_deref() {
         Some(raw) => {
             let key = raw.trim().to_ascii_lowercase();
@@ -404,82 +518,126 @@ fn resolve_effective_settings(args: &Args, user_cfg: &UserConfig) -> Result<Effe
         None => None,
     };
 
-    let provider = args
-        .provider
+    // Precedence: CLI --provider > selected --endpoint > env CRICKET_PROVIDER > config.toml > default.
+    let provider = cli_provider
         .or_else(|| endpoint_provider.map(CatalogProvider::to_runtime_provider))
+        .or(env_provider)
         .or_else(|| config_catalog_provider.map(CatalogProvider::to_runtime_provider))
         .unwrap_or(Provider::Mistral);
 
-    let endpoint_api_url = selected_endpoint.as_ref().and_then(|(_, prof)| {
-        if prof.uses_ssh_tunnel() {
-            None
-        } else {
-            prof.url
-                .as_deref()
-                .map(|u| config::normalize_endpoint_chat_url(provider, u))
+    // Determine whether config.toml's provider-scoped fields (`api_url`, `model`,
+    // `light_model`, `num_ctx`, `compact_threshold`) still belong to the
+    // effectively selected provider. Checking `CatalogProvider` ensures switching
+    // from `openrouter` in config.toml to `--provider openai` does not leak
+    // OpenRouter's URL/model/limits.
+    let config_effective_cp = match config_catalog_provider {
+        Some(CatalogProvider::OpenRouter) => CatalogProvider::OpenRouter,
+        Some(cp) => {
+            CatalogProvider::from_config(cp.to_runtime_provider(), user_cfg.api_url.as_deref())
         }
-    });
+        None => CatalogProvider::Mistral,
+    };
+    let explicit_provider = cli_provider.or(env_provider);
+    let explicit_api_url = cli_api_url.as_deref().or(env_api_url.as_deref());
+    let same_provider_as_config = if selected_endpoint.is_some() {
+        false
+    } else if let Some(p) = explicit_provider {
+        CatalogProvider::from_config(p, explicit_api_url) == config_effective_cp
+    } else if let Some(url) = explicit_api_url {
+        CatalogProvider::from_config(provider, Some(url)) == config_effective_cp
+    } else {
+        true
+    };
 
-    let api_url = args
-        .api_url
-        .clone()
-        .or(endpoint_api_url)
-        .or_else(|| user_cfg.api_url.clone())
-        .or_else(|| {
-            // If `config.toml` selected `openrouter` and CLI did not override
-            // `--provider`, populate its canonical OpenRouter endpoint.
-            if args.provider.is_none() && selected_endpoint.is_none() {
-                match config_catalog_provider {
-                    Some(cp @ CatalogProvider::OpenRouter) => {
-                        Some(cp.default_api_url().to_string())
-                    }
-                    _ => None,
-                }
-            } else {
+    // Precedence: CLI --api-url > selected --endpoint > env LLM_API_URL > config.toml (same provider) > canonical default.
+    let api_url = if let Some((_, ref prof)) = selected_endpoint {
+        cli_api_url.or_else(|| {
+            if prof.uses_ssh_tunnel() {
                 None
+            } else {
+                prof.url
+                    .as_deref()
+                    .map(|u| config::normalize_endpoint_chat_url(provider, u))
+                    .or(env_api_url)
             }
-        });
+        })
+    } else {
+        cli_api_url
+            .or(env_api_url)
+            .or_else(|| same_provider_as_config.then(|| user_cfg.api_url.clone()).flatten())
+            .or_else(|| {
+                // If `config.toml` selected `openrouter` and we are still on it,
+                // populate its canonical OpenRouter endpoint.
+                if same_provider_as_config
+                    && config_catalog_provider == Some(CatalogProvider::OpenRouter)
+                {
+                    Some(CatalogProvider::OpenRouter.default_api_url().to_string())
+                } else {
+                    None
+                }
+            })
+    };
+
+    let catalog_provider = CatalogProvider::from_config(provider, api_url.as_deref());
 
     let endpoint_model = selected_endpoint
         .as_ref()
         .and_then(|(_, prof)| prof.model.clone());
-    let model = args
-        .model
-        .clone()
+    let config_model = same_provider_as_config
+        .then(|| user_cfg.model.clone())
+        .flatten();
+    let model_was_specified = cli_model.is_some()
+        || endpoint_model.is_some()
+        || env_model.is_some()
+        || config_model.is_some();
+    let model = cli_model
         .or(endpoint_model)
-        .or_else(|| user_cfg.model.clone())
-        .unwrap_or_else(|| "mistral-small-latest".to_string());
+        .or(env_model)
+        .or(config_model)
+        .unwrap_or_else(|| default_model_for_provider(catalog_provider).to_string());
 
-    let catalog_provider = CatalogProvider::from_config(provider, api_url.as_deref());
-    let preset = catalog::find_preset_for_provider(catalog_provider, &model);
+    // When `-e <endpoint>` has no pinned/CLI/env model, defer preset `num_ctx`
+    // locking so startup probing can adopt the remote server's real `n_ctx`.
+    let preset = if selected_endpoint.is_some() && !model_was_specified {
+        None
+    } else {
+        catalog::find_preset_for_provider(catalog_provider, &model)
+    };
 
-    let light_model = args
-        .light_model
-        .clone()
+    let light_model = cli_light_model
         .or_else(|| {
             selected_endpoint
                 .as_ref()
                 .and_then(|(_, prof)| prof.light_model.clone())
         })
-        .or_else(|| user_cfg.light_model.clone());
+        .or(env_light_model)
+        .or_else(|| {
+            same_provider_as_config
+                .then(|| user_cfg.light_model.clone())
+                .flatten()
+        });
 
-    let num_ctx = args
-        .num_ctx
+    let num_ctx = cli_num_ctx
         .or_else(|| selected_endpoint.as_ref().and_then(|(_, prof)| prof.num_ctx))
-        .or(user_cfg.num_ctx)
+        .or(env_num_ctx)
+        .or_else(|| same_provider_as_config.then_some(user_cfg.num_ctx).flatten())
         .or_else(|| preset.and_then(|p| p.num_ctx))
         .or_else(|| {
             (provider == Provider::Ollama).then_some(llm::providers::DEFAULT_OLLAMA_NUM_CTX)
         });
 
-    let pinned_compact_threshold = args
-        .compact_threshold
+    let pinned_compact_threshold = cli_compact_threshold
         .or_else(|| {
             selected_endpoint
                 .as_ref()
                 .and_then(|(_, prof)| prof.compact_threshold)
         })
-        .or(user_cfg.compact_threshold);
+        .or(env_compact_threshold)
+        .or_else(|| {
+            same_provider_as_config
+                .then_some(user_cfg.compact_threshold)
+                .flatten()
+        });
     let default_compact_threshold = preset
         .map(|p| p.compact_threshold)
         .or_else(|| {
@@ -601,7 +759,9 @@ impl log::Log for ScreenAwareLogger {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let args = Args::parse();
+    let matches = Args::command().get_matches();
+    let cli_sources = CliArgSources::from_matches(&matches);
+    let args = Args::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
 
     // Initialize logging
     let level = if args.verbose { log::LevelFilter::Debug } else { log::LevelFilter::Info };
@@ -615,13 +775,33 @@ async fn main() -> Result<()> {
     let user_cfg = config::load_user_config().context("Failed to load config.toml")?;
     // Pre-register any stored tokens from $CRICKET_HOME/auth.json for redaction.
     auth::register_stored_secrets();
-    let effective = resolve_effective_settings(&args, &user_cfg)?;
+    let effective = resolve_effective_settings(&args, &cli_sources, &user_cfg)?;
     let original_path = args.path.clone().unwrap_or_else(|| PathBuf::from("."));
 
     // Handle setup/diagnostic subcommands early without creating worktrees,
     // initializing an LLM client, or printing the banner.
     if let Some(sub) = &args.subcommand {
         return handle_cli_subcommand(sub, &args, &effective, &original_path).await;
+    }
+
+    // List sessions and exit early before endpoint/tunnel/worktree/provider
+    // setup so `--worktree --list-sessions` never leaks a worktree or branch.
+    if args.list_sessions {
+        let sessions = session::list_sessions().context("Failed to list sessions")?;
+        if sessions.is_empty() {
+            println!("No saved sessions.");
+        } else {
+            println!("Saved sessions (most recent first):");
+            for meta in sessions {
+                println!(
+                    "  {}  ({} msgs)  {}",
+                    meta.display_label(),
+                    meta.message_count,
+                    meta.preview
+                );
+            }
+        }
+        return Ok(());
     }
 
     info!("Starting Cricket CLI Agent");
@@ -643,7 +823,7 @@ async fn main() -> Result<()> {
             &session::cricket_home(),
         );
         if let Some(ref prof) = effective.endpoint_profile {
-            if prof.uses_ssh_tunnel() && args.api_url.is_none() {
+            if should_open_ssh_tunnel(prof, &cli_sources) {
                 let ssh = prof.ssh.as_deref().unwrap_or("");
                 let port = prof.remote_port.unwrap_or(8080);
                 let tunnel = endpoints::SshTunnel::open(ssh, port, !args.no_shell)
@@ -657,7 +837,9 @@ async fn main() -> Result<()> {
                 startup_ssh_tunnel = Some(tunnel);
             }
             // Best-effort probe when model or context wasn't explicitly set.
-            if args.model.is_none() && (prof.model.is_none() || effective_num_ctx.is_none()) {
+            let need_model_probe = prof.model.is_none() && args.model.is_none();
+            let need_ctx_probe = effective_num_ctx.is_none() && !cli_sources.model;
+            if need_model_probe || need_ctx_probe {
                 if let Some(ref url) = effective_api_url {
                     let probe = endpoints::probe_remote_url(
                         url,
@@ -665,7 +847,7 @@ async fn main() -> Result<()> {
                         endpoints::DEFAULT_PROBE_TIMEOUT_SECS,
                     )
                     .await;
-                    if prof.model.is_none() {
+                    if need_model_probe {
                         if let Some(first) = probe.primary_model_id() {
                             effective_model = first;
                         }
@@ -692,7 +874,7 @@ async fn main() -> Result<()> {
         )
     };
 
-    let active_worktree = if let Some(ref wt_name) = args.worktree {
+    let mut active_worktree = if let Some(ref wt_name) = args.worktree {
         let wt = worktree::WorktreeSession::create(&original_path, Some(wt_name.as_str()))
             .context("Failed to create isolated git worktree")?;
         eprintln!(
@@ -700,12 +882,13 @@ async fn main() -> Result<()> {
             wt.worktree_path.display(),
             wt.branch
         );
-        Some(wt)
+        Some(WorktreeGuard::new(wt))
     } else {
         None
     };
     let codebase_path = active_worktree
         .as_ref()
+        .and_then(WorktreeGuard::session)
         .map(|wt| wt.worktree_path.clone())
         .unwrap_or_else(|| original_path.clone());
 
@@ -762,6 +945,7 @@ async fn main() -> Result<()> {
             .context("Failed to initialize OS sandbox")?;
         if let Some(common_dir) = active_worktree
             .as_ref()
+            .and_then(WorktreeGuard::session)
             .and_then(|wt| wt.git_common_dir.clone())
         {
             agent
@@ -803,26 +987,8 @@ async fn main() -> Result<()> {
             .with_context(|| format!("Invalid --deny rule '{}'", rule))?;
     }
 
-    // List sessions and exit if requested (banner strictly suppressed).
-    if args.list_sessions {
-        let sessions = session::list_sessions().context("Failed to list sessions")?;
-        if sessions.is_empty() {
-            println!("No saved sessions.");
-        } else {
-            println!("Saved sessions (most recent first):");
-            for meta in sessions {
-                println!(
-                    "  {}  ({} msgs)  {}",
-                    meta.display_label(),
-                    meta.message_count,
-                    meta.preview
-                );
-            }
-        }
-        return Ok(());
-    }
-
     // List tools and exit if requested (banner strictly suppressed).
+    // `WorktreeGuard` automatically cleans up any `--worktree` on return.
     if args.list_tools {
         println!("Available tools:");
         for (name, description) in agent.list_tools() {
@@ -896,8 +1062,11 @@ async fn main() -> Result<()> {
                 eprintln!("Error: {:#}", e);
                 emit_receipt(&mut agent, effective.receipt);
                 drop(agent);
-                if let Some(wt) = &active_worktree {
-                    eprintln!("{}", wt.finish());
+                if let Some(msg) = active_worktree
+                    .as_mut()
+                    .and_then(WorktreeGuard::finish_and_disarm)
+                {
+                    eprintln!("{msg}");
                 }
                 let _ = std::io::stdout().flush();
                 std::process::exit(1);
@@ -906,8 +1075,11 @@ async fn main() -> Result<()> {
         emit_receipt(&mut agent, effective.receipt);
         let unverified = agent.last_turn_unverified();
         drop(agent);
-        if let Some(wt) = &active_worktree {
-            eprintln!("{}", wt.finish());
+        if let Some(msg) = active_worktree
+            .as_mut()
+            .and_then(WorktreeGuard::finish_and_disarm)
+        {
+            eprintln!("{msg}");
         }
         if unverified {
             anyhow::bail!("Changes remain unverified");
@@ -918,7 +1090,10 @@ async fn main() -> Result<()> {
     let interactive = args.interactive || args.command.is_none();
     if interactive {
         if use_tui {
-            let wt_branch = active_worktree.as_ref().map(|wt| wt.branch.clone());
+            let wt_branch = active_worktree
+                .as_ref()
+                .and_then(WorktreeGuard::session)
+                .map(|wt| wt.branch.clone());
             let res = tui::run_tui(
                 agent,
                 effective.receipt,
@@ -929,8 +1104,11 @@ async fn main() -> Result<()> {
                 startup_warnings,
             )
             .await;
-            if let Some(wt) = &active_worktree {
-                eprintln!("{}", wt.finish());
+            if let Some(msg) = active_worktree
+                .as_mut()
+                .and_then(WorktreeGuard::finish_and_disarm)
+            {
+                eprintln!("{msg}");
             }
             res?;
         } else {
@@ -943,8 +1121,11 @@ async fn main() -> Result<()> {
             )
             .await;
             drop(agent);
-            if let Some(wt) = &active_worktree {
-                eprintln!("{}", wt.finish());
+            if let Some(msg) = active_worktree
+                .as_mut()
+                .and_then(WorktreeGuard::finish_and_disarm)
+            {
+                eprintln!("{msg}");
             }
             res?;
         }
@@ -1820,7 +2001,7 @@ async fn handle_slash_command(
                     None,
                     None,
                     false,
-                    explicit_api_key,
+                    None,
                 )
                 .await
                 {
@@ -1936,6 +2117,7 @@ async fn handle_slash_command(
                         &path,
                         original_root,
                         explicit_api_key,
+                        agent.active_endpoint(),
                     )
                 );
             }
@@ -1954,6 +2136,7 @@ async fn handle_slash_command(
                         &path,
                         original_root,
                         explicit_api_key,
+                        agent.active_endpoint(),
                     )
                 );
                 if std::io::stdin().is_terminal() && stdout_is_tty {
@@ -1974,23 +2157,62 @@ async fn handle_slash_command(
     Ok(false)
 }
 
-fn save_agent_defaults_to_config(agent: &Agent) {
-    let mut next = config::load_user_config().unwrap_or_default();
+pub(crate) fn save_agent_defaults_to_config_in(
+    cfg: &Config,
+    compact_threshold: usize,
+    has_active_ssh_tunnel: bool,
+    active_endpoint: Option<&str>,
+    cricket_home: &Path,
+) -> Result<String> {
+    // Load existing config without swallowing parse/symlink/IO errors so we
+    // never overwrite a corrupt config.toml (`NotFound` returns Ok(Default)).
+    let mut next = config::load_user_config_from(cricket_home)
+        .context("Refusing to overwrite unreadable or corrupt config.toml")?;
     let cp = CatalogProvider::from_config(
-        agent.config().provider,
-        agent.config().api_url.as_deref(),
+        cfg.provider,
+        if has_active_ssh_tunnel {
+            None
+        } else {
+            cfg.api_url.as_deref()
+        },
     );
     next.provider = Some(cp.as_str().to_string());
-    next.model = Some(agent.config().model.clone());
-    next.light_model = agent.config().light_model.clone();
-    next.api_url = agent.config().api_url.clone();
-    next.compact_threshold = Some(agent.compact_threshold());
-    next.num_ctx = agent.config().num_ctx;
-    next.max_tokens = Some(agent.config().max_tokens);
-    next.temperature = Some(agent.config().temperature);
-    next.timeout = Some(agent.config().timeout);
-    match config::save_user_config(&next) {
-        Ok(path) => println!("Saved defaults to {} (0o600).", path.display()),
+    next.model = Some(cfg.model.clone());
+    next.light_model = cfg.light_model.clone();
+    next.api_url = if has_active_ssh_tunnel {
+        None
+    } else {
+        cfg.api_url.clone()
+    };
+    next.compact_threshold = Some(compact_threshold);
+    next.num_ctx = cfg.num_ctx;
+    next.max_tokens = Some(cfg.max_tokens);
+    next.temperature = Some(cfg.temperature);
+    next.timeout = Some(cfg.timeout);
+    let path = config::save_user_config_in(cricket_home, &next)?;
+    if has_active_ssh_tunnel {
+        let ep_hint = match active_endpoint {
+            Some(ep) => format!(" (reconnect with `cricket -e {ep}`)"),
+            None => String::new(),
+        };
+        Ok(format!(
+            "Saved defaults to {} (0o600). Omitted ephemeral SSH tunnel URL{ep_hint}.",
+            path.display()
+        ))
+    } else {
+        Ok(format!("Saved defaults to {} (0o600).", path.display()))
+    }
+}
+
+fn save_agent_defaults_to_config(agent: &Agent) {
+    match save_agent_defaults_to_config_in(
+        agent.config(),
+        agent.compact_threshold(),
+        agent.has_active_ssh_tunnel(),
+        agent.active_endpoint(),
+        &session::cricket_home(),
+    ) {
+        Ok(msg) => println!("{msg}"),
         Err(e) => error!("Could not save config.toml: {:#}", e),
     }
 }
@@ -2127,6 +2349,26 @@ pub(crate) async fn run_interactive_setup_wizard(
     Ok(())
 }
 
+/// Finish awaiting the plain-text frontend task after dropping its event sender.
+/// When the turn was cancelled by Ctrl-C, bound the wait with a short grace
+/// timeout and abort so a blocked `stdin().read_line()` approval prompt never
+/// hangs the REPL.
+async fn await_frontend_shutdown(
+    mut frontend: tokio::task::JoinHandle<()>,
+    cancelled: bool,
+) {
+    if cancelled {
+        if tokio::time::timeout(std::time::Duration::from_millis(100), &mut frontend)
+            .await
+            .is_err()
+        {
+            frontend.abort();
+        }
+    } else {
+        let _ = frontend.await;
+    }
+}
+
 /// Run an interactive command with a scoped Ctrl-C watcher that cancels the
 /// agent's turn token instead of killing the REPL process.
 async fn run_command_cancellable(agent: &mut Agent, input: &str) -> Result<String> {
@@ -2135,27 +2377,40 @@ async fn run_command_cancellable(agent: &mut Agent, input: &str) -> Result<Strin
     let (tx, rx) = ui::event_channel();
     agent.set_event_sender(Some(tx));
     let frontend = ui::PlainFrontend::spawn_stdio(rx);
+    let watcher_token = token.clone();
     let watcher = tokio::spawn(async move {
         if tokio::signal::ctrl_c().await.is_ok() {
-            token.cancel();
+            watcher_token.cancel();
         }
     });
     let result = agent.execute_command(input).await;
     watcher.abort();
     agent.set_event_sender(None);
-    let _ = frontend.await;
+    await_frontend_shutdown(frontend, token.is_cancelled()).await;
     result
+}
+
+/// Wait for Ctrl-C, or stay pending forever if signal registration fails so a
+/// `tokio::select!` branch never falsely cancels or re-runs sibling work.
+async fn wait_for_ctrl_c_from<F>(ctrl_c: F)
+where
+    F: std::future::Future<Output = std::io::Result<()>>,
+{
+    if ctrl_c.await.is_err() {
+        std::future::pending::<()>().await;
+    }
+}
+
+async fn wait_for_ctrl_c() {
+    wait_for_ctrl_c_from(tokio::signal::ctrl_c()).await;
 }
 
 /// Run a direct `! <cmd>` user shell command with Ctrl-C cancellation support.
 async fn run_user_shell_cancellable(agent: &Agent, command: &str) -> Result<(i32, String)> {
     tokio::select! {
         res = agent.run_user_shell(command) => res,
-        ctrl = tokio::signal::ctrl_c() => {
-            if ctrl.is_ok() {
-                anyhow::bail!("Shell command interrupted (^C)");
-            }
-            agent.run_user_shell(command).await
+        () = wait_for_ctrl_c() => {
+            anyhow::bail!("Shell command interrupted (^C)");
         }
     }
 }
@@ -2371,7 +2626,7 @@ mod tests {
                 }),
             })
         );
-        let with_ep = Args::try_parse_from(["cricket", "-e", "home-gpu"]).unwrap();
+        let (with_ep, with_ep_src) = parse_args_from(["cricket", "-e", "home-gpu"]).unwrap();
         assert_eq!(with_ep.endpoint.as_deref(), Some("home-gpu"));
 
         // Endpoint resolution applies [endpoints.<name>] while CLI flags still override
@@ -2389,7 +2644,7 @@ mod tests {
                 remote_port: None,
             },
         );
-        let eff_ep = resolve_effective_settings(&with_ep, &ep_cfg).unwrap();
+        let eff_ep = resolve_effective_settings(&with_ep, &with_ep_src, &ep_cfg).unwrap();
         assert_eq!(eff_ep.endpoint_name.as_deref(), Some("home-gpu"));
         assert_eq!(eff_ep.provider, Provider::Llamacpp);
         assert_eq!(eff_ep.model, "qwen3-coder-30b");
@@ -2399,21 +2654,23 @@ mod tests {
         );
         assert_eq!(eff_ep.num_ctx, Some(32_768));
 
-        let with_ep_override =
-            Args::try_parse_from(["cricket", "-e", "home-gpu", "--model", "override-m"]).unwrap();
-        let eff_override = resolve_effective_settings(&with_ep_override, &ep_cfg).unwrap();
+        let (with_ep_override, with_ep_override_src) =
+            parse_args_from(["cricket", "-e", "home-gpu", "--model", "override-m"]).unwrap();
+        let eff_override =
+            resolve_effective_settings(&with_ep_override, &with_ep_override_src, &ep_cfg).unwrap();
         assert_eq!(eff_override.model, "override-m");
 
-        let unknown_ep = Args::try_parse_from(["cricket", "-e", "missing"]).unwrap();
-        assert!(resolve_effective_settings(&unknown_ep, &ep_cfg).is_err());
+        let (unknown_ep, unknown_ep_src) = parse_args_from(["cricket", "-e", "missing"]).unwrap();
+        assert!(resolve_effective_settings(&unknown_ep, &unknown_ep_src, &ep_cfg).is_err());
 
         // Dedicated Provider::Llamacpp CLI aliases and --num-ctx flag
         for alias in ["llamacpp", "llama.cpp", "llama-cpp", "llama-server"] {
-            let parsed =
-                Args::try_parse_from(["cricket", "--provider", alias, "--num-ctx", "32768"])
-                    .unwrap();
+            let (parsed, src) =
+                parse_args_from(["cricket", "--provider", alias, "--num-ctx", "32768"]).unwrap();
             assert_eq!(parsed.provider, Some(Provider::Llamacpp), "alias {alias}");
             assert_eq!(parsed.num_ctx, Some(32_768));
+            assert!(src.provider);
+            assert!(src.num_ctx);
         }
     }
 
@@ -2432,8 +2689,8 @@ mod tests {
         };
 
         // Without CLI overrides, config.toml beats compiled defaults.
-        let args_from_cfg = Args::try_parse_from(["cricket"]).unwrap();
-        let eff = resolve_effective_settings(&args_from_cfg, &user_cfg).unwrap();
+        let (args_from_cfg, src_from_cfg) = parse_args_from(["cricket"]).unwrap();
+        let eff = resolve_effective_settings(&args_from_cfg, &src_from_cfg, &user_cfg).unwrap();
         assert_eq!(eff.provider, Provider::Openai);
         assert_eq!(
             eff.api_url.as_deref(),
@@ -2448,11 +2705,13 @@ mod tests {
         assert_eq!(eff.receipt, ReceiptFormat::Off);
 
         // Room to write a whole file when nothing else is configured.
-        let plain = resolve_effective_settings(&args_from_cfg, &UserConfig::default()).unwrap();
+        let plain =
+            resolve_effective_settings(&args_from_cfg, &src_from_cfg, &UserConfig::default())
+                .unwrap();
         assert_eq!(plain.max_tokens, 16_384);
 
         // Explicit CLI flags beat config.toml.
-        let args_override = Args::try_parse_from([
+        let (args_override, src_override) = parse_args_from([
             "cricket",
             "--provider",
             "ollama",
@@ -2466,7 +2725,7 @@ mod tests {
             "json",
         ])
         .unwrap();
-        let eff2 = resolve_effective_settings(&args_override, &user_cfg).unwrap();
+        let eff2 = resolve_effective_settings(&args_override, &src_override, &user_cfg).unwrap();
         assert_eq!(eff2.provider, Provider::Ollama);
         assert_eq!(eff2.api_url, None);
         assert_eq!(eff2.model, "qwen2.5-coder:7b");
@@ -2478,7 +2737,7 @@ mod tests {
     #[test]
     fn num_ctx_precedence_and_llamacpp_provider_resolution() {
         // 1. Ollama defaults to 16384 when neither CLI, env, config.toml, nor preset specifies it.
-        let args_custom_ollama = Args::try_parse_from([
+        let (args_custom_ollama, src_custom_ollama) = parse_args_from([
             "cricket",
             "--provider",
             "ollama",
@@ -2486,14 +2745,18 @@ mod tests {
             "custom-local:latest",
         ])
         .unwrap();
-        let eff_default =
-            resolve_effective_settings(&args_custom_ollama, &UserConfig::default()).unwrap();
+        let eff_default = resolve_effective_settings(
+            &args_custom_ollama,
+            &src_custom_ollama,
+            &UserConfig::default(),
+        )
+        .unwrap();
         assert_eq!(eff_default.provider, Provider::Ollama);
         assert_eq!(eff_default.num_ctx, Some(16_384));
         assert_eq!(eff_default.default_compact_threshold, Some(4_096));
 
         // 2. Catalog preset num_ctx (32768 for devstral:24b) overrides generic 16384 default.
-        let args_preset = Args::try_parse_from([
+        let (args_preset, src_preset) = parse_args_from([
             "cricket",
             "--provider",
             "ollama",
@@ -2501,7 +2764,8 @@ mod tests {
             "devstral:24b",
         ])
         .unwrap();
-        let eff_preset = resolve_effective_settings(&args_preset, &UserConfig::default()).unwrap();
+        let eff_preset =
+            resolve_effective_settings(&args_preset, &src_preset, &UserConfig::default()).unwrap();
         assert_eq!(eff_preset.num_ctx, Some(32_768));
 
         // 3. config.toml num_ctx beats catalog preset.
@@ -2511,13 +2775,13 @@ mod tests {
             num_ctx: Some(24_576),
             ..Default::default()
         };
-        let args_bare = Args::try_parse_from(["cricket"]).unwrap();
-        let eff_cfg = resolve_effective_settings(&args_bare, &cfg_with_ctx).unwrap();
+        let (args_bare, src_bare) = parse_args_from(["cricket"]).unwrap();
+        let eff_cfg = resolve_effective_settings(&args_bare, &src_bare, &cfg_with_ctx).unwrap();
         assert_eq!(eff_cfg.num_ctx, Some(24_576));
 
         // 4. CLI --num-ctx beats config.toml.
-        let args_cli = Args::try_parse_from(["cricket", "--num-ctx", "65536"]).unwrap();
-        let eff_cli = resolve_effective_settings(&args_cli, &cfg_with_ctx).unwrap();
+        let (args_cli, src_cli) = parse_args_from(["cricket", "--num-ctx", "65536"]).unwrap();
+        let eff_cli = resolve_effective_settings(&args_cli, &src_cli, &cfg_with_ctx).unwrap();
         assert_eq!(eff_cli.num_ctx, Some(65_536));
 
         // 5. config.toml provider = "llama-server" resolves directly to Provider::Llamacpp.
@@ -2526,7 +2790,7 @@ mod tests {
             model: Some("qwen3-8b".to_string()),
             ..Default::default()
         };
-        let eff_llama = resolve_effective_settings(&args_bare, &llama_cfg).unwrap();
+        let eff_llama = resolve_effective_settings(&args_bare, &src_bare, &llama_cfg).unwrap();
         assert_eq!(eff_llama.provider, Provider::Llamacpp);
         assert_eq!(eff_llama.api_url, None);
         assert_eq!(eff_llama.num_ctx, Some(16_384));
@@ -2546,16 +2810,489 @@ mod tests {
         assert!(!should_use_tui(true, true, false, false, ReceiptFormat::Json));
 
         // CLI --no-tui flag and config.toml no_tui = true both resolve to effective.no_tui
-        let args_no_tui = Args::try_parse_from(["cricket", "--no-tui"]).unwrap();
-        let eff_cli = resolve_effective_settings(&args_no_tui, &UserConfig::default()).unwrap();
+        let (args_no_tui, src_no_tui) = parse_args_from(["cricket", "--no-tui"]).unwrap();
+        let eff_cli =
+            resolve_effective_settings(&args_no_tui, &src_no_tui, &UserConfig::default()).unwrap();
         assert!(eff_cli.no_tui);
 
-        let args_default = Args::try_parse_from(["cricket"]).unwrap();
+        let (args_default, src_default) = parse_args_from(["cricket"]).unwrap();
         let cfg_no_tui = UserConfig {
             no_tui: Some(true),
             ..Default::default()
         };
-        let eff_cfg = resolve_effective_settings(&args_default, &cfg_no_tui).unwrap();
+        let eff_cfg = resolve_effective_settings(&args_default, &src_default, &cfg_no_tui).unwrap();
         assert!(eff_cfg.no_tui);
+    }
+
+    /// RAII helper that sets process env vars under a test mutex and restores
+    /// their previous values on drop.
+    struct ScopedEnvVars {
+        saved: Vec<(String, Option<std::ffi::OsString>)>,
+        _lock: std::sync::MutexGuard<'static, ()>,
+    }
+
+    impl ScopedEnvVars {
+        fn set(vars: &[(&str, Option<&str>)]) -> Self {
+            static ENV_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
+            let lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+            let mut saved = Vec::with_capacity(vars.len());
+            for (k, v) in vars {
+                saved.push(((*k).to_string(), std::env::var_os(k)));
+                match v {
+                    Some(val) => std::env::set_var(k, val),
+                    None => std::env::remove_var(k),
+                }
+            }
+            Self { saved, _lock: lock }
+        }
+    }
+
+    impl Drop for ScopedEnvVars {
+        fn drop(&mut self) {
+            for (k, orig) in self.saved.drain(..).rev() {
+                match orig {
+                    Some(v) => std::env::set_var(k, v),
+                    None => std::env::remove_var(k),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn provider_and_endpoint_overrides_do_not_leak_config_toml_fields() {
+        let _env = ScopedEnvVars::set(&[
+            ("CRICKET_PROVIDER", None),
+            ("CRICKET_MODEL", None),
+            ("LLM_API_URL", None),
+            ("CRICKET_NUM_CTX", None),
+            ("CRICKET_ENDPOINT", None),
+        ]);
+
+        let mut user_cfg = UserConfig {
+            provider: Some("openrouter".to_string()),
+            api_url: Some("https://openrouter.ai/api/v1/chat/completions".to_string()),
+            model: Some("qwen/qwen3-coder".to_string()),
+            light_model: Some("qwen/qwen3-8b".to_string()),
+            num_ctx: Some(65_536),
+            compact_threshold: Some(24_000),
+            ..Default::default()
+        };
+        user_cfg.endpoints.insert(
+            "home-gpu".to_string(),
+            config::EndpointProfile {
+                url: Some("https://gpu.ts.net".to_string()),
+                provider: "llamacpp".to_string(),
+                model: None,
+                light_model: None,
+                num_ctx: None,
+                compact_threshold: None,
+                ssh: None,
+                remote_port: None,
+            },
+        );
+
+        // 1. Switching from config.toml's OpenRouter to `--provider openai` must
+        //    NOT leak OpenRouter's api_url, model, light_model, num_ctx, or compact_threshold.
+        let (args_openai, src_openai) =
+            parse_args_from(["cricket", "--provider", "openai"]).unwrap();
+        let eff_openai = resolve_effective_settings(&args_openai, &src_openai, &user_cfg).unwrap();
+        assert_eq!(eff_openai.provider, Provider::Openai);
+        assert_eq!(eff_openai.api_url, None);
+        assert_eq!(eff_openai.model, "gpt-4o-mini");
+        assert_eq!(eff_openai.light_model, None);
+        assert_eq!(eff_openai.num_ctx, None);
+        assert_eq!(eff_openai.pinned_compact_threshold, None);
+
+        // 2. Switching to `--provider ollama` picks Ollama's default model and does
+        //    not inherit OpenRouter's fields.
+        let (args_ollama, src_ollama) =
+            parse_args_from(["cricket", "--provider", "ollama"]).unwrap();
+        let eff_ollama = resolve_effective_settings(&args_ollama, &src_ollama, &user_cfg).unwrap();
+        assert_eq!(eff_ollama.provider, Provider::Ollama);
+        assert_eq!(eff_ollama.api_url, None);
+        assert_eq!(eff_ollama.model, "qwen2.5-coder:7b");
+        assert_eq!(eff_ollama.light_model, None);
+        assert_eq!(eff_ollama.num_ctx, Some(16_384));
+        assert_eq!(eff_ollama.pinned_compact_threshold, None);
+
+        // 3. Switching to `--provider mistral` picks Mistral's default model.
+        let (args_mistral, src_mistral) =
+            parse_args_from(["cricket", "--provider", "mistral"]).unwrap();
+        let eff_mistral =
+            resolve_effective_settings(&args_mistral, &src_mistral, &user_cfg).unwrap();
+        assert_eq!(eff_mistral.provider, Provider::Mistral);
+        assert_eq!(eff_mistral.api_url, None);
+        assert_eq!(eff_mistral.model, "mistral-small-latest");
+        assert_eq!(eff_mistral.light_model, None);
+        assert_eq!(eff_mistral.num_ctx, None);
+        assert_eq!(eff_mistral.pinned_compact_threshold, None);
+
+        // 4. Selecting `-e home-gpu` (with model/num_ctx/light_model/compact_threshold unset)
+        //    must NOT inherit OpenRouter's fields, and leaves num_ctx None for startup probing.
+        let (args_ep, src_ep) = parse_args_from(["cricket", "-e", "home-gpu"]).unwrap();
+        let eff_ep = resolve_effective_settings(&args_ep, &src_ep, &user_cfg).unwrap();
+        assert_eq!(eff_ep.provider, Provider::Llamacpp);
+        assert_eq!(
+            eff_ep.api_url.as_deref(),
+            Some("https://gpu.ts.net/v1/chat/completions")
+        );
+        assert_eq!(eff_ep.model, "qwen2.5-coder-7b-instruct");
+        assert_eq!(eff_ep.light_model, None);
+        assert_eq!(eff_ep.num_ctx, None);
+        assert_eq!(eff_ep.pinned_compact_threshold, None);
+    }
+
+    #[test]
+    fn endpoint_beats_env_vars_and_cli_beats_endpoint_and_ssh_tunnel_respects_cli_source() {
+        let _env = ScopedEnvVars::set(&[
+            ("CRICKET_PROVIDER", Some("mistral")),
+            ("CRICKET_MODEL", Some("mistral-large-latest")),
+            ("LLM_API_URL", Some("https://env-override.example/v1/chat/completions")),
+            ("CRICKET_NUM_CTX", Some("8192")),
+            ("CRICKET_ENDPOINT", None),
+        ]);
+
+        let mut user_cfg = UserConfig {
+            provider: Some("openrouter".to_string()),
+            model: Some("qwen/qwen3-coder".to_string()),
+            ..Default::default()
+        };
+        let direct_prof = config::EndpointProfile {
+            url: Some("https://gpu.ts.net".to_string()),
+            provider: "llamacpp".to_string(),
+            model: Some("qwen3-coder-30b".to_string()),
+            light_model: None,
+            num_ctx: Some(32_768),
+            compact_threshold: Some(18_000),
+            ssh: None,
+            remote_port: None,
+        };
+        let ssh_prof = config::EndpointProfile {
+            url: None,
+            provider: "llamacpp".to_string(),
+            model: Some("devstral-local".to_string()),
+            light_model: None,
+            num_ctx: Some(49_152),
+            compact_threshold: None,
+            ssh: Some("gpu-box".to_string()),
+            remote_port: Some(8080),
+        };
+        user_cfg.endpoints.insert("gpu".to_string(), direct_prof);
+        user_cfg
+            .endpoints
+            .insert("ssh-gpu".to_string(), ssh_prof.clone());
+
+        // 1. `-e gpu` beats CRICKET_PROVIDER, CRICKET_MODEL, LLM_API_URL, CRICKET_NUM_CTX.
+        let (args_ep, src_ep) = parse_args_from(["cricket", "-e", "gpu"]).unwrap();
+        assert!(!src_ep.provider);
+        assert!(!src_ep.model);
+        assert!(!src_ep.api_url);
+        assert!(!src_ep.num_ctx);
+        let eff_ep = resolve_effective_settings(&args_ep, &src_ep, &user_cfg).unwrap();
+        assert_eq!(eff_ep.provider, Provider::Llamacpp);
+        assert_eq!(eff_ep.model, "qwen3-coder-30b");
+        assert_eq!(
+            eff_ep.api_url.as_deref(),
+            Some("https://gpu.ts.net/v1/chat/completions")
+        );
+        assert_eq!(eff_ep.num_ctx, Some(32_768));
+
+        // 2. Explicit CLI flags beat `-e gpu`.
+        let (args_cli, src_cli) = parse_args_from([
+            "cricket",
+            "-e",
+            "gpu",
+            "--provider",
+            "openai",
+            "--model",
+            "cli-model",
+            "--api-url",
+            "https://cli.example/v1/chat/completions",
+            "--num-ctx",
+            "65536",
+        ])
+        .unwrap();
+        assert!(src_cli.provider && src_cli.model && src_cli.api_url && src_cli.num_ctx);
+        let eff_cli = resolve_effective_settings(&args_cli, &src_cli, &user_cfg).unwrap();
+        assert_eq!(eff_cli.provider, Provider::Openai);
+        assert_eq!(eff_cli.model, "cli-model");
+        assert_eq!(
+            eff_cli.api_url.as_deref(),
+            Some("https://cli.example/v1/chat/completions")
+        );
+        assert_eq!(eff_cli.num_ctx, Some(65_536));
+
+        // 3. Env vars beat config.toml when no `-e` and no CLI flags.
+        let (args_env_only, src_env_only) = parse_args_from(["cricket"]).unwrap();
+        let eff_env = resolve_effective_settings(&args_env_only, &src_env_only, &user_cfg).unwrap();
+        assert_eq!(eff_env.provider, Provider::Mistral);
+        assert_eq!(eff_env.model, "mistral-large-latest");
+        assert_eq!(
+            eff_env.api_url.as_deref(),
+            Some("https://env-override.example/v1/chat/completions")
+        );
+        assert_eq!(eff_env.num_ctx, Some(8_192));
+
+        // 4. SSH-tunneled endpoint with LLM_API_URL in env does NOT skip the SSH tunnel
+        //    and does NOT adopt LLM_API_URL.
+        let (args_ssh, src_ssh) = parse_args_from(["cricket", "-e", "ssh-gpu"]).unwrap();
+        assert!(should_open_ssh_tunnel(&ssh_prof, &src_ssh));
+        let eff_ssh = resolve_effective_settings(&args_ssh, &src_ssh, &user_cfg).unwrap();
+        assert_eq!(eff_ssh.api_url, None);
+
+        // 5. Explicit CLI `--api-url` DOES skip the SSH tunnel and supplies the URL.
+        let (args_ssh_cli_url, src_ssh_cli_url) = parse_args_from([
+            "cricket",
+            "-e",
+            "ssh-gpu",
+            "--api-url",
+            "http://127.0.0.1:9090/v1/chat/completions",
+        ])
+        .unwrap();
+        assert!(!should_open_ssh_tunnel(&ssh_prof, &src_ssh_cli_url));
+        let eff_ssh_cli =
+            resolve_effective_settings(&args_ssh_cli_url, &src_ssh_cli_url, &user_cfg).unwrap();
+        assert_eq!(
+            eff_ssh_cli.api_url.as_deref(),
+            Some("http://127.0.0.1:9090/v1/chat/completions")
+        );
+    }
+
+    #[test]
+    fn save_agent_defaults_omits_ephemeral_ssh_url_and_refuses_corrupt_config() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. Corrupt config.toml must NEVER be overwritten.
+        let cfg_path = dir.path().join("config.toml");
+        let corrupt_contents = "provider = [unterminated\n";
+        std::fs::write(&cfg_path, corrupt_contents).unwrap();
+
+        let cfg = Config {
+            provider: Provider::Mistral,
+            model: "mistral-small-latest".to_string(),
+            ..Default::default()
+        };
+        let err = save_agent_defaults_to_config_in(&cfg, 16_000, false, None, dir.path())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("corrupt") || err.contains("config.toml"), "{err}");
+        assert_eq!(
+            std::fs::read_to_string(&cfg_path).unwrap(),
+            corrupt_contents,
+            "corrupt config.toml must remain untouched"
+        );
+
+        // 2. Active SSH tunnel must NOT persist ephemeral 127.0.0.1:<port> api_url.
+        std::fs::remove_file(&cfg_path).unwrap();
+        let ssh_cfg = Config {
+            provider: Provider::Llamacpp,
+            model: "qwen3-coder-30b".to_string(),
+            api_url: Some("http://127.0.0.1:54321/v1/chat/completions".to_string()),
+            num_ctx: Some(32_768),
+            ..Default::default()
+        };
+        let msg = save_agent_defaults_to_config_in(
+            &ssh_cfg,
+            16_000,
+            true,
+            Some("ssh-gpu"),
+            dir.path(),
+        )
+        .unwrap();
+        assert!(msg.contains("Omitted ephemeral SSH tunnel URL"), "{msg}");
+        assert!(msg.contains("cricket -e ssh-gpu"), "{msg}");
+
+        let reloaded = config::load_user_config_from(dir.path()).unwrap();
+        assert_eq!(reloaded.provider.as_deref(), Some("llamacpp"));
+        assert_eq!(reloaded.model.as_deref(), Some("qwen3-coder-30b"));
+        assert_eq!(
+            reloaded.api_url, None,
+            "ephemeral loopback tunnel URL must not be saved to config.toml"
+        );
+    }
+
+    #[test]
+    fn worktree_guard_cleans_up_on_early_error_and_disarms_after_finish() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("demo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let git = |args: &[&str]| {
+            let st = std::process::Command::new("git")
+                .current_dir(&repo)
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(st.success(), "git {:?} failed", args);
+        };
+        git(&["init", "--quiet"]);
+        git(&["config", "user.name", "Test"]);
+        git(&["config", "user.email", "test@example.com"]);
+        std::fs::write(repo.join("README.md"), "hi\n").unwrap();
+        git(&["add", "README.md"]);
+        git(&["commit", "--quiet", "-m", "init"]);
+
+        // 1. Early `?`-propagated error drops WorktreeGuard and cleans up worktree + branch.
+        let mut wt_path = PathBuf::new();
+        let mut wt_branch = String::new();
+        let res: Result<()> = (|| {
+            let wt = worktree::WorktreeSession::create(&repo, Some("early-err"))?;
+            wt_path = wt.worktree_path.clone();
+            wt_branch = wt.branch.clone();
+            let _guard = WorktreeGuard::new(wt);
+            anyhow::bail!("simulated startup failure");
+        })();
+        assert!(res.is_err());
+        assert!(!wt_path.exists(), "worktree dir leaked: {}", wt_path.display());
+        let branch_exists = std::process::Command::new("git")
+            .current_dir(&repo)
+            .args(["show-ref", "--verify", "--quiet", &format!("refs/heads/{wt_branch}")])
+            .status()
+            .unwrap()
+            .success();
+        assert!(!branch_exists, "branch {wt_branch} leaked after early error");
+
+        // 2. Explicit finish_and_disarm() cleans up once and disarms drop.
+        let wt2 = worktree::WorktreeSession::create(&repo, Some("disarm-ok")).unwrap();
+        let wt2_path = wt2.worktree_path.clone();
+        let mut guard2 = WorktreeGuard::new(wt2);
+        let msg = guard2.finish_and_disarm().unwrap();
+        assert!(msg.contains("Removed clean worktree"), "{msg}");
+        assert!(guard2.finish_and_disarm().is_none());
+        drop(guard2);
+        assert!(!wt2_path.exists());
+    }
+
+    #[tokio::test]
+    async fn await_frontend_shutdown_aborts_blocked_frontend_when_cancelled() {
+        // Simulate a frontend task blocked on stdin().read_line() when Ctrl-C hits.
+        let blocked = tokio::spawn(async {
+            std::future::pending::<()>().await;
+        });
+        let start = std::time::Instant::now();
+        await_frontend_shutdown(blocked, true).await;
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(2),
+            "cancelled frontend shutdown hung for {:?}",
+            start.elapsed()
+        );
+
+        // Non-cancelled shutdown waits for normal completion.
+        let completed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = completed.clone();
+        let normal = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+        await_frontend_shutdown(normal, false).await;
+        assert!(completed.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn wait_for_ctrl_c_from_error_never_cancels_or_reruns_command() {
+        let runs = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let runs_clone = runs.clone();
+        let outcome: Result<&'static str> = tokio::select! {
+            res = async move {
+                runs_clone.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                Ok("done")
+            } => res,
+            () = wait_for_ctrl_c_from(async { Err(std::io::Error::other("signal unavailable")) }) => {
+                Err(anyhow::anyhow!("interrupted"))
+            }
+        };
+        assert_eq!(outcome.unwrap(), "done");
+        assert_eq!(
+            runs.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "command must run exactly once when ctrl_c() fails"
+        );
+
+        // When ctrl_c succeeds, select! cancels immediately.
+        let cancelled: Result<&'static str> = tokio::select! {
+            res = async {
+                std::future::pending::<Result<&'static str>>().await
+            } => res,
+            () = wait_for_ctrl_c_from(async { Ok(()) }) => {
+                Err(anyhow::anyhow!("Shell command interrupted (^C)"))
+            }
+        };
+        assert!(cancelled.unwrap_err().to_string().contains("interrupted"));
+    }
+
+    #[tokio::test]
+    async fn repl_local_add_does_not_leak_explicit_cloud_api_key() {
+        use wiremock::matchers::{header_exists, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let cricket_home = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let _env = ScopedEnvVars::set(&[(
+            "CRICKET_HOME",
+            Some(cricket_home.path().to_str().unwrap()),
+        )]);
+
+        let server = MockServer::start().await;
+        // Reject any request carrying an Authorization header (cloud key leak).
+        Mock::given(header_exists("authorization"))
+            .respond_with(ResponseTemplate::new(500))
+            .expect(0)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/health"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "status": "ok"
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/props"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "default_generation_settings": { "n_ctx": 16384 }
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data": [{ "id": "qwen3-8b" }]
+            })))
+            .mount(&server)
+            .await;
+
+        let cloud_key = "sk-mistral-cloud-secret-do-not-leak";
+        let cfg = Config {
+            codebase_path: project.path().to_path_buf(),
+            provider: Provider::Mistral,
+            model: "mistral-small-latest".to_string(),
+            api_key: Some(cloud_key.to_string()),
+            ..Default::default()
+        };
+        let llm = llm::providers::create_provider(&cfg).await.unwrap();
+        let mut agent = Agent::new(cfg, llm).unwrap();
+
+        let should_quit = handle_slash_command(
+            SlashCommand::Local(LocalTarget::Add {
+                host: server.uri(),
+                name: Some("lan-gpu".to_string()),
+            }),
+            &mut agent,
+            project.path(),
+            Some(cloud_key),
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(!should_quit);
+
+        // Endpoint saved cleanly without storing the cloud key in auth.json.
+        let saved_cfg = config::load_user_config_from(cricket_home.path()).unwrap();
+        assert!(saved_cfg.endpoints.contains_key("lan-gpu"));
+        let (ep_tok, _) =
+            config::resolve_endpoint_api_key_with_source("lan-gpu", None, cricket_home.path());
+        assert_eq!(ep_tok, None, "cloud explicit_api_key must not be stored for endpoint");
+        security::unregister_secret(cloud_key);
     }
 }

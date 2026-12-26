@@ -23,6 +23,11 @@ use crate::ui::VerifyGateStatus;
 const ACCENT: Color = Color::Rgb(34, 197, 94);
 const MUTED: Color = Color::DarkGray;
 
+#[inline]
+fn sat_u16(n: usize) -> u16 {
+    n.min(u16::MAX as usize) as u16
+}
+
 /// Render the full TUI frame into `frame`. Works identically on real
 /// `CrosstermBackend` and headless `TestBackend`.
 pub fn draw(frame: &mut Frame, app: &mut TuiApp) {
@@ -132,7 +137,7 @@ fn render_transcript(frame: &mut Frame, area: Rect, app: &mut TuiApp) {
     }
 
     let viewport_height = area.height.saturating_sub(2);
-    let total_lines = wrapped_lines.len().min(u16::MAX as usize) as u16;
+    let total_lines = sat_u16(wrapped_lines.len());
     app.last_viewport_height = viewport_height;
     app.last_total_lines = total_lines;
 
@@ -164,12 +169,12 @@ fn render_transcript(frame: &mut Frame, area: Rect, app: &mut TuiApp) {
             for slot_line in &mut wrapped_lines[start..start + row_count] {
                 *slot_line = Line::from("");
             }
-            let rel_row = (start - vis_start) as u16;
+            let rel_row = sat_u16(start - vis_start);
             app.active_kitty_slot = Some(KittyLogoSlot {
                 col: area.x.saturating_add(2),
                 row: area.y.saturating_add(1).saturating_add(rel_row),
-                max_cols: inner_width.min(u16::MAX as usize) as u16,
-                rows: row_count.min(u16::MAX as usize) as u16,
+                max_cols: sat_u16(inner_width),
+                rows: sat_u16(row_count),
             });
         }
     }
@@ -195,9 +200,12 @@ fn render_transcript(frame: &mut Frame, area: Rect, app: &mut TuiApp) {
         .title(Line::from(title_spans))
         .padding(Padding::horizontal(1));
 
-    let paragraph = Paragraph::new(wrapped_lines)
-        .block(block)
-        .scroll((app.scroll_offset, 0));
+    let visible_lines: Vec<Line<'static>> = wrapped_lines
+        .into_iter()
+        .skip(vis_start)
+        .take(viewport_height as usize)
+        .collect();
+    let paragraph = Paragraph::new(visible_lines).block(block);
 
     frame.render_widget(paragraph, area);
 
@@ -500,7 +508,7 @@ fn render_composer(frame: &mut Frame, area: Rect, app: &TuiApp) {
     let visible_rows = inner.height.max(1) as usize;
     let (cur_row, cur_col) = app.composer.cursor_row_col();
     let v_scroll = if cur_row >= visible_rows {
-        (cur_row - visible_rows + 1) as u16
+        cur_row - visible_rows + 1
     } else {
         0
     };
@@ -514,11 +522,13 @@ fn render_composer(frame: &mut Frame, area: Rect, app: &TuiApp) {
         app.composer
             .text()
             .split('\n')
+            .skip(v_scroll)
+            .take(visible_rows)
             .map(|l| Line::from(Span::raw(l.to_string())))
             .collect()
     };
 
-    let para = Paragraph::new(content).block(block).scroll((v_scroll, 0));
+    let para = Paragraph::new(content).block(block);
     frame.render_widget(para, area);
 
     // Position terminal cursor inside the composer when no modal captures input.
@@ -528,9 +538,9 @@ fn render_composer(frame: &mut Frame, area: Rect, app: &TuiApp) {
         && inner.width > 0
         && inner.height > 0
     {
-        let rel_row = cur_row.saturating_sub(v_scroll as usize);
-        let cursor_x = inner.x + (cur_col as u16).min(inner.width.saturating_sub(1));
-        let cursor_y = inner.y + (rel_row as u16).min(inner.height.saturating_sub(1));
+        let rel_row = cur_row.saturating_sub(v_scroll);
+        let cursor_x = inner.x + sat_u16(cur_col).min(inner.width.saturating_sub(1));
+        let cursor_y = inner.y + sat_u16(rel_row).min(inner.height.saturating_sub(1));
         frame.set_cursor_position(Position::new(cursor_x, cursor_y));
     }
 }
@@ -834,11 +844,11 @@ fn render_approval_modal(frame: &mut Frame, area: Rect, modal: &ApprovalModal) {
     let diff_lines: Vec<Line<'static>> = modal
         .preview_lines
         .iter()
+        .skip(modal.scroll as usize)
+        .take(visible)
         .map(|l| style_diff_line(l))
         .collect();
-    let preview = Paragraph::new(diff_lines)
-        .block(preview_block)
-        .scroll((modal.scroll, 0));
+    let preview = Paragraph::new(diff_lines).block(preview_block);
     frame.render_widget(preview, rows[1]);
 
     // Bottom action bar or inline feedback editor
@@ -852,7 +862,7 @@ fn render_approval_modal(frame: &mut Frame, area: Rect, modal: &ApprovalModal) {
         frame.render_widget(fb_para, rows[2]);
         if fb_inner.width > 0 && fb_inner.height > 0 {
             let cx = fb_inner.x
-                + (modal.feedback_input.chars().count() as u16)
+                + sat_u16(modal.feedback_input.chars().count())
                     .min(fb_inner.width.saturating_sub(1));
             frame.set_cursor_position(Position::new(cx, fb_inner.y));
         }
@@ -927,10 +937,14 @@ fn render_viewer_modal(frame: &mut Frame, area: Rect, viewer: &ViewerModal) {
         .borders(Borders::ALL)
         .border_style(Style::default().fg(MUTED))
         .title(body_title);
-    let styled: Vec<Line<'static>> = viewer.lines.iter().map(|l| style_diff_line(l)).collect();
-    let body = Paragraph::new(styled)
-        .block(body_block)
-        .scroll((viewer.scroll, 0));
+    let styled: Vec<Line<'static>> = viewer
+        .lines
+        .iter()
+        .skip(viewer.scroll as usize)
+        .take(visible)
+        .map(|l| style_diff_line(l))
+        .collect();
+    let body = Paragraph::new(styled).block(body_block);
     frame.render_widget(body, rows[0]);
 
     let actions = match &viewer.kind {
@@ -1021,7 +1035,7 @@ fn render_picker_modal(frame: &mut Frame, area: Rect, picker: &PickerModal) {
         && filter_inner.height > 0
     {
         let cx = filter_inner.x
-            + (picker.filter.chars().count() as u16).min(filter_inner.width.saturating_sub(1));
+            + sat_u16(picker.filter.chars().count()).min(filter_inner.width.saturating_sub(1));
         frame.set_cursor_position(Position::new(cx, filter_inner.y));
     }
 
@@ -1081,7 +1095,7 @@ fn render_picker_modal(frame: &mut Frame, area: Rect, picker: &PickerModal) {
             frame.render_widget(Paragraph::new(ren.input.clone()).block(ren_block), rows[2]);
             if ren_inner.width > 0 && ren_inner.height > 0 {
                 let cx = ren_inner.x
-                    + (ren.input.chars().count() as u16).min(ren_inner.width.saturating_sub(1));
+                    + sat_u16(ren.input.chars().count()).min(ren_inner.width.saturating_sub(1));
                 frame.set_cursor_position(Position::new(cx, ren_inner.y));
             }
         } else if let Some((_, ref label)) = picker.confirm_delete {
@@ -1273,4 +1287,18 @@ fn without_escapes(line: &Line<'_>) -> Line<'static> {
     };
     let spans: Vec<_> = line.spans.iter().map(|span| Span::styled(strip(&span.content), span.style)).collect();
     Line::from(spans).style(line.style)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sat_u16;
+
+    #[test]
+    fn sat_u16_clamps_values_above_u16_max() {
+        assert_eq!(sat_u16(0), 0);
+        assert_eq!(sat_u16(123), 123);
+        assert_eq!(sat_u16(u16::MAX as usize), u16::MAX);
+        assert_eq!(sat_u16(u16::MAX as usize + 1), u16::MAX);
+        assert_eq!(sat_u16(usize::MAX), u16::MAX);
+    }
 }

@@ -155,19 +155,50 @@ impl TerminalGuard {
         if self.active {
             return Ok(());
         }
-        enable_raw_mode().context("Failed to re-enable raw mode")?;
-        execute!(
-            io::stdout(),
-            EnterAlternateScreen,
-            EnableBracketedPaste,
-            EnableMouseCapture
-        )
-        .context("Failed to re-enter alternate screen")?;
-        ON_SCREEN.store(true, Ordering::Relaxed);
-        self.terminal.clear()?;
+        resume_terminal_steps(
+            enable_raw_mode,
+            || {
+                execute!(
+                    io::stdout(),
+                    EnterAlternateScreen,
+                    EnableBracketedPaste,
+                    EnableMouseCapture
+                )?;
+                ON_SCREEN.store(true, Ordering::Relaxed);
+                Ok(())
+            },
+            || self.terminal.clear(),
+            restore_terminal_state,
+        )?;
         self.active = true;
         Ok(())
     }
+}
+
+/// Ordered resume steps with guaranteed rollback if any step after enabling raw
+/// mode fails.
+fn resume_terminal_steps<FEnable, FEnter, FClear, FRestore>(
+    enable_raw: FEnable,
+    enter_alt: FEnter,
+    clear_term: FClear,
+    restore: FRestore,
+) -> Result<()>
+where
+    FEnable: FnOnce() -> io::Result<()>,
+    FEnter: FnOnce() -> io::Result<()>,
+    FClear: FnOnce() -> io::Result<()>,
+    FRestore: FnOnce(),
+{
+    enable_raw().context("Failed to re-enable raw mode")?;
+    if let Err(e) = enter_alt() {
+        restore();
+        return Err(e).context("Failed to re-enter alternate screen");
+    }
+    if let Err(e) = clear_term() {
+        restore();
+        return Err(e).context("Failed to clear terminal on resume");
+    }
+    Ok(())
 }
 
 impl Drop for TerminalGuard {
@@ -659,6 +690,10 @@ pub async fn run_tui(
                                     agent_slot = Some(returned_agent);
                                     break Ok(());
                                 }
+                                Ok(SlashDispatch::Fatal(returned_agent, e)) => {
+                                    agent_slot = Some(returned_agent);
+                                    break Err(e);
+                                }
                                 Err((returned_agent, e)) => {
                                     app.push_notice(NoticeKind::Error, format!("{e:#}"));
                                     agent_slot = Some(returned_agent);
@@ -835,7 +870,10 @@ pub async fn run_tui(
                                             bearer_token = Some(tok.trim().to_string());
                                         }
                                     }
-                                    let _ = guard.resume();
+                                    if let Err(e) = guard.resume() {
+                                        agent_slot = Some(agent);
+                                        break Err(e);
+                                    }
                                     let (new_tx, new_rx) = mpsc::unbounded_channel();
                                     input_tx = new_tx;
                                     input_rx = new_rx;
@@ -943,6 +981,7 @@ enum SlashDispatch {
     Done(Agent),
     Spawned(tokio::task::JoinHandle<BgTaskOutcome>),
     Quit(Agent),
+    Fatal(Agent, anyhow::Error),
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1310,7 +1349,9 @@ async fn handle_tui_slash_command(
             )
             .await;
             if needs_tty {
-                let _ = guard.resume();
+                if let Err(e) = guard.resume() {
+                    return Ok(SlashDispatch::Fatal(agent, e));
+                }
                 let (new_tx, new_rx) = mpsc::unbounded_channel();
                 *input_tx = new_tx;
                 *input_rx = new_rx;
@@ -1354,29 +1395,19 @@ async fn handle_tui_slash_command(
                         &path,
                         original_root,
                         explicit_api_key,
+                        agent.active_endpoint(),
                     ),
                 );
             }
             SetupAction::Save => {
-                let mut next = config::load_user_config().unwrap_or_default();
-                let cp = CatalogProvider::from_config(
-                    agent.config().provider,
-                    agent.config().api_url.as_deref(),
-                );
-                next.provider = Some(cp.as_str().to_string());
-                next.model = Some(agent.config().model.clone());
-                next.light_model = agent.config().light_model.clone();
-                next.api_url = agent.config().api_url.clone();
-                next.compact_threshold = Some(agent.compact_threshold());
-                next.num_ctx = agent.config().num_ctx;
-                next.max_tokens = Some(agent.config().max_tokens);
-                next.temperature = Some(agent.config().temperature);
-                next.timeout = Some(agent.config().timeout);
-                match config::save_user_config(&next) {
-                    Ok(path) => app.push_notice(
-                        NoticeKind::Info,
-                        format!("Saved defaults to {} (0o600).", path.display()),
-                    ),
+                match crate::save_agent_defaults_to_config_in(
+                    agent.config(),
+                    agent.compact_threshold(),
+                    agent.has_active_ssh_tunnel(),
+                    agent.active_endpoint(),
+                    &session::cricket_home(),
+                ) {
+                    Ok(msg) => app.push_notice(NoticeKind::Info, msg),
                     Err(e) => app.push_notice(
                         NoticeKind::Error,
                         format!("Could not save config.toml: {e:#}"),
@@ -1393,7 +1424,9 @@ async fn handle_tui_slash_command(
                     explicit_judge_key,
                 )
                 .await;
-                let _ = guard.resume();
+                if let Err(e) = guard.resume() {
+                    return Ok(SlashDispatch::Fatal(agent, e));
+                }
                 let (new_tx, new_rx) = mpsc::unbounded_channel();
                 *input_tx = new_tx;
                 *input_rx = new_rx;
@@ -2373,5 +2406,146 @@ mod tests {
             "15 renders of 1000+ line transcript took {:?}",
             started.elapsed()
         );
+    }
+
+    #[test]
+    fn render_cursor_positions_saturate_above_u16_max_without_wrapping() {
+        // Length 65,536 would truncate to 0 under a bare `as u16`, placing the cursor at column 0
+        // instead of clamping to the right edge of the input area.
+        let overflow_str = "a".repeat(65_536);
+
+        // 1. Composer horizontal cursor with 65,536-char line
+        let mut app = sample_app();
+        app.composer.set_text(overflow_str.clone());
+        let backend = TestBackend::new(80, 20);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|frame| render::draw(frame, &mut app)).unwrap();
+        let pos = terminal.get_cursor_position().unwrap();
+        assert_eq!(
+            pos.x, 78,
+            "composer cursor_x should clamp to inner right edge (78), not wrap to 1: {pos:?}"
+        );
+
+        // 2. Composer vertical scroll & cursor with > 65,536 lines
+        app.composer.set_text("\n".repeat(65_540));
+        terminal.draw(|frame| render::draw(frame, &mut app)).unwrap();
+        let pos = terminal.get_cursor_position().unwrap();
+        assert!(
+            pos.y < 20,
+            "composer cursor_y must remain inside frame bounds: {pos:?}"
+        );
+
+        // 3. ApprovalModal feedback_input with 65,536 chars
+        let (tx, _rx) = oneshot::channel();
+        app.composer.clear();
+        app.approval_modal = Some(crate::tui::app::ApprovalModal {
+            header: "Approve?".into(),
+            tool_name: "bash".into(),
+            args_summary: "cmd".into(),
+            preview_lines: vec!["$ echo hi".into()],
+            scroll: 0,
+            session_choices: false,
+            feedback_mode: true,
+            feedback_input: overflow_str.clone(),
+            response_tx: Some(tx),
+        });
+        terminal.draw(|frame| render::draw(frame, &mut app)).unwrap();
+        let pos = terminal.get_cursor_position().unwrap();
+        // Centered modal width is 84% of 80 (~67 cols), so inner left edge is ~8 and right edge is > 60.
+        assert!(
+            pos.x > 50,
+            "approval feedback cursor_x should clamp to right edge, not wrap to left edge: {pos:?}"
+        );
+        app.approval_modal = None;
+
+        // 4. PickerModal filter with 65,536 chars
+        app.open_model_picker(CatalogProvider::Mistral, "mistral-small-latest", &[]);
+        app.picker_modal.as_mut().unwrap().filter = overflow_str.clone();
+        terminal.draw(|frame| render::draw(frame, &mut app)).unwrap();
+        let pos = terminal.get_cursor_position().unwrap();
+        assert!(
+            pos.x > 50,
+            "picker filter cursor_x should clamp to right edge, not wrap to left edge: {pos:?}"
+        );
+
+        // 5. PickerModal rename_mode input with 65,536 chars
+        app.picker_modal.as_mut().unwrap().rename_mode =
+            Some(crate::tui::app::SessionRenameState {
+                session_id: "sess-1234567890".into(),
+                input: overflow_str,
+            });
+        terminal.draw(|frame| render::draw(frame, &mut app)).unwrap();
+        let pos = terminal.get_cursor_position().unwrap();
+        assert!(
+            pos.x > 50,
+            "picker rename cursor_x should clamp to right edge, not wrap to left edge: {pos:?}"
+        );
+        app.picker_modal = None;
+
+        // 6. ViewerModal with 65,537 lines scrolled to u16::MAX renders without panic
+        app.open_diff_modal(vec!["+line".to_string(); 65_537]);
+        app.handle_key(key(KeyCode::End));
+        assert_eq!(app.viewer_modal.as_ref().unwrap().scroll, u16::MAX);
+        terminal.draw(|frame| render::draw(frame, &mut app)).unwrap();
+    }
+
+    #[test]
+    fn resume_terminal_steps_restores_terminal_on_partial_failure() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // Failure on enable_raw -> no restore needed, returns Err.
+        let restored = AtomicUsize::new(0);
+        let err = resume_terminal_steps(
+            || Err(io::Error::other("raw mode failed")),
+            || unreachable!("enter_alt must not run if enable_raw fails"),
+            || unreachable!("clear_term must not run if enable_raw fails"),
+            || {
+                restored.fetch_add(1, Ordering::SeqCst);
+            },
+        )
+        .unwrap_err();
+        assert_eq!(restored.load(Ordering::SeqCst), 0);
+        assert!(format!("{err:#}").contains("raw mode"), "{err:#}");
+
+        // Failure on enter_alt after enable_raw succeeded -> restore MUST run.
+        let restored = AtomicUsize::new(0);
+        let err = resume_terminal_steps(
+            || Ok(()),
+            || Err(io::Error::other("alt screen failed")),
+            || unreachable!("clear_term must not run if enter_alt fails"),
+            || {
+                restored.fetch_add(1, Ordering::SeqCst);
+            },
+        )
+        .unwrap_err();
+        assert_eq!(restored.load(Ordering::SeqCst), 1);
+        assert!(format!("{err:#}").contains("alternate screen"), "{err:#}");
+
+        // Failure on clear_term after enable_raw & enter_alt succeeded -> restore MUST run.
+        let restored = AtomicUsize::new(0);
+        let err = resume_terminal_steps(
+            || Ok(()),
+            || Ok(()),
+            || Err(io::Error::other("clear failed")),
+            || {
+                restored.fetch_add(1, Ordering::SeqCst);
+            },
+        )
+        .unwrap_err();
+        assert_eq!(restored.load(Ordering::SeqCst), 1);
+        assert!(format!("{err:#}").contains("clear terminal"), "{err:#}");
+
+        // All steps succeed -> restore MUST NOT run, returns Ok(()).
+        let restored = AtomicUsize::new(0);
+        resume_terminal_steps(
+            || Ok(()),
+            || Ok(()),
+            || Ok(()),
+            || {
+                restored.fetch_add(1, Ordering::SeqCst);
+            },
+        )
+        .unwrap();
+        assert_eq!(restored.load(Ordering::SeqCst), 0);
     }
 }
