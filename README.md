@@ -59,10 +59,11 @@ strong harness guarantees.
   confinement (`--confine`), Linux `bubblewrap` OS sandboxing (`--sandbox`) with
   recursive project secret masking, isolated `--worktree` branches, and off-index
   `git write-tree` `/undo` covering `bash`/codegen edits across `--resume`.
-- **Durable verification, receipts, and claim checking**: SHA-256 source
+- **Durable verification, receipts, and Jev guardrails**: SHA-256 source
   snapshots and crash checkpoints enforce deterministic checks before completion,
   print a harness-observed receipt (`--receipt text|json|off`), and optionally
-  cross-check assistant prose claims via TypeSafe Jev (`--judge`).
+  cross-check assistant prose claims and triage verify-gate failures (`code` vs.
+  `environment`) via TypeSafe Jev (`--judge`).
 
 ## Installation
 
@@ -213,7 +214,7 @@ Options:
       --no-verify                   Disable the verify-before-done gate
       --verify-cmd <CMD>            Override verify gate command (e.g. "cargo test")
       --receipt <FORMAT>            Per-turn receipt: text, json, or off [default: text]
-      --judge <MODE>                Optional TypeSafe Jev receipt claim checker [default: off]
+      --judge <MODE>                Optional TypeSafe Jev claim checker & verify-failure triage [default: off]
                                     [possible values: off, shadow, on]
       --judge-url <URL>             TypeSafe Jev API endpoint URL [env: TYPESAFE_API_URL]
       --judge-model <MODEL>         TypeSafe Jev model name [default: jev-1.14.0]
@@ -468,9 +469,18 @@ the evidence: `tests passed`, `ran`, `compiled`, `syntax only` or
 
 In JSON, each change has `checked_by` and each check has `kind` (`syntax`,
 `compile`, `run`, `custom` or `test`). With `--judge shadow|on`
-(configured via `TYPESAFE_API_URL` and `TYPESAFE_API_KEY`), Cricket additionally
-evaluates the model's final prose with TypeSafe Jev (`jev-1.14.0`, fail-open)
-and flags claims of edits or passing tests when no edit or check was observed.
+(configured via `TYPESAFE_API_URL` and `JEV_API_KEY`/`TYPESAFE_API_KEY`, or
+`cricket auth login jev`), Cricket runs two fail-open TypeSafe Jev
+(`jev-1.14.0`) classifiers:
+
+- **Receipt claim checker**: evaluates final prose and flags claims of edits or
+  passing tests when no edit or check was observed.
+- **Verify-gate failure triage**: classifies failing verify checks and test runs
+  as `code` defects (continue fixing) vs. `environment` issues (missing tool,
+  network/registry outage, lock contention, flaky host setup). In `--judge on`,
+  environment failures stop retry loops immediately, keep files honestly
+  `unverified`, and surface actionable host guidance; `--judge shadow` logs
+  triage telemetry to `CRICKET_OBS` without altering agent behavior.
 
 ## Tools Reference
 
@@ -532,7 +542,7 @@ cricket/
     ├── cache_audit.rs        # KV-cache prefix stability & hit-rate auditor
     ├── git_undo.rs           # Off-index GIT_INDEX_FILE + git write-tree /undo snapshots
     ├── hooks.rs              # Global pre_tool_use / post_tool_use hook runner
-    ├── judge.rs              # Optional TypeSafe Jev receipt claim checker
+    ├── judge.rs              # Optional TypeSafe Jev claim checker & verify-failure triage
     ├── local.rs              # Ollama /api/show + llama-server /props discovery & wizard
     ├── mcp.rs                # Allowlisted stdio MCP client & static mcp_search / mcp_call
     ├── permissions.rs        # Deny-first glob permission rules & session approvals

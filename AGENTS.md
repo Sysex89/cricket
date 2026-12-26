@@ -96,7 +96,8 @@ only — `src/main.rs` is the entrypoint. Rust 1.89+ is required.
   the runner's output (passed / failed / no tests / runner missing).
 - `receipt.rs` — per-turn harness receipt (`--receipt text|json|off`), including
   what kind of check each file passed (`CheckKind`);
-  `judge.rs` — optional TypeSafe Jev claim checker (`--judge off|shadow|on`);
+  `judge.rs` — optional fail-open TypeSafe Jev claim checker and verify-gate
+  `code` vs. `environment` failure triage (`--judge off|shadow|on`);
   `cache_audit.rs` — KV-cache prefix stability/hit-rate auditor; `preview.rs` —
   diff/command approval preview; `obs/mod.rs` — `CRICKET_OBS` JSONL telemetry;
   `security.rs` — secret-path filtering, key redaction, child env allowlist.

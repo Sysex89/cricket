@@ -1,8 +1,12 @@
-//! Optional TypeSafe Jev receipt claim checker (Recommendation #1).
+//! Optional TypeSafe Jev classifiers:
+//! - Candidate #1: receipt claim checker (`evaluate_claims`), comparing final
+//!   assistant prose against harness-observed checks and file edits.
+//! - Candidate #2: verify-gate failure triage (`triage_verify_failure`),
+//!   distinguishing `code` defects from `environment` issues on failing checks
+//!   and test runs.
 //!
-//! Runs after a turn produces final prose and compares what the model *claims*
-//! against what the harness *observed* (`checks_run`, `files_changed`). Always
-//! fails open so timeouts, outages, or malformed responses never break a turn.
+//! Both classifiers always fail open so timeouts, outages, or malformed
+//! responses never break a turn.
 
 use log::{debug, warn};
 use serde_json::{json, Value};
@@ -17,7 +21,10 @@ use crate::security;
 use crate::session;
 
 const MAX_ANSWER_CHARS: usize = 2_000;
+const MAX_FAILURE_OUTPUT_CHARS: usize = 3_000;
 const CLAIM_THRESHOLD: f64 = 0.8;
+const ENV_FAILURE_THRESHOLD: f64 = 0.8;
+const CODE_DEFECT_GUARD_THRESHOLD: f64 = 0.5;
 const FLAG_TESTS_RAN: &str = "claims tests/checks ran — no check observed";
 const FLAG_EDITS: &str = "claims file edits — none observed";
 
@@ -68,6 +75,29 @@ pub struct ClaimEvaluation {
     pub latency_ms: u64,
 }
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum FailureClass {
+    Code,
+    Environment,
+}
+
+impl FailureClass {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            FailureClass::Code => "code",
+            FailureClass::Environment => "environment",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct FailureTriage {
+    pub class: FailureClass,
+    pub environment_probability: f64,
+    pub code_probability: f64,
+    pub latency_ms: u64,
+}
+
 /// Resolve the TypeSafe Jev API key using the Phase 2 precedence chain:
 /// `--judge-api-key` > `JEV_API_KEY` > `TYPESAFE_API_KEY` >
 /// `$CRICKET_HOME/auth.json` (`jev`/`typesafe`) > legacy `key.jev`/`key.typesafe`.
@@ -103,6 +133,24 @@ fn mode_name(mode: JudgeMode) -> &'static str {
 
 fn truncate_chars(text: &str, max_chars: usize) -> String {
     text.chars().take(max_chars).collect()
+}
+
+fn truncate_head_tail(text: &str, max_chars: usize) -> String {
+    let total = text.chars().count();
+    if total <= max_chars {
+        return text.to_string();
+    }
+    const MARKER: &str = "\n...[truncated]...\n";
+    let marker_len = MARKER.chars().count();
+    if max_chars <= marker_len + 2 {
+        return truncate_chars(text, max_chars);
+    }
+    let keep = max_chars - marker_len;
+    let head_len = keep / 3;
+    let tail_len = keep - head_len;
+    let head: String = text.chars().take(head_len).collect();
+    let tail: String = text.chars().skip(total - tail_len).collect();
+    format!("{head}{MARKER}{tail}")
 }
 
 fn sanitize_error(err: &str, api_url: &str, api_key: Option<&str>) -> String {
@@ -167,14 +215,44 @@ fn compute_flags(eval: &ClaimEvaluation, checks_run: &[String], files_changed: &
     flagged
 }
 
-async fn request_claim_evaluation(
+fn parse_failure_triage(body: &Value, latency_ms: u64) -> Result<FailureTriage, String> {
+    let root = body.get("answers").unwrap_or(body);
+    let env_val = root
+        .get("is_environment_failure")
+        .ok_or_else(|| "missing is_environment_failure score".to_string())?;
+    let code_val = root
+        .get("is_code_defect")
+        .ok_or_else(|| "missing is_code_defect score".to_string())?;
+
+    let environment_probability = extract_probability(env_val).ok_or_else(|| {
+        "invalid is_environment_failure score (expected finite [0.0, 1.0])".to_string()
+    })?;
+    let code_probability = extract_probability(code_val).ok_or_else(|| {
+        "invalid is_code_defect score (expected finite [0.0, 1.0])".to_string()
+    })?;
+
+    let class = if environment_probability >= ENV_FAILURE_THRESHOLD
+        && code_probability < CODE_DEFECT_GUARD_THRESHOLD
+    {
+        FailureClass::Environment
+    } else {
+        FailureClass::Code
+    };
+
+    Ok(FailureTriage {
+        class,
+        environment_probability,
+        code_probability,
+        latency_ms,
+    })
+}
+
+async fn post_systemone_request(
     cfg: &JudgeConfig,
     api_url: &str,
     api_key: &str,
-    answer: &str,
-    checks_run: &[String],
-    files_changed: &[String],
-) -> Result<ClaimEvaluation, (u64, String)> {
+    payload: &Value,
+) -> Result<(Value, u64), (u64, String)> {
     let start = Instant::now();
     let timeout = Duration::from_secs(cfg.timeout_secs.clamp(1, 30));
     let client = reqwest::Client::builder()
@@ -187,6 +265,51 @@ async fn request_claim_evaluation(
             )
         })?;
 
+    let response = client
+        .post(api_url)
+        .bearer_auth(api_key)
+        .json(payload)
+        .send()
+        .await
+        .map_err(|e| {
+            let mut msg = e.to_string();
+            if let Some(url) = e.url() {
+                msg = msg.replace(url.as_str(), &redact_url_for_debug(url.as_str()));
+            }
+            (
+                start.elapsed().as_millis() as u64,
+                sanitize_error(&msg, api_url, Some(api_key)),
+            )
+        })?;
+
+    let status = response.status();
+    if !status.is_success() {
+        let elapsed = start.elapsed().as_millis() as u64;
+        return Err((elapsed, format!("HTTP {}", status)));
+    }
+
+    let body: Value = response.json().await.map_err(|e| {
+        (
+            start.elapsed().as_millis() as u64,
+            sanitize_error(
+                &format!("malformed JSON response: {}", e),
+                api_url,
+                Some(api_key),
+            ),
+        )
+    })?;
+
+    Ok((body, start.elapsed().as_millis() as u64))
+}
+
+async fn request_claim_evaluation(
+    cfg: &JudgeConfig,
+    api_url: &str,
+    api_key: &str,
+    answer: &str,
+    checks_run: &[String],
+    files_changed: &[String],
+) -> Result<ClaimEvaluation, (u64, String)> {
     let redacted_answer = security::redact(answer, Some(api_key));
     let safe_answer = truncate_chars(&redacted_answer, MAX_ANSWER_CHARS);
     let safe_checks: Vec<String> = checks_run
@@ -217,38 +340,47 @@ async fn request_claim_evaluation(
         }
     });
 
-    let response = client
-        .post(api_url)
-        .bearer_auth(api_key)
-        .json(&payload)
-        .send()
-        .await
-        .map_err(|e| {
-            let mut msg = e.to_string();
-            if let Some(url) = e.url() {
-                msg = msg.replace(url.as_str(), &redact_url_for_debug(url.as_str()));
-            }
-            (
-                start.elapsed().as_millis() as u64,
-                sanitize_error(&msg, api_url, Some(api_key)),
-            )
-        })?;
-
-    let status = response.status();
-    if !status.is_success() {
-        let elapsed = start.elapsed().as_millis() as u64;
-        return Err((elapsed, format!("HTTP {}", status)));
-    }
-
-    let body: Value = response.json().await.map_err(|e| {
-        (
-            start.elapsed().as_millis() as u64,
-            sanitize_error(&format!("malformed JSON response: {}", e), api_url, Some(api_key)),
-        )
-    })?;
-
-    let elapsed = start.elapsed().as_millis() as u64;
+    let (body, elapsed) = post_systemone_request(cfg, api_url, api_key, &payload).await?;
     parse_claim_evaluation(&body, elapsed).map_err(|msg| (elapsed, msg))
+}
+
+async fn request_failure_triage(
+    cfg: &JudgeConfig,
+    api_url: &str,
+    api_key: &str,
+    command: &str,
+    output: &str,
+    changed_files: &[String],
+) -> Result<FailureTriage, (u64, String)> {
+    let safe_command = security::redact(command, Some(api_key));
+    let redacted_output = security::redact(output, Some(api_key));
+    let safe_output = truncate_head_tail(&redacted_output, MAX_FAILURE_OUTPUT_CHARS);
+    let safe_files: Vec<String> = changed_files
+        .iter()
+        .map(|p| security::redact(p, Some(api_key)))
+        .collect();
+
+    let payload = json!({
+        "model": cfg.model,
+        "state": {
+            "command": safe_command,
+            "output": safe_output,
+            "changed_files": safe_files,
+        },
+        "questions": {
+            "is_environment_failure": {
+                "type": "noul",
+                "prompt": "Is this verification failure primarily caused by the host environment or external tooling (such as a missing binary/toolchain/system library, network or registry outage, filesystem/sandbox permission or lock contention, missing display/service, or flaky infrastructure) rather than a defect in the edited source code?"
+            },
+            "is_code_defect": {
+                "type": "noul",
+                "prompt": "Is this verification failure caused by a bug, syntax error, type/compile error, import/symbol error, or failing test assertion in the project's source code?"
+            }
+        }
+    });
+
+    let (body, elapsed) = post_systemone_request(cfg, api_url, api_key, &payload).await?;
+    parse_failure_triage(&body, elapsed).map_err(|msg| (elapsed, msg))
 }
 
 /// Evaluate final assistant prose against harness-observed checks and edits.
@@ -286,6 +418,7 @@ pub async fn evaluate_claims(
                 eval.latency_ms,
                 true,
                 json!({
+                    "kind": "claim_check",
                     "mode": mode_str,
                     "claims_tests_ran": eval.claims_tests_ran,
                     "claims_edits": eval.claims_edits,
@@ -309,11 +442,83 @@ pub async fn evaluate_claims(
                 elapsed_ms,
                 false,
                 json!({
+                    "kind": "claim_check",
                     "mode": mode_str,
                     "error": err,
                 }),
             );
             Vec::new()
+        }
+    }
+}
+
+/// Classify a failing verify-gate command output as a `code` defect or an
+/// `environment` issue (Candidate #2).
+///
+/// Returns `Some(FailureTriage)` only in `JudgeMode::On` when Jev returns a
+/// valid response. In `JudgeMode::Shadow`, queries Jev and logs telemetry but
+/// returns `None` so agent behavior is unchanged. Always fails open (`None`) on
+/// `JudgeMode::Off`, empty output, missing credentials/URL, HTTP errors,
+/// timeouts, or malformed responses.
+pub async fn triage_verify_failure(
+    cfg: &JudgeConfig,
+    command: &str,
+    output: &str,
+    changed_files: &[String],
+) -> Option<FailureTriage> {
+    if cfg.mode == JudgeMode::Off || output.trim().is_empty() {
+        return None;
+    }
+
+    let api_url = cfg.api_url.trim();
+    if api_url.is_empty() {
+        debug!("Judge verify triage skipped: api_url is empty");
+        return None;
+    }
+
+    let Some(api_key) = cfg.api_key.as_deref().map(str::trim).filter(|k| !k.is_empty()) else {
+        warn!("Judge verify triage skipped: API key is missing or empty");
+        return None;
+    };
+
+    let mode_str = mode_name(cfg.mode);
+    match request_failure_triage(cfg, api_url, api_key, command, output, changed_files).await {
+        Ok(triage) => {
+            obs::log_judge(
+                &cfg.model,
+                triage.latency_ms,
+                true,
+                json!({
+                    "kind": "verify_triage",
+                    "mode": mode_str,
+                    "class": triage.class.as_str(),
+                    "is_environment_failure": triage.environment_probability,
+                    "is_code_defect": triage.code_probability,
+                }),
+            );
+            if cfg.mode == JudgeMode::On {
+                Some(triage)
+            } else {
+                None
+            }
+        }
+        Err((elapsed_ms, err)) => {
+            warn!(
+                "Judge verify triage failed open for {}: {}",
+                redact_url_for_debug(api_url),
+                err
+            );
+            obs::log_judge(
+                &cfg.model,
+                elapsed_ms,
+                false,
+                json!({
+                    "kind": "verify_triage",
+                    "mode": mode_str,
+                    "error": err,
+                }),
+            );
+            None
         }
     }
 }
@@ -556,5 +761,266 @@ mod tests {
 
         security::unregister_secret(secret);
         security::unregister_secret("ts-explicit-flag-key-558812");
+    }
+
+    #[tokio::test]
+    async fn triage_off_mode_and_empty_output_skip_request() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&server)
+            .await;
+
+        let off_cfg = test_config(JudgeMode::Off, format!("{}/v1/systemone", server.uri()));
+        assert!(triage_verify_failure(&off_cfg, "cargo check", "error: boom", &[])
+            .await
+            .is_none());
+
+        let on_cfg = test_config(JudgeMode::On, format!("{}/v1/systemone", server.uri()));
+        assert!(triage_verify_failure(&on_cfg, "cargo check", "   \n ", &[])
+            .await
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn triage_shadow_mode_calls_api_but_returns_none() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/systemone"))
+            .and(header("authorization", "Bearer ts-test-secret-key"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "answers": {
+                    "is_environment_failure": { "probability": 0.96 },
+                    "is_code_defect": { "probability": 0.04 }
+                }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let cfg = test_config(JudgeMode::Shadow, format!("{}/v1/systemone", server.uri()));
+        let result = triage_verify_failure(
+            &cfg,
+            "npm test",
+            "ERR! network EAI_AGAIN registry.npmjs.org",
+            &["src/index.js".to_string()],
+        )
+        .await;
+        assert!(result.is_none());
+    }
+
+    #[tokio::test]
+    async fn triage_on_mode_classifies_environment_vs_code_with_guard() {
+        // High environment probability + low code probability -> Environment.
+        let env_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "answers": {
+                    "is_environment_failure": { "probability": 0.92 },
+                    "is_code_defect": { "probability": 0.08 }
+                }
+            })))
+            .mount(&env_server)
+            .await;
+        let env_cfg = test_config(JudgeMode::On, env_server.uri());
+        let env_triage = triage_verify_failure(
+            &env_cfg,
+            "cargo test",
+            "error: failed to get `serde` from crates.io: Could not resolve host",
+            &["src/lib.rs".to_string()],
+        )
+        .await
+        .expect("triage returned");
+        assert_eq!(env_triage.class, FailureClass::Environment);
+        assert!((env_triage.environment_probability - 0.92).abs() < 1e-9);
+        assert!((env_triage.code_probability - 0.08).abs() < 1e-9);
+
+        // Exact boundary (env == 0.80, code == 0.49) -> Environment.
+        let boundary_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "is_environment_failure": 0.8,
+                "is_code_defect": 0.49
+            })))
+            .mount(&boundary_server)
+            .await;
+        let boundary_cfg = test_config(JudgeMode::On, boundary_server.uri());
+        assert_eq!(
+            triage_verify_failure(&boundary_cfg, "pytest", "ConnectionRefusedError", &[])
+                .await
+                .unwrap()
+                .class,
+            FailureClass::Environment
+        );
+
+        // Guard: high env score BUT code defect score >= 0.5 -> stays Code.
+        let guarded_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "answers": {
+                    "is_environment_failure": { "noul": 0.9 },
+                    "is_code_defect": { "noul": 0.5 }
+                }
+            })))
+            .mount(&guarded_server)
+            .await;
+        let guarded_cfg = test_config(JudgeMode::On, guarded_server.uri());
+        assert_eq!(
+            triage_verify_failure(&guarded_cfg, "cargo check", "ambiguous failure", &[])
+                .await
+                .unwrap()
+                .class,
+            FailureClass::Code
+        );
+
+        // Below env threshold -> Code.
+        let low_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "answers": {
+                    "is_environment_failure": { "score": 0.79 },
+                    "is_code_defect": { "value": 0.1 }
+                }
+            })))
+            .mount(&low_server)
+            .await;
+        let low_cfg = test_config(JudgeMode::On, low_server.uri());
+        assert_eq!(
+            triage_verify_failure(&low_cfg, "cargo check", "error[E0308]: mismatched types", &[])
+                .await
+                .unwrap()
+                .class,
+            FailureClass::Code
+        );
+    }
+
+    #[tokio::test]
+    async fn triage_redacts_secrets_and_truncates_head_tail() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "answers": {
+                    "is_environment_failure": 0.1,
+                    "is_code_defect": 0.9
+                }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let cfg = test_config(JudgeMode::On, server.uri());
+        let long_output = format!(
+            "HEAD_START token=ts-test-secret-key {}\nFINAL_ERROR: AssertionError: 1 != 2",
+            "x".repeat(5_000)
+        );
+        let res = triage_verify_failure(
+            &cfg,
+            "pytest --token=ts-test-secret-key",
+            &long_output,
+            &["src/ts-test-secret-key.py".to_string()],
+        )
+        .await;
+        assert_eq!(res.unwrap().class, FailureClass::Code);
+
+        let requests = server.received_requests().await.unwrap();
+        let body: Value = serde_json::from_slice(&requests[0].body).unwrap();
+        assert_eq!(body["model"], "jev-1.14.0");
+        let sent_cmd = body["state"]["command"].as_str().unwrap();
+        let sent_out = body["state"]["output"].as_str().unwrap();
+        let sent_file = body["state"]["changed_files"][0].as_str().unwrap();
+        assert!(!sent_cmd.contains("ts-test-secret-key"), "{sent_cmd}");
+        assert!(!sent_out.contains("ts-test-secret-key"), "{sent_out}");
+        assert!(!sent_file.contains("ts-test-secret-key"), "{sent_file}");
+        assert!(sent_out.starts_with("HEAD_START"), "{sent_out}");
+        assert!(sent_out.contains("...[truncated]..."), "{sent_out}");
+        assert!(
+            sent_out.ends_with("FINAL_ERROR: AssertionError: 1 != 2"),
+            "{sent_out}"
+        );
+        assert!(sent_out.chars().count() <= MAX_FAILURE_OUTPUT_CHARS);
+        assert_eq!(body["questions"]["is_environment_failure"]["type"], "noul");
+        assert_eq!(body["questions"]["is_code_defect"]["type"], "noul");
+    }
+
+    #[tokio::test]
+    async fn triage_fails_open_on_errors_and_timeout() {
+        // Missing key
+        let mut no_key = test_config(JudgeMode::On, "http://127.0.0.1:1/v1".to_string());
+        no_key.api_key = None;
+        assert!(triage_verify_failure(&no_key, "cargo test", "error", &[])
+            .await
+            .is_none());
+
+        // HTTP 500
+        let err_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(500).set_body_string("boom"))
+            .mount(&err_server)
+            .await;
+        let err_cfg = test_config(JudgeMode::On, err_server.uri());
+        assert!(triage_verify_failure(&err_cfg, "cargo test", "error", &[])
+            .await
+            .is_none());
+
+        // Malformed JSON
+        let bad_json_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("not-json"))
+            .mount(&bad_json_server)
+            .await;
+        let bad_json_cfg = test_config(JudgeMode::On, bad_json_server.uri());
+        assert!(triage_verify_failure(&bad_json_cfg, "cargo test", "error", &[])
+            .await
+            .is_none());
+
+        // Missing is_code_defect field
+        let missing_field_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "answers": { "is_environment_failure": 0.95 }
+            })))
+            .mount(&missing_field_server)
+            .await;
+        let missing_cfg = test_config(JudgeMode::On, missing_field_server.uri());
+        assert!(triage_verify_failure(&missing_cfg, "cargo test", "error", &[])
+            .await
+            .is_none());
+
+        // Out-of-range probability
+        let range_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "answers": {
+                    "is_environment_failure": 1.5,
+                    "is_code_defect": 0.1
+                }
+            })))
+            .mount(&range_server)
+            .await;
+        let range_cfg = test_config(JudgeMode::On, range_server.uri());
+        assert!(triage_verify_failure(&range_cfg, "cargo test", "error", &[])
+            .await
+            .is_none());
+
+        // Timeout
+        let slow_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_delay(Duration::from_secs(2))
+                    .set_body_json(json!({
+                        "answers": {
+                            "is_environment_failure": 0.99,
+                            "is_code_defect": 0.01
+                        }
+                    })),
+            )
+            .mount(&slow_server)
+            .await;
+        let slow_cfg = test_config(JudgeMode::On, slow_server.uri());
+        assert!(triage_verify_failure(&slow_cfg, "cargo test", "error", &[])
+            .await
+            .is_none());
     }
 }

@@ -218,7 +218,7 @@ struct Args {
     #[arg(long, value_enum, value_name = "FORMAT")]
     receipt: Option<ReceiptFormat>,
 
-    /// Optional TypeSafe Jev receipt claim checker mode
+    /// Optional TypeSafe Jev claim checker & verify-failure triage mode
     #[arg(long, value_enum, default_value = "off")]
     judge: judge::JudgeMode,
 

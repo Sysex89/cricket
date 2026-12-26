@@ -3685,7 +3685,20 @@ impl Agent {
             if verifier_unavailable(&output) {
                 break Some("the checker tool was not available to run".to_string());
             }
-            self.gate_failure = Some(failure_gist(&output).to_string());
+            let gist = failure_gist(&output).to_string();
+            self.gate_failure = Some(gist.clone());
+            let files_for_triage = if covered.is_empty() {
+                pending.as_slice()
+            } else {
+                covered.as_slice()
+            };
+            if let Some(env_reason) = self
+                .triage_environment_failure(&verifier.command, &output, &gist, files_for_triage)
+                .await
+            {
+                self.set_pending_verification(pending);
+                return GateOutcome::Accept(Some(unverified_note(&env_reason)));
+            }
             *budget -= 1;
             *last_failure = Some(output.clone());
             return GateOutcome::Retry(format!(
@@ -3741,6 +3754,17 @@ impl Agent {
                     if nothing_changed {
                         return GateOutcome::Accept(Some(unverified_note(&tests_still_fail(&failure))));
                     }
+                    let files_for_triage = if covered.is_empty() {
+                        pending.as_slice()
+                    } else {
+                        covered.as_slice()
+                    };
+                    if let Some(env_reason) = self
+                        .triage_environment_failure(&command, &output, &failure, files_for_triage)
+                        .await
+                    {
+                        return GateOutcome::Accept(Some(unverified_note(&env_reason)));
+                    }
                     *budget -= 1;
                     *last_failure = Some(failure);
                     return GateOutcome::Retry(format!(
@@ -3767,6 +3791,59 @@ impl Agent {
             self.recovery_ready = false;
         }
         GateOutcome::Accept(unverified.map(|reason| unverified_note(&reason)))
+    }
+
+    fn relative_paths_for_triage(&self, paths: &[std::path::PathBuf]) -> Vec<String> {
+        let root = self.config.abs_codebase_path();
+        paths
+            .iter()
+            .map(|p| {
+                p.strip_prefix(&root)
+                    .unwrap_or(p)
+                    .to_string_lossy()
+                    .replace('\\', "/")
+            })
+            .collect()
+    }
+
+    /// Ask optional Jev Candidate #2 whether a failing verify-gate check or
+    /// test suite is an `environment` issue rather than a `code` defect.
+    /// Returns `Some(reason)` only in `JudgeMode::On` when classified as an
+    /// environment failure; always fails open (`None`) otherwise.
+    async fn triage_environment_failure(
+        &self,
+        command: &str,
+        output: &str,
+        gist: &str,
+        covered: &[std::path::PathBuf],
+    ) -> Option<String> {
+        if self.judge.mode == JudgeMode::Off {
+            return None;
+        }
+        let safe_cmd = crate::security::redact(command, self.config.api_key.as_deref());
+        let safe_output = crate::security::redact(output, self.config.api_key.as_deref());
+        let changed_files = self.relative_paths_for_triage(covered);
+        let triage = crate::judge::triage_verify_failure(
+            &self.judge,
+            &safe_cmd,
+            &safe_output,
+            &changed_files,
+        )
+        .await?;
+        if triage.class != crate::judge::FailureClass::Environment {
+            return None;
+        }
+        let safe_gist = crate::security::redact(gist, self.config.api_key.as_deref());
+        let reason = format_environment_failure_reason(&safe_cmd, &safe_gist);
+        self.emit_event(AgentEvent::Warning {
+            message: format!(
+                "Verify failure triaged as environment issue (env={:.0}%, code={:.0}%): {}",
+                triage.environment_probability * 100.0,
+                triage.code_probability * 100.0,
+                reason
+            ),
+        });
+        Some(reason)
     }
 
     /// Enforce session policy (`--no-shell`, `--confine`, secret-path guard)
@@ -10421,6 +10498,279 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn agent_verify_triage_environment_on_stops_retrying_and_keeps_unverified() {
+        use crate::judge::{JudgeConfig, JudgeMode};
+        use wiremock::matchers::{body_string_contains, method};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(body_string_contains("is_environment_failure"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "answers": {
+                    "is_environment_failure": { "probability": 0.96 },
+                    "is_code_defect": { "probability": 0.04 }
+                }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(body_string_contains("claims_tests_ran"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "answers": {
+                    "claims_tests_ran": { "probability": 0.05 },
+                    "claims_edits": { "probability": 0.85 }
+                }
+            })))
+            .mount(&server)
+            .await;
+
+        let dir = fresh_temp_dir("jev-triage-env");
+        // Only ONE edit + final response; if the verify gate retried, the scripted LLM would fail.
+        let mut agent = scripted_agent(
+            dir,
+            vec![
+                response("", vec![write_call("1", "app.py", "print('ok')\n")]),
+                response("Updated app.py.", vec![]),
+            ],
+        );
+        agent.set_verify_cmd(Some(
+            "sh -c \"echo 'Error: cannot reach registry (EAI_AGAIN)' >&2; exit 1\"".to_string(),
+        ));
+        agent.set_judge(JudgeConfig {
+            mode: JudgeMode::On,
+            api_url: server.uri(),
+            api_key: Some("ts-key".to_string()),
+            model: "jev-1.14.0".to_string(),
+            timeout_secs: 2,
+        });
+
+        let answer = agent.run_turn("update app.py").await.unwrap();
+        assert!(agent.last_turn_unverified(), "environment failure must remain unverified");
+        assert!(
+            answer.contains("failed due to an environment issue")
+                && answer.contains("EAI_AGAIN")
+                && answer.contains("--verify-cmd / --no-verify"),
+            "answer should surface actionable environment guidance: {answer}"
+        );
+
+        let receipt = agent.take_receipt().expect("receipt");
+        assert_eq!(receipt.status, ReceiptStatus::Unverified);
+        assert_eq!(receipt.unverified.len(), 1);
+        assert!(
+            receipt.unverified[0]
+                .reason
+                .contains("failed due to an environment issue"),
+            "receipt unverified reason: {:?}",
+            receipt.unverified
+        );
+        assert!(receipt.claims.is_empty());
+    }
+
+    #[tokio::test]
+    async fn agent_verify_triage_code_shadow_and_fail_open_continue_retrying() {
+        if !python3_available() {
+            eprintln!("skipping agent_verify_triage_code_shadow_and_fail_open_continue_retrying: python3 not on PATH");
+            return;
+        }
+        use crate::judge::{JudgeConfig, JudgeMode};
+        use wiremock::matchers::{body_string_contains, method};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        // 1. JudgeMode::On classifying failure as Code -> retries and fixes the bug.
+        {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(body_string_contains("is_environment_failure"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "answers": {
+                        "is_environment_failure": { "probability": 0.08 },
+                        "is_code_defect": { "probability": 0.94 }
+                    }
+                })))
+                .expect(1)
+                .mount(&server)
+                .await;
+            Mock::given(method("POST"))
+                .and(body_string_contains("claims_tests_ran"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "answers": { "claims_tests_ran": 0.1, "claims_edits": 0.1 }
+                })))
+                .mount(&server)
+                .await;
+
+            let dir = fresh_temp_dir("jev-triage-code");
+            let mut agent = scripted_agent(
+                dir,
+                vec![
+                    response("", vec![write_call("1", "app.py", "raise ValueError('bad')\n")]),
+                    response("Done.", vec![]),
+                    response("", vec![write_call("2", "app.py", "print('fixed')\n")]),
+                    response("Fixed app.py.", vec![]),
+                ],
+            );
+            agent.set_judge(JudgeConfig {
+                mode: JudgeMode::On,
+                api_url: server.uri(),
+                api_key: Some("ts-key".to_string()),
+                model: "jev-1.14.0".to_string(),
+                timeout_secs: 2,
+            });
+            agent.run_turn("write app.py").await.unwrap();
+            assert!(!agent.last_turn_unverified());
+            assert_eq!(agent.take_receipt().unwrap().status, ReceiptStatus::Verified);
+        }
+
+        // 2. JudgeMode::Shadow receiving Environment -> still retries (telemetry only).
+        {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(body_string_contains("is_environment_failure"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "answers": {
+                        "is_environment_failure": { "probability": 0.98 },
+                        "is_code_defect": { "probability": 0.02 }
+                    }
+                })))
+                .expect(1)
+                .mount(&server)
+                .await;
+            Mock::given(method("POST"))
+                .and(body_string_contains("claims_tests_ran"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "answers": { "claims_tests_ran": 0.1, "claims_edits": 0.1 }
+                })))
+                .mount(&server)
+                .await;
+
+            let dir = fresh_temp_dir("jev-triage-shadow");
+            let mut agent = scripted_agent(
+                dir,
+                vec![
+                    response("", vec![write_call("1", "app.py", "raise RuntimeError('oops')\n")]),
+                    response("Done.", vec![]),
+                    response("", vec![write_call("2", "app.py", "print('ok')\n")]),
+                    response("Fixed app.py.", vec![]),
+                ],
+            );
+            agent.set_judge(JudgeConfig {
+                mode: JudgeMode::Shadow,
+                api_url: server.uri(),
+                api_key: Some("ts-key".to_string()),
+                model: "jev-1.14.0".to_string(),
+                timeout_secs: 2,
+            });
+            agent.run_turn("write app.py").await.unwrap();
+            assert!(!agent.last_turn_unverified());
+            assert_eq!(agent.take_receipt().unwrap().status, ReceiptStatus::Verified);
+        }
+
+        // 3. JudgeMode::On with Jev HTTP 500 -> fails open and retries normally.
+        {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .respond_with(ResponseTemplate::new(500).set_body_string("outage"))
+                .mount(&server)
+                .await;
+
+            let dir = fresh_temp_dir("jev-triage-failopen");
+            let mut agent = scripted_agent(
+                dir,
+                vec![
+                    response("", vec![write_call("1", "app.py", "raise RuntimeError('oops')\n")]),
+                    response("Done.", vec![]),
+                    response("", vec![write_call("2", "app.py", "print('ok')\n")]),
+                    response("Fixed app.py.", vec![]),
+                ],
+            );
+            agent.set_judge(JudgeConfig {
+                mode: JudgeMode::On,
+                api_url: server.uri(),
+                api_key: Some("ts-key".to_string()),
+                model: "jev-1.14.0".to_string(),
+                timeout_secs: 2,
+            });
+            agent.run_turn("write app.py").await.unwrap();
+            assert!(!agent.last_turn_unverified());
+            assert_eq!(agent.take_receipt().unwrap().status, ReceiptStatus::Verified);
+        }
+    }
+
+    #[tokio::test]
+    async fn agent_verify_triage_test_suite_environment_failure() {
+        if !python3_available() {
+            eprintln!("skipping agent_verify_triage_test_suite_environment_failure: python3 not on PATH");
+            return;
+        }
+        use crate::judge::{JudgeConfig, JudgeMode};
+        use wiremock::matchers::{body_string_contains, method};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(body_string_contains("is_environment_failure"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "answers": {
+                    "is_environment_failure": { "probability": 0.95 },
+                    "is_code_defect": { "probability": 0.05 }
+                }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(body_string_contains("claims_tests_ran"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "answers": { "claims_tests_ran": 0.1, "claims_edits": 0.1 }
+            })))
+            .mount(&server)
+            .await;
+
+        let dir = fresh_temp_dir("jev-triage-suite");
+        // Seed a failing unittest that simulates a missing local service / DB socket.
+        std::fs::write(
+            dir.join("test_app.py"),
+            "import unittest\n\
+             class EnvTests(unittest.TestCase):\n\
+                 def test_db(self):\n\
+                     raise ConnectionRefusedError('postgres socket unavailable')\n",
+        )
+        .unwrap();
+
+        // app.py passes round 1 (`python3 app.py`), then round 2 runs unittest which fails.
+        // Only ONE edit + finish is scripted, proving round 2 stops retrying on Environment triage.
+        let mut agent = scripted_agent(
+            dir,
+            vec![
+                response("", vec![write_call("1", "app.py", "VALUE = 42\n")]),
+                response("Updated app.py.", vec![]),
+            ],
+        );
+        agent.set_judge(JudgeConfig {
+            mode: JudgeMode::On,
+            api_url: server.uri(),
+            api_key: Some("ts-key".to_string()),
+            model: "jev-1.14.0".to_string(),
+            timeout_secs: 2,
+        });
+
+        let answer = agent.run_turn("update app.py").await.unwrap();
+        assert!(agent.last_turn_unverified());
+        assert!(
+            answer.contains("failed due to an environment issue")
+                && answer.contains("--verify-cmd / --no-verify"),
+            "answer: {answer}"
+        );
+        let receipt = agent.take_receipt().expect("receipt");
+        assert_eq!(receipt.status, ReceiptStatus::Unverified);
+        assert!(receipt
+            .unverified
+            .iter()
+            .any(|u| u.reason.contains("failed due to an environment issue")));
+    }
+
+    #[tokio::test]
     async fn agent_deferred_mcp_discovery_and_gating() {
         let home = tempfile::tempdir().unwrap();
         let workspace = tempfile::tempdir().unwrap();
@@ -11733,6 +12083,24 @@ fn unverified_note(reason: &str) -> String {
 
 fn tests_still_fail(failure: &str) -> String {
     format!("the project's tests still fail ({failure})")
+}
+
+fn format_environment_failure_reason(command: &str, gist: &str) -> String {
+    const MAX_GIST_CHARS: usize = 160;
+    let trimmed = gist.trim();
+    let short_gist = if trimmed.chars().count() > MAX_GIST_CHARS {
+        let mut s: String = trimmed.chars().take(MAX_GIST_CHARS - 1).collect();
+        s.push('…');
+        s
+    } else {
+        trimmed.to_string()
+    };
+    let detail = if short_gist.is_empty() {
+        format!("`{command}` failed due to an environment issue")
+    } else {
+        format!("`{command}` failed due to an environment issue ({short_gist})")
+    };
+    format!("{detail}; fix the host environment or rerun with --verify-cmd / --no-verify")
 }
 
 /// The bare reason inside an `unverified_note`, for the receipt.
