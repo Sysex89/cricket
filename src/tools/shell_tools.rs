@@ -577,20 +577,20 @@ async fn launch(
     }
     let combined = redact(&combined, None);
     let failed_inside = reports_an_error(&combined);
-    let before_asking = output_before_asking_for_input(&combined).map(str::to_string);
-    let combined = truncate_or_offload("smoke_run", &combined, MAX_SHELL_OUTPUT_CHARS);
+    let missing_display = lacks_display(&combined);
 
     let Some(status) = output.status else {
+        let shown = truncate_or_offload("smoke_run", &combined, MAX_SHELL_OUTPUT_CHARS);
         // Still running when its time was up, and stopped since. That is how a
         // GUI or a server starts cleanly, unless it reported an error.
         let outcome = if failed_inside {
             ShellOutcome::Failed(redact(&format!(
-                "SMOKE FAILED: `{label} kept running but hit an error (seen within {timeout}s). Output:\n{combined}"
+                "SMOKE FAILED: `{label} kept running but hit an error (seen within {timeout}s). Output:\n{shown}"
             ), None))
         } else {
             ShellOutcome::Ok(redact(&format!(
                 "SMOKE OK: `{label} was still running after {timeout}s with no early crash, \
-                 and was then stopped.\n{combined}"
+                 and was then stopped.\n{shown}"
             ), None))
         };
         return Ok(Launched { outcome, exit_code: None, lacks_display: false });
@@ -598,24 +598,28 @@ async fn launch(
     let exit_code = status.code().unwrap_or(-1);
 
     let outcome = if exit_code == 0 {
-        ShellOutcome::Ok(redact(&format!("SMOKE OK: `{} exited 0.\n{}", label, combined), None))
-    } else if let Some(shown) = before_asking {
-        let shown = truncate_or_offload("smoke_run", &shown, MAX_SHELL_OUTPUT_CHARS);
+        let shown = truncate_or_offload("smoke_run", &combined, MAX_SHELL_OUTPUT_CHARS);
+        ShellOutcome::Ok(redact(&format!("SMOKE OK: `{} exited 0.\n{}", label, shown), None))
+    } else if let Some(before) = output_before_asking_for_input(&combined)
+        .filter(|before| !reports_an_error(before))
+    {
+        let shown = truncate_or_offload("smoke_run", before, MAX_SHELL_OUTPUT_CHARS);
         ShellOutcome::Ok(redact(&format!(
             "SMOKE OK: `{label} started and then asked for input, which it doesn't get here. To \
              test what comes after, pipe the input in: printf 'first\\nsecond\\n' | COMMAND\n{shown}"
         ), None))
     } else {
+        let shown = truncate_or_offload("smoke_run", &combined, MAX_SHELL_OUTPUT_CHARS);
         ShellOutcome::Failed(redact(&format!(
             "SMOKE FAILED: `{} crashed at runtime with exit code {} \
              (it may still compile). Output:\n{}",
-            label, exit_code, combined
+            label, exit_code, shown
         ), None))
     };
     Ok(Launched {
         outcome,
         exit_code: Some(exit_code),
-        lacks_display: lacks_display(&combined),
+        lacks_display: missing_display,
     })
 }
 
@@ -936,6 +940,86 @@ mod tests {
         assert!(
             !marker.exists(),
             "grandchild survived dropped smoke_run future and created marker"
+        );
+    }
+
+    #[tokio::test]
+    async fn smoke_run_prior_crash_before_eof_error_is_failed() {
+        let cases = [
+            // Prior Python traceback before cleanup hits input() EOF.
+            "echo 'Traceback (most recent call last):' >&2; \
+             echo 'RuntimeError: boom' >&2; \
+             echo 'Traceback (most recent call last):' >&2; \
+             echo 'EOFError: EOF when reading a line' >&2; exit 1",
+            // Background thread exception before main hits input() EOF.
+            "echo 'Exception in thread Thread-1:' >&2; \
+             echo 'Traceback (most recent call last):' >&2; \
+             echo 'EOFError: EOF when reading a line' >&2; exit 1",
+            // Panic before trailing EOFError.
+            "echo \"thread 'main' panicked at src/main.rs:10\" >&2; \
+             echo 'Traceback (most recent call last):' >&2; \
+             echo 'EOFError: EOF when reading a line' >&2; exit 1",
+        ];
+        for cmd in cases {
+            let result = smoke_run(cmd, 5, None).await.unwrap();
+            assert!(
+                result.starts_with("SMOKE FAILED"),
+                "expected SMOKE FAILED for `{cmd}`, got: {result}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn smoke_run_detects_missing_display_even_after_truncation_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let xvfb = fake_xvfb_run(dir.path(), "export DISPLAY=:99");
+        // Emit > MAX_SHELL_OUTPUT_CHARS with the display complaint buried in the middle
+        // so truncate_or_offload strips it out of the truncated view.
+        let cmd = "[ -n \"$DISPLAY\" ] || { \
+            head -c 10000 /dev/zero | tr '\\0' 'A'; echo; \
+            echo 'no display name and no $DISPLAY environment variable' >&2; \
+            head -c 10000 /dev/zero | tr '\\0' 'B'; echo; \
+            exit 1; }; echo ok_on_xvfb";
+        let outcome = run_smoke_with(cmd, 5, None, None, &xvfb).await.unwrap();
+        match outcome {
+            ShellOutcome::Ok(out) => {
+                assert!(out.contains("virtual display"), "got: {out}");
+                assert!(out.contains("ok_on_xvfb"), "got: {out}");
+            }
+            ShellOutcome::Failed(out) => panic!("expected retry on virtual display to pass, got: {out}"),
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn smoke_run_before_asking_offloads_only_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let offloader = std::sync::Arc::new(crate::tools::offload::OutputOffloader::new(
+            dir.path().to_path_buf(),
+            "smoke_test",
+            true,
+            None,
+        ));
+        let cmd = "head -c 20000 /dev/zero | tr '\\0' 'X'; echo; \
+                   echo 'Traceback (most recent call last):' >&2; \
+                   echo 'EOFError: EOF when reading a line' >&2; exit 1";
+        let result = crate::tools::offload::with_offloader(offloader, smoke_run(cmd, 5, None))
+            .await
+            .unwrap();
+        assert!(result.starts_with("SMOKE OK") && result.contains("asked for input"), "got: {result}");
+
+        let scratch_dir = dir.path().join(".cricket/scratch/smoke_test");
+        let files: Vec<_> = std::fs::read_dir(&scratch_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .collect();
+        assert_eq!(
+            files.len(),
+            1,
+            "expected exactly 1 offload file, found {}: {:?}",
+            files.len(),
+            files
         );
     }
 }

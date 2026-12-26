@@ -127,17 +127,15 @@ impl TestSuite {
             }
             TestSuite::Python => {
                 (!exit_ok && output.contains("Command exited with code 5:"))
-                    || (exit_ok && output.contains("Ran 0 tests"))
+                    || (exit_ok && python_unittest_ran_zero(output))
             }
             TestSuite::Node => {
                 (!exit_ok
-                    && (output.contains("No tests found") || output.contains("No test files found")))
+                    && (output.contains("No tests found") || output.contains("No test files found"))
+                    && !node_has_test_failure(output))
                     || (exit_ok && output.lines().any(|line| line.trim_end().ends_with(" tests 0")))
             }
-            TestSuite::Make => {
-                exit_ok
-                    && (output.contains("Nothing to be done for") || output.contains("is up to date"))
-            }
+            TestSuite::Make => exit_ok && make_test_target_skipped(output),
         };
         let runner_missing = !exit_ok
             && (output.contains("Command exited with code 127:")
@@ -273,6 +271,79 @@ fn cargo_tests_passed(output: &str) -> usize {
         .filter_map(|line| line.trim().strip_prefix("test result: ok. "))
         .filter_map(|rest| rest.split(' ').next()?.parse::<usize>().ok())
         .sum()
+}
+
+/// Whether Python `unittest` output reported running zero tests in total across
+/// all `Ran <N> test(s)` summary lines.
+fn python_unittest_ran_zero(output: &str) -> bool {
+    if output.contains("characters truncated") {
+        return false;
+    }
+    let mut saw_summary = false;
+    let mut total: usize = 0;
+    for line in output.lines() {
+        let Some(rest) = line.strip_prefix("Ran ") else {
+            continue;
+        };
+        let Some((count_str, after)) = rest.split_once(' ') else {
+            continue;
+        };
+        let unit = after.split_whitespace().next().unwrap_or("");
+        if matches!(unit, "test" | "tests") {
+            if let Ok(count) = count_str.parse::<usize>() {
+                saw_summary = true;
+                total = total.saturating_add(count);
+            }
+        }
+    }
+    saw_summary && total == 0
+}
+
+/// Whether Node test runner output contains explicit failure indicators
+/// (preventing a failing test that mentions "No tests found" from looking like `NoTests`).
+fn node_has_test_failure(output: &str) -> bool {
+    if output.contains("AssertionError") {
+        return true;
+    }
+    for line in output.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("FAIL ") || trimmed.starts_with("FAIL\t") {
+            return true;
+        }
+        if let Some(rest) = trimmed.strip_prefix("# fail ") {
+            if rest
+                .split_whitespace()
+                .next()
+                .and_then(|n| n.parse::<usize>().ok())
+                .is_some_and(|n| n > 0)
+            {
+                return true;
+            }
+        }
+        let mut prev_num: Option<usize> = None;
+        for token in trimmed.split_whitespace() {
+            let clean = token.trim_matches(|c: char| !c.is_ascii_alphanumeric());
+            if clean == "failed" && prev_num.is_some_and(|n| n > 0) {
+                return true;
+            }
+            prev_num = clean.parse::<usize>().ok();
+        }
+    }
+    false
+}
+
+/// Whether `make test` reported that the `test` target itself had nothing to do
+/// or was already up to date (ignoring prerequisites like `'all'` or `'build'`).
+fn make_test_target_skipped(output: &str) -> bool {
+    const PATTERNS: &[&str] = &[
+        "Nothing to be done for 'test'",
+        "Nothing to be done for `test'",
+        "Nothing to be done for \u{2018}test\u{2019}",
+        "'test' is up to date",
+        "`test' is up to date",
+        "\u{2018}test\u{2019} is up to date",
+    ];
+    PATTERNS.iter().any(|pat| output.contains(pat))
 }
 
 #[cfg(test)]
@@ -416,8 +487,27 @@ mod tests {
             (Node, false, failed(1, "# pass 0\n# fail 1"), Failed),
             (Make, true, "./main --self-test\nall good\n".to_string(), Passed),
             (Make, true, "make: Nothing to be done for 'test'.\n".to_string(), NoTests),
+            (Make, true, "make: Nothing to be done for `test'.\n".to_string(), NoTests),
+            (Make, true, "make: 'test' is up to date.\n".to_string(), NoTests),
+            (Make, true, "make: `test' is up to date.\n".to_string(), NoTests),
+            // Prerequisite up-to-date messages must NOT be mistaken for a no-op `test` target.
+            (Make, true, "make: 'all' is up to date.\n./main --self-test\nok\n".to_string(), Passed),
+            (Make, true, "make[1]: Nothing to be done for 'build'.\n./main --self-test\nok\n".to_string(), Passed),
             // A test that itself reports a missing command is still a failure.
             (Make, false, failed(2, "sh: jq: command not found\nmake: *** [test] Error 1"), Failed),
+            // Chained Python unittest runs where one suite has 0 tests and another runs >0 tests.
+            (Python, true, "Ran 0 tests in 0.000s\n\nOK\n.\n----------------------------------------------------------------------\nRan 2 tests in 0.001s\n\nOK\n".to_string(), Passed),
+            (Python, true, "Ran 0 tests in 0.000s\n\nOK\nRan 0 tests in 0.000s\n\nOK\n".to_string(), NoTests),
+            (Python, true, "Ran 0 tests in 0.000s\n... [500 characters truncated to save tokens] ...\nOK\n".to_string(), Passed),
+            (Python, true, "Ran 1 test in 0.001s\n\nOK\n".to_string(), Passed),
+            (Python, true, "test printed: Ran 0 tests\nRan 1 test in 0.001s\n\nOK\n".to_string(), Passed),
+            // Node failures whose output mentions "No tests found" must stay Failed.
+            (Node, false, failed(1, "FAIL src/cli.test.ts\n  expected 'No tests found' to equal 'ok'\nTests: 1 failed, 1 total"), Failed),
+            (Node, false, failed(1, "No test files found\n# fail 1\n# pass 0"), Failed),
+            (Node, false, failed(1, "AssertionError: expected output to not contain 'No tests found'"), Failed),
+            (Node, false, failed(1, "Tests: 2 failed, 3 passed\nNo tests found in fixture"), Failed),
+            // Genuine Node NoTests still classified as NoTests.
+            (Node, false, failed(1, "No test files found, exiting with code 1\n# fail 0"), NoTests),
         ];
         for (suite, exit_ok, output, want) in cases {
             assert_eq!(suite.judge(exit_ok, &output), want, "{suite:?}: {output}");

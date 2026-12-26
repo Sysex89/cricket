@@ -24,6 +24,9 @@ pub const MAX_PARSE_FILE_BYTES: u64 = 1024 * 1024;
 /// Maximum characters kept in a single collapsed symbol signature.
 const MAX_SIGNATURE_CHARS: usize = 140;
 
+/// Maximum recursion depth for Tree-sitter AST symbol extractors.
+const MAX_AST_RECURSION_DEPTH: usize = 128;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Language {
     Rust,
@@ -575,13 +578,13 @@ fn extract_ts_symbols(
     out: &mut Vec<Symbol>,
 ) {
     match lang {
-        Language::Rust => visit_rust(node, source, scope, out),
-        Language::Python => visit_python(node, source, scope, out),
+        Language::Rust => visit_rust(node, source, scope, out, 0),
+        Language::Python => visit_python(node, source, scope, out, 0),
         Language::JavaScript | Language::TypeScript | Language::Tsx => {
-            visit_jsts(lang, node, source, scope, out, None, None)
+            visit_jsts(lang, node, source, scope, out, None, None, 0)
         }
-        Language::Go => visit_go(node, source, scope, out),
-        Language::C | Language::Cpp => visit_c_cpp(lang, node, source, scope, out, None, None),
+        Language::Go => visit_go(node, source, scope, out, 0),
+        Language::C | Language::Cpp => visit_c_cpp(lang, node, source, scope, out, None, None, 0),
         Language::GdScript => {}
     }
 }
@@ -590,22 +593,27 @@ fn extract_ts_symbols(
 // Rust
 // ---------------------------------------------------------------------------
 
-fn rust_base_type_name(node: Node, source: &str) -> String {
-    match node.kind() {
-        "type_identifier" | "identifier" | "primitive_type" => node_text(node, source).to_string(),
-        "generic_type" => node
-            .child_by_field_name("type")
-            .map(|n| rust_base_type_name(n, source))
-            .unwrap_or_else(|| node_text(node, source).to_string()),
-        "scoped_type_identifier" => node
-            .child_by_field_name("name")
-            .map(|n| node_text(n, source).to_string())
-            .unwrap_or_else(|| node_text(node, source).to_string()),
-        "reference_type" | "pointer_type" => node
-            .child_by_field_name("type")
-            .map(|n| rust_base_type_name(n, source))
-            .unwrap_or_else(|| node_text(node, source).to_string()),
-        _ => clean_signature(node_text(node, source)),
+fn rust_base_type_name(mut node: Node, source: &str) -> String {
+    loop {
+        match node.kind() {
+            "type_identifier" | "identifier" | "primitive_type" => {
+                return node_text(node, source).to_string();
+            }
+            "generic_type" | "reference_type" | "pointer_type" => {
+                if let Some(inner) = node.child_by_field_name("type") {
+                    node = inner;
+                } else {
+                    return node_text(node, source).to_string();
+                }
+            }
+            "scoped_type_identifier" => {
+                return node
+                    .child_by_field_name("name")
+                    .map(|n| node_text(n, source).to_string())
+                    .unwrap_or_else(|| node_text(node, source).to_string());
+            }
+            _ => return clean_signature(node_text(node, source)),
+        }
     }
 }
 
@@ -624,7 +632,16 @@ fn rust_outer_start_line(node: Node) -> usize {
     start_line
 }
 
-fn visit_rust(node: Node, source: &str, scope: &mut Vec<ScopeEntry>, out: &mut Vec<Symbol>) {
+fn visit_rust(
+    node: Node,
+    source: &str,
+    scope: &mut Vec<ScopeEntry>,
+    out: &mut Vec<Symbol>,
+    depth: usize,
+) {
+    if depth >= MAX_AST_RECURSION_DEPTH {
+        return;
+    }
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
         match child.kind() {
@@ -698,7 +715,7 @@ fn visit_rust(node: Node, source: &str, scope: &mut Vec<ScopeEntry>, out: &mut V
                     });
                     if let Some(body_node) = body {
                         scope.push(ScopeEntry::type_scope(name));
-                        visit_rust(body_node, source, scope, out);
+                        visit_rust(body_node, source, scope, out, depth + 1);
                         scope.pop();
                     }
                 }
@@ -724,7 +741,7 @@ fn visit_rust(node: Node, source: &str, scope: &mut Vec<ScopeEntry>, out: &mut V
                 });
                 if let Some(body_node) = body {
                     scope.push(ScopeEntry::type_scope(type_name));
-                    visit_rust(body_node, source, scope, out);
+                    visit_rust(body_node, source, scope, out, depth + 1);
                     scope.pop();
                 }
             }
@@ -747,7 +764,7 @@ fn visit_rust(node: Node, source: &str, scope: &mut Vec<ScopeEntry>, out: &mut V
                     });
                     if let Some(body_node) = body {
                         scope.push(ScopeEntry::namespace(name));
-                        visit_rust(body_node, source, scope, out);
+                        visit_rust(body_node, source, scope, out, depth + 1);
                         scope.pop();
                     }
                 }
@@ -805,11 +822,11 @@ fn visit_rust(node: Node, source: &str, scope: &mut Vec<ScopeEntry>, out: &mut V
             }
             "foreign_mod_item" => {
                 if let Some(body) = child.child_by_field_name("body") {
-                    visit_rust(body, source, scope, out);
+                    visit_rust(body, source, scope, out, depth + 1);
                 }
             }
             "ERROR" => {
-                visit_rust(child, source, scope, out);
+                visit_rust(child, source, scope, out, depth + 1);
             }
             _ => {}
         }
@@ -820,7 +837,16 @@ fn visit_rust(node: Node, source: &str, scope: &mut Vec<ScopeEntry>, out: &mut V
 // Python
 // ---------------------------------------------------------------------------
 
-fn visit_python(node: Node, source: &str, scope: &mut Vec<ScopeEntry>, out: &mut Vec<Symbol>) {
+fn visit_python(
+    node: Node,
+    source: &str,
+    scope: &mut Vec<ScopeEntry>,
+    out: &mut Vec<Symbol>,
+    depth: usize,
+) {
+    if depth >= MAX_AST_RECURSION_DEPTH {
+        return;
+    }
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
         let (target, outer_start_line) = if child.kind() == "decorated_definition" {
@@ -852,7 +878,7 @@ fn visit_python(node: Node, source: &str, scope: &mut Vec<ScopeEntry>, out: &mut
                     });
                     if let Some(body_node) = body {
                         scope.push(ScopeEntry::type_scope(name));
-                        visit_python(body_node, source, scope, out);
+                        visit_python(body_node, source, scope, out, depth + 1);
                         scope.pop();
                     }
                 }
@@ -884,7 +910,7 @@ fn visit_python(node: Node, source: &str, scope: &mut Vec<ScopeEntry>, out: &mut
                 }
             }
             "ERROR" => {
-                visit_python(target, source, scope, out);
+                visit_python(target, source, scope, out, depth + 1);
             }
             _ => {}
         }
@@ -895,6 +921,7 @@ fn visit_python(node: Node, source: &str, scope: &mut Vec<ScopeEntry>, out: &mut
 // JavaScript / TypeScript / TSX
 // ---------------------------------------------------------------------------
 
+#[allow(clippy::too_many_arguments)]
 fn visit_jsts(
     lang: Language,
     node: Node,
@@ -903,7 +930,11 @@ fn visit_jsts(
     out: &mut Vec<Symbol>,
     export_start_byte: Option<usize>,
     export_start_line: Option<usize>,
+    depth: usize,
 ) {
+    if depth >= MAX_AST_RECURSION_DEPTH {
+        return;
+    }
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
         match child.kind() {
@@ -917,6 +948,7 @@ fn visit_jsts(
                         out,
                         Some(child.start_byte()),
                         Some(child.start_position().row + 1),
+                        depth + 1,
                     );
                 }
             }
@@ -929,10 +961,11 @@ fn visit_jsts(
                     out,
                     export_start_byte.or(Some(child.start_byte())),
                     export_start_line.or(Some(child.start_position().row + 1)),
+                    depth + 1,
                 );
             }
             "ERROR" => {
-                visit_jsts(lang, child, source, scope, out, None, None);
+                visit_jsts(lang, child, source, scope, out, None, None, depth + 1);
             }
             _ => {
                 handle_jsts_decl(
@@ -943,12 +976,14 @@ fn visit_jsts(
                     out,
                     export_start_byte,
                     export_start_line,
+                    depth + 1,
                 );
             }
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_jsts_decl(
     lang: Language,
     node: Node,
@@ -957,12 +992,28 @@ fn handle_jsts_decl(
     out: &mut Vec<Symbol>,
     prefix_start_byte: Option<usize>,
     prefix_start_line: Option<usize>,
+    depth: usize,
 ) {
+    if depth >= MAX_AST_RECURSION_DEPTH {
+        return;
+    }
     let sig_start = prefix_start_byte.unwrap_or_else(|| node.start_byte());
     let outer_start = prefix_start_line.unwrap_or_else(|| node.start_position().row + 1);
     let is_exported = prefix_start_byte.is_some();
 
     match node.kind() {
+        "ambient_declaration" => {
+            visit_jsts(
+                lang,
+                node,
+                source,
+                scope,
+                out,
+                prefix_start_byte.or(Some(node.start_byte())),
+                prefix_start_line.or(Some(node.start_position().row + 1)),
+                depth + 1,
+            );
+        }
         "function_declaration" | "generator_function_declaration" | "function_signature" => {
             if let Some(name_node) = node.child_by_field_name("name") {
                 let name = node_text(name_node, source).to_string();
@@ -1086,7 +1137,7 @@ fn handle_jsts_decl(
                 });
                 if let Some(body_node) = body {
                     scope.push(ScopeEntry::namespace(name));
-                    visit_jsts(lang, body_node, source, scope, out, None, None);
+                    visit_jsts(lang, body_node, source, scope, out, None, None, depth + 1);
                     scope.pop();
                 }
             }
@@ -1223,21 +1274,38 @@ fn go_receiver_type_name(receiver: Node, source: &str) -> Option<String> {
     None
 }
 
-fn go_unwrap_type(node: Node, source: &str) -> String {
-    match node.kind() {
-        "pointer_type" => node
-            .named_child(0)
-            .map(|c| go_unwrap_type(c, source))
-            .unwrap_or_else(|| node_text(node, source).to_string()),
-        "generic_type" => node
-            .child_by_field_name("type")
-            .map(|c| go_unwrap_type(c, source))
-            .unwrap_or_else(|| node_text(node, source).to_string()),
-        _ => node_text(node, source).to_string(),
+fn go_unwrap_type(mut node: Node, source: &str) -> String {
+    loop {
+        match node.kind() {
+            "pointer_type" => {
+                if let Some(inner) = node.named_child(0) {
+                    node = inner;
+                } else {
+                    return node_text(node, source).to_string();
+                }
+            }
+            "generic_type" => {
+                if let Some(inner) = node.child_by_field_name("type") {
+                    node = inner;
+                } else {
+                    return node_text(node, source).to_string();
+                }
+            }
+            _ => return node_text(node, source).to_string(),
+        }
     }
 }
 
-fn visit_go(node: Node, source: &str, scope: &mut Vec<ScopeEntry>, out: &mut Vec<Symbol>) {
+fn visit_go(
+    node: Node,
+    source: &str,
+    scope: &mut Vec<ScopeEntry>,
+    out: &mut Vec<Symbol>,
+    depth: usize,
+) {
+    if depth >= MAX_AST_RECURSION_DEPTH {
+        return;
+    }
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
         match child.kind() {
@@ -1342,7 +1410,7 @@ fn visit_go(node: Node, source: &str, scope: &mut Vec<ScopeEntry>, out: &mut Vec
                 }
             }
             "ERROR" => {
-                visit_go(child, source, scope, out);
+                visit_go(child, source, scope, out, depth + 1);
             }
             _ => {}
         }
@@ -1355,43 +1423,53 @@ fn visit_go(node: Node, source: &str, scope: &mut Vec<ScopeEntry>, out: &mut Vec
 
 /// Unwrap C/C++ declarators to recover `(short_name, qualified_override, name_span)`.
 fn c_cpp_declarator_name(
-    node: Node,
+    root: Node,
     source: &str,
 ) -> Option<(String, Option<String>, (usize, usize))> {
-    match node.kind() {
-        "identifier" | "type_identifier" | "field_identifier" | "destructor_name"
-        | "operator_name" => {
-            let text = node_text(node, source).to_string();
-            Some((text, None, (node.start_byte(), node.end_byte())))
-        }
-        "qualified_identifier" => {
-            let full = clean_signature(node_text(node, source));
-            let name_node = node.child_by_field_name("name")?;
-            let short = node_text(name_node, source).to_string();
-            Some((short, Some(full), (name_node.start_byte(), name_node.end_byte())))
-        }
-        "function_declarator"
-        | "pointer_declarator"
-        | "reference_declarator"
-        | "parenthesized_declarator"
-        | "attributed_declarator" => {
-            let inner = node
-                .child_by_field_name("declarator")
-                .or_else(|| node.named_child(0))?;
-            c_cpp_declarator_name(inner, source)
-        }
-        _ => {
-            let mut cursor = node.walk();
-            for child in node.named_children(&mut cursor) {
-                if let Some(found) = c_cpp_declarator_name(child, source) {
-                    return Some(found);
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        match node.kind() {
+            "identifier" | "type_identifier" | "field_identifier" | "destructor_name"
+            | "operator_name" => {
+                let text = node_text(node, source).to_string();
+                return Some((text, None, (node.start_byte(), node.end_byte())));
+            }
+            "qualified_identifier" => {
+                let full = clean_signature(node_text(node, source));
+                if let Some(name_node) = node.child_by_field_name("name") {
+                    let short = node_text(name_node, source).to_string();
+                    return Some((
+                        short,
+                        Some(full),
+                        (name_node.start_byte(), name_node.end_byte()),
+                    ));
                 }
             }
-            None
+            "function_declarator"
+            | "pointer_declarator"
+            | "reference_declarator"
+            | "parenthesized_declarator"
+            | "attributed_declarator" => {
+                if let Some(inner) = node
+                    .child_by_field_name("declarator")
+                    .or_else(|| node.named_child(0))
+                {
+                    stack.push(inner);
+                }
+            }
+            _ => {
+                let mut cursor = node.walk();
+                let children: Vec<Node> = node.named_children(&mut cursor).collect();
+                for child in children.into_iter().rev() {
+                    stack.push(child);
+                }
+            }
         }
     }
+    None
 }
 
+#[allow(clippy::too_many_arguments)]
 fn visit_c_cpp(
     lang: Language,
     node: Node,
@@ -1400,7 +1478,11 @@ fn visit_c_cpp(
     out: &mut Vec<Symbol>,
     template_start_byte: Option<usize>,
     template_start_line: Option<usize>,
+    depth: usize,
 ) {
+    if depth >= MAX_AST_RECURSION_DEPTH {
+        return;
+    }
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
         handle_c_cpp_node(
@@ -1411,10 +1493,12 @@ fn visit_c_cpp(
             out,
             template_start_byte,
             template_start_line,
+            depth + 1,
         );
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_c_cpp_node(
     lang: Language,
     child: Node,
@@ -1423,7 +1507,11 @@ fn handle_c_cpp_node(
     out: &mut Vec<Symbol>,
     template_start_byte: Option<usize>,
     template_start_line: Option<usize>,
+    depth: usize,
 ) {
+    if depth >= MAX_AST_RECURSION_DEPTH {
+        return;
+    }
     let sig_start = template_start_byte.unwrap_or_else(|| child.start_byte());
     let outer_start = template_start_line.unwrap_or_else(|| child.start_position().row + 1);
 
@@ -1442,12 +1530,13 @@ fn handle_c_cpp_node(
                     out,
                     Some(child.start_byte()),
                     Some(child.start_position().row + 1),
+                    depth + 1,
                 );
             }
         }
         "linkage_specification" => {
             if let Some(body) = child.child_by_field_name("body") {
-                visit_c_cpp(lang, body, source, scope, out, None, None);
+                visit_c_cpp(lang, body, source, scope, out, None, None, depth + 1);
             }
         }
         "namespace_definition" => {
@@ -1471,7 +1560,7 @@ fn handle_c_cpp_node(
             });
             if let Some(body_node) = body {
                 scope.push(ScopeEntry::namespace(name));
-                visit_c_cpp(lang, body_node, source, scope, out, None, None);
+                visit_c_cpp(lang, body_node, source, scope, out, None, None, depth + 1);
                 scope.pop();
             }
         }
@@ -1537,7 +1626,7 @@ fn handle_c_cpp_node(
                 "struct_specifier" | "class_specifier" | "union_specifier"
             ) {
                 scope.push(ScopeEntry::type_scope(name));
-                visit_c_cpp(lang, body, source, scope, out, None, None);
+                visit_c_cpp(lang, body, source, scope, out, None, None, depth + 1);
                 scope.pop();
             }
         }
@@ -1559,6 +1648,7 @@ fn handle_c_cpp_node(
                         out,
                         template_start_byte,
                         template_start_line,
+                        depth + 1,
                     );
                 }
             }
@@ -1566,17 +1656,22 @@ fn handle_c_cpp_node(
         "type_definition" => {
             if let Some(decl) = child.child_by_field_name("declarator") {
                 if let Some((name, _, span)) = c_cpp_declarator_name(decl, source) {
-                    let body_start = child
-                        .child_by_field_name("type")
-                        .and_then(|t| t.child_by_field_name("body"))
-                        .map(|b| b.start_byte());
-                    let sig = match body_start {
-                        Some(_) => format!("typedef {} {}", name, child.child_by_field_name("type").map(|t| t.kind().trim_end_matches("_specifier")).unwrap_or("type")),
+                    let type_node = child.child_by_field_name("type");
+                    let body = type_node.and_then(|t| t.child_by_field_name("body"));
+                    let sig = match body {
+                        Some(body_node) => {
+                            let header = slice_before(source, sig_start, body_node.start_byte());
+                            if header.is_empty() {
+                                clean_signature(&format!("typedef {}", name))
+                            } else {
+                                clean_signature(&format!("{} {}", header, name))
+                            }
+                        }
                         None => slice_before(source, sig_start, child.end_byte()),
                     };
                     out.push(Symbol {
                         qualified_name: build_qualified(lang, scope, &name),
-                        name,
+                        name: name.clone(),
                         kind: SymbolKind::Type,
                         signature: sig,
                         start_line: child.start_position().row + 1,
@@ -1585,11 +1680,62 @@ fn handle_c_cpp_node(
                         depth: scope.len(),
                         name_span: Some(span),
                     });
+
+                    if let (Some(type_node), Some(body_node)) = (type_node, body) {
+                        let tag_node = type_node.child_by_field_name("name");
+                        let tag_name = tag_node
+                            .map(|n| node_text(n, source).to_string())
+                            .filter(|s| !s.is_empty());
+
+                        if let (Some(tn), Some(tag)) = (tag_node, tag_name.as_ref()) {
+                            if tag != &name
+                                && matches!(
+                                    type_node.kind(),
+                                    "struct_specifier"
+                                        | "class_specifier"
+                                        | "enum_specifier"
+                                        | "union_specifier"
+                                )
+                            {
+                                let tag_kind = match type_node.kind() {
+                                    "class_specifier" => SymbolKind::Class,
+                                    "enum_specifier" => SymbolKind::Enum,
+                                    _ => SymbolKind::Struct,
+                                };
+                                let tag_sig = slice_before(
+                                    source,
+                                    type_node.start_byte(),
+                                    body_node.start_byte(),
+                                );
+                                out.push(Symbol {
+                                    qualified_name: build_qualified(lang, scope, tag),
+                                    name: tag.clone(),
+                                    kind: tag_kind,
+                                    signature: tag_sig,
+                                    start_line: type_node.start_position().row + 1,
+                                    outer_start_line: outer_start,
+                                    end_line: node_end_line(type_node),
+                                    depth: scope.len(),
+                                    name_span: Some((tn.start_byte(), tn.end_byte())),
+                                });
+                            }
+                        }
+
+                        if matches!(
+                            type_node.kind(),
+                            "struct_specifier" | "class_specifier" | "union_specifier"
+                        ) {
+                            let scope_name = tag_name.unwrap_or(name);
+                            scope.push(ScopeEntry::type_scope(scope_name));
+                            visit_c_cpp(lang, body_node, source, scope, out, None, None, depth + 1);
+                            scope.pop();
+                        }
+                    }
                 }
             }
         }
         "preproc_ifdef" | "preproc_if" | "preproc_else" | "preproc_elif" | "ERROR" => {
-            visit_c_cpp(lang, child, source, scope, out, None, None);
+            visit_c_cpp(lang, child, source, scope, out, None, None, depth + 1);
         }
         _ => {}
     }
@@ -2270,5 +2416,207 @@ void Engine::stop() {}
             assert!(warn.contains("line "), "{name}: {warn}");
             assert!(warn.contains("col "), "{name}: {warn}");
         }
+    }
+
+    #[test]
+    fn deep_nesting_does_not_overflow_stack() {
+        // Deeply nested Rust modules + deeply nested reference/generic types in impl.
+        let mut rs_mods = String::new();
+        for i in 0..400 {
+            rs_mods.push_str(&format!("mod m{i} {{ "));
+        }
+        rs_mods.push_str("pub fn leaf() {}");
+        for _ in 0..400 {
+            rs_mods.push_str(" }");
+        }
+        let rs_parsed = ParsedFile::parse(Language::Rust, &rs_mods);
+        assert!(rs_parsed.symbols.iter().any(|s| s.name == "m0"));
+        assert!(rs_parsed.symbols.len() <= MAX_AST_RECURSION_DEPTH);
+
+        let rs_refs = format!("impl {}Target {{ fn f(&self) {{}} }}", "&".repeat(400));
+        let rs_refs_parsed = ParsedFile::parse(Language::Rust, &rs_refs);
+        assert!(rs_refs_parsed
+            .symbols
+            .iter()
+            .any(|s| s.kind == SymbolKind::Impl && s.name == "Target"));
+
+        // Deeply nested Python classes (and malformed nested ERROR nodes).
+        let mut py_classes = String::new();
+        for i in 0..200 {
+            for _ in 0..i {
+                py_classes.push_str("  ");
+            }
+            py_classes.push_str(&format!("class C{i}:\n"));
+        }
+        for _ in 0..200 {
+            py_classes.push_str("  ");
+        }
+        py_classes.push_str("def leaf(self): pass\n");
+        let py_parsed = ParsedFile::parse(Language::Python, &py_classes);
+        assert!(py_parsed.symbols.iter().any(|s| s.name == "C0"));
+        assert!(py_parsed.symbols.len() <= MAX_AST_RECURSION_DEPTH);
+
+        // Deeply nested TypeScript namespaces (exercises visit_jsts <-> handle_jsts_decl recursion).
+        let mut ts_ns = String::new();
+        for i in 0..300 {
+            ts_ns.push_str(&format!("export namespace n{i} {{ "));
+        }
+        ts_ns.push_str("export function leaf(): void {}");
+        for _ in 0..300 {
+            ts_ns.push_str(" }");
+        }
+        let ts_parsed = ParsedFile::parse(Language::TypeScript, &ts_ns);
+        assert!(ts_parsed.symbols.iter().any(|s| s.name == "n0"));
+        assert!(ts_parsed.symbols.len() >= 10 && ts_parsed.symbols.len() <= MAX_AST_RECURSION_DEPTH);
+
+        // Deeply nested Go pointer receiver type.
+        let go_ptrs = format!("package p\nfunc (s {}Srv) Run() {{}}\n", "*".repeat(400));
+        let go_parsed = ParsedFile::parse(Language::Go, &go_ptrs);
+        assert!(go_parsed
+            .symbols
+            .iter()
+            .any(|s| s.qualified_name == "Srv.Run" && s.kind == SymbolKind::Method));
+
+        // Deeply nested C++ namespaces + deeply nested pointer declarator.
+        let mut cpp_ns = String::new();
+        for i in 0..400 {
+            cpp_ns.push_str(&format!("namespace ns{i} {{ "));
+        }
+        cpp_ns.push_str("void leaf() {}");
+        for _ in 0..400 {
+            cpp_ns.push_str(" }");
+        }
+        let cpp_parsed = ParsedFile::parse(Language::Cpp, &cpp_ns);
+        assert!(cpp_parsed.symbols.iter().any(|s| s.name == "ns0"));
+        assert!(cpp_parsed.symbols.len() <= MAX_AST_RECURSION_DEPTH);
+
+        let c_ptrs = format!("int {}deep_fn(void) {{ return 0; }}\n", "*".repeat(400));
+        let c_parsed = ParsedFile::parse(Language::C, &c_ptrs);
+        assert!(c_parsed
+            .symbols
+            .iter()
+            .any(|s| s.name == "deep_fn" && s.kind == SymbolKind::Function));
+    }
+
+    #[test]
+    fn typescript_export_declare_ambient_symbols() {
+        let src = r#"
+export declare function greet(name: string): void;
+export declare class Service {
+    start(): void;
+}
+export declare const VERSION: string;
+export declare interface Options {
+    debug: boolean;
+}
+export declare namespace Helpers {
+    function format(v: number): string;
+}
+export declare type ID = string;
+export declare enum Mode {
+    Fast,
+    Slow,
+}
+"#;
+        let parsed = ParsedFile::parse(Language::TypeScript, src);
+        let items: Vec<(&str, SymbolKind)> = parsed
+            .symbols
+            .iter()
+            .map(|s| (s.qualified_name.as_str(), s.kind))
+            .collect();
+        assert_eq!(
+            items,
+            vec![
+                ("greet", SymbolKind::Function),
+                ("Service", SymbolKind::Class),
+                ("Service.start", SymbolKind::Method),
+                ("VERSION", SymbolKind::Variable),
+                ("Options", SymbolKind::Interface),
+                ("Helpers", SymbolKind::Namespace),
+                ("Helpers.format", SymbolKind::Function),
+                ("ID", SymbolKind::Type),
+                ("Mode", SymbolKind::Enum),
+            ]
+        );
+        assert_eq!(
+            parsed.symbols[0].signature,
+            "export declare function greet(name: string): void"
+        );
+        assert_eq!(parsed.symbols[1].signature, "export declare class Service");
+        assert_eq!(
+            parsed.symbols[3].signature,
+            "export declare const VERSION: string"
+        );
+        assert_eq!(
+            parsed.symbols[5].signature,
+            "export declare namespace Helpers"
+        );
+    }
+
+    #[test]
+    fn c_cpp_typedef_struct_enum_union_signatures_tags_and_methods() {
+        let c_src = r#"
+typedef struct Point {
+    int x;
+    int y;
+} Point;
+
+typedef struct NodeTag {
+    int value;
+} Node;
+
+typedef enum ColorTag {
+    RED,
+    BLUE,
+} Color;
+
+typedef union {
+    int i;
+    float f;
+} Value;
+"#;
+        let c_parsed = ParsedFile::parse(Language::C, c_src);
+        let c_summary: Vec<(&str, SymbolKind, &str)> = c_parsed
+            .symbols
+            .iter()
+            .map(|s| (s.qualified_name.as_str(), s.kind, s.signature.as_str()))
+            .collect();
+        assert_eq!(
+            c_summary,
+            vec![
+                ("Point", SymbolKind::Type, "typedef struct Point Point"),
+                ("Node", SymbolKind::Type, "typedef struct NodeTag Node"),
+                ("NodeTag", SymbolKind::Struct, "struct NodeTag"),
+                ("Color", SymbolKind::Type, "typedef enum ColorTag Color"),
+                ("ColorTag", SymbolKind::Enum, "enum ColorTag"),
+                ("Value", SymbolKind::Type, "typedef union Value"),
+            ]
+        );
+
+        let cpp_src = r#"
+typedef struct {
+    void method() {}
+} Alias;
+
+typedef struct ImplTag {
+    void run() {}
+} Handle;
+"#;
+        let cpp_parsed = ParsedFile::parse(Language::Cpp, cpp_src);
+        let cpp_summary: Vec<(&str, SymbolKind, usize, &str)> = cpp_parsed
+            .symbols
+            .iter()
+            .map(|s| (s.qualified_name.as_str(), s.kind, s.depth, s.signature.as_str()))
+            .collect();
+        assert_eq!(
+            cpp_summary,
+            vec![
+                ("Alias", SymbolKind::Type, 0, "typedef struct Alias"),
+                ("Alias::method", SymbolKind::Method, 1, "void method()"),
+                ("Handle", SymbolKind::Type, 0, "typedef struct ImplTag Handle"),
+                ("ImplTag", SymbolKind::Struct, 0, "struct ImplTag"),
+                ("ImplTag::run", SymbolKind::Method, 1, "void run()"),
+            ]
+        );
     }
 }
