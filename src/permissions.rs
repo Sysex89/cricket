@@ -122,10 +122,65 @@ impl PermissionRule {
         let Some(pattern) = &self.pattern else {
             return true;
         };
+        if tool_name == "git_add" {
+            return match git_add_targets(args, codebase_root) {
+                GitAddTargets::All => glob_match(pattern, "-A", false),
+                GitAddTargets::Paths(paths) => {
+                    paths.iter().all(|target| glob_match(pattern, target, false))
+                }
+                GitAddTargets::Invalid => false,
+            };
+        }
         let Some(target) = primary_target(tool_name, args, codebase_root) else {
             return false;
         };
         glob_match(pattern, &target, is_command_tool(tool_name))
+    }
+
+    fn matches_target(&self, tool_name: &str, target: &str) -> bool {
+        if self.tool != "*" && self.tool != tool_name {
+            return false;
+        }
+        let Some(pattern) = &self.pattern else {
+            return true;
+        };
+        glob_match(pattern, target, is_command_tool(tool_name))
+    }
+
+    fn denies_git_add_target(&self, target: &str, codebase_root: &Path) -> bool {
+        if self.tool != "*" && self.tool != "git_add" {
+            return false;
+        }
+        let Some(pattern) = &self.pattern else {
+            return true;
+        };
+        if is_broad_git_add_target(target) {
+            return true;
+        }
+        if glob_match(pattern, target, false) {
+            return true;
+        }
+        let trimmed = target.trim_end_matches('/');
+        if !trimmed.is_empty() {
+            let dir_prefix = format!("{}/", trimmed);
+            if pattern.starts_with(&dir_prefix) {
+                return true;
+            }
+            if pattern.starts_with("**/") {
+                let candidate = if Path::new(trimmed).is_absolute() {
+                    PathBuf::from(trimmed)
+                } else {
+                    codebase_root.join(trimmed)
+                };
+                if std::fs::metadata(&candidate)
+                    .map(|m| m.is_dir())
+                    .unwrap_or(false)
+                {
+                    return true;
+                }
+            }
+        }
+        false
     }
 }
 
@@ -324,7 +379,60 @@ impl PermissionPolicy {
                 (Decision::Ask, Decision::Ask) => Decision::Ask,
             };
         }
+        if tool_name == "git_add" {
+            return self.evaluate_git_add(args, codebase_root);
+        }
         self.evaluate_single(tool_name, args, codebase_root)
+    }
+
+    fn evaluate_git_add(
+        &self,
+        args: &HashMap<String, Value>,
+        codebase_root: &Path,
+    ) -> Decision {
+        let targets = match git_add_targets(args, codebase_root) {
+            GitAddTargets::All => vec!["-A".to_string()],
+            GitAddTargets::Paths(paths) => paths,
+            GitAddTargets::Invalid => {
+                for rule in &self.deny {
+                    if (rule.tool == "*" || rule.tool == "git_add") && rule.pattern.is_none() {
+                        return Decision::Deny(rule.raw.clone());
+                    }
+                }
+                if self.session_allow_all {
+                    return Decision::Allow;
+                }
+                for rule in &self.allow {
+                    if (rule.tool == "*" || rule.tool == "git_add") && rule.pattern.is_none() {
+                        return Decision::Allow;
+                    }
+                }
+                return Decision::Ask;
+            }
+        };
+
+        for target in &targets {
+            for rule in &self.deny {
+                if rule.denies_git_add_target(target, codebase_root) {
+                    return Decision::Deny(rule.raw.clone());
+                }
+            }
+        }
+
+        if self.session_allow_all {
+            return Decision::Allow;
+        }
+
+        let all_allowed = targets.iter().all(|target| {
+            self.allow
+                .iter()
+                .any(|rule| rule.matches_target("git_add", target))
+        });
+        if all_allowed {
+            Decision::Allow
+        } else {
+            Decision::Ask
+        }
     }
 
     fn evaluate_single(
@@ -449,13 +557,17 @@ pub fn primary_target(
             };
             Some(normalize_target_path(raw, codebase_root))
         }
-        "git_add" => {
-            if args.get("all").and_then(|v| v.as_bool()).unwrap_or(false) {
-                Some("-A".to_string())
-            } else {
-                args.get("files")?.as_str().map(str::to_string)
+        "git_add" => match git_add_targets(args, codebase_root) {
+            GitAddTargets::All => Some("-A".to_string()),
+            GitAddTargets::Paths(mut paths) => {
+                if paths.len() == 1 {
+                    paths.pop()
+                } else {
+                    Some(paths.join(" "))
+                }
             }
-        }
+            GitAddTargets::Invalid => None,
+        },
         "git_commit" => args.get("message")?.as_str().map(str::to_string),
         "mcp_call" => args
             .get("tool")?
@@ -585,12 +697,71 @@ fn lexical_normalize(path: &Path) -> PathBuf {
     }
 }
 
+enum GitAddTargets {
+    All,
+    Paths(Vec<String>),
+    Invalid,
+}
+
+fn is_broad_git_add_target(target: &str) -> bool {
+    target == "."
+        || target == "-A"
+        || target == "*"
+        || target == "**"
+        || target.starts_with(':')
+}
+
+fn git_add_targets(args: &HashMap<String, Value>, codebase_root: &Path) -> GitAddTargets {
+    if args.get("all").and_then(|v| v.as_bool()).unwrap_or(false) {
+        return GitAddTargets::All;
+    }
+    let Some(files) = args.get("files").and_then(|v| v.as_str()) else {
+        return GitAddTargets::Invalid;
+    };
+    let Ok(words) = crate::tools::git_tools::parse_git_words(files) else {
+        return GitAddTargets::Invalid;
+    };
+    if words.is_empty() {
+        return GitAddTargets::Invalid;
+    }
+    let base_dir = match args
+        .get("cwd")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+    {
+        Some(dir) => {
+            let p = Path::new(dir);
+            if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                codebase_root.join(p)
+            }
+        }
+        None => codebase_root.to_path_buf(),
+    };
+    let normalized = words
+        .into_iter()
+        .map(|w| {
+            if w.starts_with(':') {
+                w
+            } else {
+                normalize_target_path_from(&w, &base_dir, codebase_root)
+            }
+        })
+        .collect();
+    GitAddTargets::Paths(normalized)
+}
+
 fn normalize_target_path(raw: &str, codebase_root: &Path) -> String {
+    normalize_target_path_from(raw, codebase_root, codebase_root)
+}
+
+fn normalize_target_path_from(raw: &str, base_dir: &Path, codebase_root: &Path) -> String {
     let raw_path = Path::new(raw);
     let joined = if raw_path.is_absolute() {
         raw_path.to_path_buf()
     } else {
-        codebase_root.join(raw_path)
+        base_dir.join(raw_path)
     };
     let canon_root = canonical_or_normalized(codebase_root);
     let resolved = canonical_or_normalized(&joined);
@@ -624,7 +795,11 @@ fn tokenize_glob(pattern: &str, cross_slash: bool) -> Vec<GlobToken> {
                 if cross_slash {
                     tokens.push(GlobToken::DoubleStar);
                 } else if is_double {
-                    if chars.peek() == Some(&'/') {
+                    let at_segment_boundary = matches!(
+                        tokens.last(),
+                        None | Some(GlobToken::Literal('/')) | Some(GlobToken::DoubleStarSlash)
+                    );
+                    if at_segment_boundary && chars.peek() == Some(&'/') {
                         chars.next();
                         tokens.push(GlobToken::DoubleStarSlash);
                     } else {
@@ -872,6 +1047,143 @@ mod tests {
         let pathological_target = "a".repeat(200);
         assert!(!glob_match(pathological_pattern, &pathological_target, true));
         assert!(!glob_match(pathological_pattern, &pathological_target, false));
+    }
+
+    #[test]
+    fn double_star_slash_only_matches_zero_chars_at_segment_boundary() {
+        // Not at start or after `/`: `**/` must still require a literal `/`.
+        assert!(glob_match("src**/main.rs", "src/main.rs", false));
+        assert!(glob_match("src**/main.rs", "src/a/main.rs", false));
+        assert!(glob_match("src**/main.rs", "srcfoo/main.rs", false));
+        assert!(glob_match("src**/main.rs", "srcfoo/bar/main.rs", false));
+        assert!(!glob_match("src**/main.rs", "srcmain.rs", false));
+
+        // At pattern start or after `/`: `**/` still matches zero or more segments.
+        assert!(glob_match("**/main.rs", "main.rs", false));
+        assert!(glob_match("**/main.rs", "a/b/main.rs", false));
+        assert!(glob_match("a/**/main.rs", "a/main.rs", false));
+        assert!(glob_match("a/**/main.rs", "a/b/c/main.rs", false));
+        assert!(!glob_match("a/**/main.rs", "amain.rs", false));
+        assert!(glob_match("**/**/main.rs", "main.rs", false));
+    }
+
+    #[test]
+    fn git_add_normalizes_paths_evaluates_all_targets_and_blocks_broad_deny_bypass() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::create_dir_all(root.join("secrets")).unwrap();
+
+        // Multi-target allow & normalization semantics (no deny rules yet).
+        let mut allow_src = PermissionPolicy::default();
+        allow_src.add_allow_rule("git_add(src/**)").unwrap();
+
+        assert_eq!(
+            allow_src.evaluate("git_add", &args_map(&[("files", json!("./src/main.rs"))]), &root),
+            Decision::Allow
+        );
+        assert_eq!(
+            allow_src.evaluate(
+                "git_add",
+                &args_map(&[("files", json!("src/a.rs 'src/b file.rs'"))]),
+                &root,
+            ),
+            Decision::Allow
+        );
+        assert_eq!(
+            allow_src.evaluate(
+                "git_add",
+                &args_map(&[("files", json!("src/a.rs README.md"))]),
+                &root,
+            ),
+            Decision::Ask
+        );
+        assert_eq!(
+            allow_src.evaluate(
+                "git_add",
+                &args_map(&[("files", json!("src/../README.md"))]),
+                &root,
+            ),
+            Decision::Ask
+        );
+        // Adding a second allow rule covering *.md allows the combined call.
+        allow_src.add_allow_rule("git_add(*.md)").unwrap();
+        assert_eq!(
+            allow_src.evaluate(
+                "git_add",
+                &args_map(&[("files", json!("src/a.rs README.md"))]),
+                &root,
+            ),
+            Decision::Allow
+        );
+
+        // Path-scoped deny rule catches normalized, absolute, quoted, multi-file,
+        // cwd-relative, directory, and broad (`all=true`, `.`, `./`, `:/`) bypasses.
+        let mut policy = PermissionPolicy::default();
+        policy.add_allow_rule("git_add(**)").unwrap();
+        policy.add_allow_rule("git_add(-A)").unwrap();
+        policy.add_deny_rule("git_add(.env)").unwrap();
+        policy.add_deny_rule("git_add(secrets/**)").unwrap();
+
+        let abs_env = root.join(".env").to_string_lossy().into_owned();
+        for denied_args in [
+            args_map(&[("files", json!(".env"))]),
+            args_map(&[("files", json!("./.env"))]),
+            args_map(&[("files", json!("src/../.env"))]),
+            args_map(&[("files", json!(abs_env))]),
+            args_map(&[("files", json!("src/a.rs ./.env"))]),
+            args_map(&[("files", json!("'src/a.rs' 'secrets/api key.txt'"))]),
+            args_map(&[("files", json!("token.txt")), ("cwd", json!("secrets"))]),
+            args_map(&[("files", json!("secrets"))]),
+            args_map(&[("all", json!(true))]),
+            args_map(&[("files", json!("."))]),
+            args_map(&[("files", json!("./"))]),
+            args_map(&[("files", json!("src/.."))]),
+            args_map(&[("files", json!("src/a.rs ."))]),
+            args_map(&[("files", json!(":/"))]),
+        ] {
+            assert!(
+                matches!(policy.evaluate("git_add", &denied_args, &root), Decision::Deny(_)),
+                "expected Deny for git_add args: {denied_args:?}"
+            );
+        }
+
+        // Safe file outside denied paths remains allowed.
+        assert_eq!(
+            policy.evaluate("git_add", &args_map(&[("files", json!("src/lib.rs"))]), &root),
+            Decision::Allow
+        );
+
+        // Without any `git_add` deny rules, `git_add(-A)` and `git_add(*)` allow rules still work,
+        // even when unrelated tool deny rules exist.
+        let mut all_ok = PermissionPolicy::default();
+        all_ok.add_allow_rule("git_add(-A)").unwrap();
+        all_ok.add_deny_rule("bash(rm -rf*)").unwrap();
+        assert_eq!(
+            all_ok.evaluate("git_add", &args_map(&[("all", json!(true))]), &root),
+            Decision::Allow
+        );
+
+        let mut star_ok = PermissionPolicy::default();
+        star_ok.add_allow_rule("git_add(*)").unwrap();
+        assert_eq!(
+            star_ok.evaluate("git_add", &args_map(&[("all", json!(true))]), &root),
+            Decision::Allow
+        );
+        assert_eq!(
+            star_ok.evaluate("git_add", &args_map(&[("files", json!("."))]), &root),
+            Decision::Allow
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            symlink(root.join("secrets/real.key"), root.join("src/sneaky")).unwrap();
+            assert_eq!(
+                policy.evaluate("git_add", &args_map(&[("files", json!("src/sneaky"))]), &root),
+                Decision::Deny("git_add(secrets/**)".into())
+            );
+        }
     }
 
     #[test]

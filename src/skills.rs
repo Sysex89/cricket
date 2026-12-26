@@ -321,8 +321,72 @@ fn validate_skill_paths(skills_dir: &Path, dir: &Path, path: &Path) -> Result<()
     Ok(())
 }
 
+#[cfg(unix)]
+const O_NOFOLLOW_FLAG: Option<i32> = {
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "arm",
+            target_arch = "aarch64",
+            target_arch = "powerpc",
+            target_arch = "powerpc64"
+        )
+    ))]
+    {
+        Some(0o100_000)
+    }
+    #[cfg(all(
+        target_os = "linux",
+        not(any(
+            target_arch = "arm",
+            target_arch = "aarch64",
+            target_arch = "powerpc",
+            target_arch = "powerpc64"
+        ))
+    ))]
+    {
+        Some(0o400_000)
+    }
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        Some(0x0100)
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    )))]
+    {
+        None
+    }
+};
+
 fn read_skill_file(path: &Path) -> Result<String> {
-    let file = std::fs::File::open(path)?;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        if let Some(flag) = O_NOFOLLOW_FLAG {
+            opts.custom_flags(flag);
+        }
+    }
+    let file = opts.open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        bail!("Skill file is not a regular file: {}", path.display());
+    }
     let mut buf = Vec::new();
     file.take(MAX_SKILL_FILE_BYTES).read_to_end(&mut buf)?;
     Ok(String::from_utf8_lossy(&buf).into_owned())
@@ -669,5 +733,37 @@ mod tests {
         let err = tool.execute(bad).await.unwrap_err().to_string();
         assert!(err.contains("Unknown skill 'unknown'"), "got: {err}");
         assert!(err.contains("rust"), "got: {err}");
+    }
+
+    #[test]
+    fn read_skill_file_rejects_symlinks_non_regular_files_and_bounds_size() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let regular = dir.path().join("SKILL.md");
+        std::fs::write(&regular, "hello skill").unwrap();
+        assert_eq!(read_skill_file(&regular).unwrap(), "hello skill");
+
+        // Directory is rejected via opened descriptor metadata check.
+        let subdir = dir.path().join("subdir");
+        std::fs::create_dir_all(&subdir).unwrap();
+        assert!(read_skill_file(&subdir).is_err());
+
+        // Oversized file is bounded to MAX_SKILL_FILE_BYTES.
+        let big = dir.path().join("BIG.md");
+        let oversized = vec![b'a'; (MAX_SKILL_FILE_BYTES as usize) + 128];
+        std::fs::write(&big, &oversized).unwrap();
+        let read_back = read_skill_file(&big).unwrap();
+        assert_eq!(read_back.len(), MAX_SKILL_FILE_BYTES as usize);
+
+        // Calling read_skill_file directly on a symlink fails atomically via O_NOFOLLOW.
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("LINK.md");
+            symlink(&regular, &link).unwrap();
+            assert!(
+                read_skill_file(&link).is_err(),
+                "read_skill_file must refuse to open symlinks via O_NOFOLLOW"
+            );
+        }
     }
 }

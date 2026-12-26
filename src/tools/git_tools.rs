@@ -126,7 +126,7 @@ impl Tool for GitTool {
 /// Single and double quotes group text; backslashes follow shell word parsing
 /// rules. This intentionally supports only word parsing, not
 /// shell expansion, redirection, substitutions, or operators.
-fn parse_git_words(command: &str) -> Result<Vec<String>> {
+pub(crate) fn parse_git_words(command: &str) -> Result<Vec<String>> {
     #[derive(Clone, Copy, PartialEq)]
     enum Quote { None, Single, Double }
 
@@ -179,6 +179,77 @@ fn parse_git_words(command: &str) -> Result<Vec<String>> {
     }
     if started { words.push(word); }
     Ok(words)
+}
+
+/// Return whether `arg` (ignoring any `=value` suffix) is a Git long-option
+/// prefix abbreviation of `canonical` (starting with `"--"`) that is at least
+/// `min_prefix` long (also starting with `"--"`).
+fn matches_long_opt_prefix(arg: &str, canonical: &str, min_prefix: &str) -> bool {
+    let opt_name = arg.split_once('=').map_or(arg, |(name, _)| name);
+    opt_name.len() >= min_prefix.len()
+        && opt_name.starts_with(min_prefix)
+        && canonical.starts_with(opt_name)
+}
+
+/// Classification of a single-dash short-option cluster for `git grep`
+/// (e.g. `-iO`, `-if/etc/passwd`, `-iefoo`, `-im 5`).
+enum GrepShortCluster<'a> {
+    /// Contains `-O` (`--open-files-in-pager`) before any value-taking option.
+    Pager,
+    /// Contains `-f` with an inline filename (empty means the next arg is the filename).
+    File(&'a str),
+    /// Contains `-e` with an inline pattern (empty means the next arg is the pattern).
+    Regexp(&'a str),
+    /// Contains another value-taking short option (`m`, `A`, `B`, `C`).
+    OtherValue { takes_next_arg: bool },
+    /// Pure boolean / numeric-context cluster.
+    FlagsOnly,
+}
+
+/// Walk a single-dash short-option cluster for `git grep`, accounting for
+/// boolean flags, `-NUM` context digits, and value-taking short options
+/// (`O`, `f`, `e`, `m`, `A`, `B`, `C`).
+fn parse_git_grep_short_cluster(arg: &str) -> Option<GrepShortCluster<'_>> {
+    let rest = arg.strip_prefix('-')?;
+    if rest.is_empty() || rest.starts_with('-') {
+        return None;
+    }
+    for (idx, ch) in rest.char_indices() {
+        let tail = &rest[idx + ch.len_utf8()..];
+        match ch {
+            'O' => return Some(GrepShortCluster::Pager),
+            'f' => return Some(GrepShortCluster::File(tail)),
+            'e' => return Some(GrepShortCluster::Regexp(tail)),
+            'm' | 'A' | 'B' | 'C' => {
+                return Some(GrepShortCluster::OtherValue {
+                    takes_next_arg: tail.is_empty(),
+                });
+            }
+            'v' | 'i' | 'w' | 'a' | 'I' | 'r' | 'E' | 'G' | 'F' | 'P' | 'n' | 'h' | 'H' | 'l'
+            | 'L' | 'z' | 'o' | 'c' | 'p' | 'W' | 'q' | '0'..='9' => continue,
+            _ => return Some(GrepShortCluster::FlagsOnly),
+        }
+    }
+    Some(GrepShortCluster::FlagsOnly)
+}
+
+/// Value-taking long options accepted by `git grep` (excluding `--file` and
+/// `--regexp`, which are handled explicitly), paired with their minimum
+/// unambiguous prefix.
+const GIT_GREP_OTHER_VALUE_LONG_OPTS: &[(&str, &str)] = &[
+    ("--max-count", "--max-c"),
+    ("--max-depth", "--max-d"),
+    ("--after-context", "--af"),
+    ("--before-context", "--be"),
+    ("--context", "--con"),
+    ("--threads", "--th"),
+    ("--parent-basename", "--pa"),
+];
+
+fn matches_git_grep_other_value_long_opt(arg: &str) -> bool {
+    GIT_GREP_OTHER_VALUE_LONG_OPTS
+        .iter()
+        .any(|&(canonical, min_prefix)| matches_long_opt_prefix(arg, canonical, min_prefix))
 }
 
 /// Return whether a single-dash short option cluster (e.g. `-x`, `-ix`, `-qu`)
@@ -238,10 +309,18 @@ fn is_inside_git_worktree(dir: &Path) -> bool {
 }
 
 /// Validate a single path-like argument for `git diff` / `git grep` without
-/// knowing `cwd` (catches `/dev/null`, relative `..` escapes, and secret names).
+/// knowing `cwd` (catches `/dev/null`, Git pathspec magic, relative `..`
+/// escapes, and secret names).
 fn validate_static_path_arg(subcommand: &str, arg: &str, reject_dev_null: bool) -> Result<()> {
     if reject_dev_null && (arg == "/dev/null" || arg.eq_ignore_ascii_case("NUL")) {
         anyhow::bail!("{} is disabled for git {}", arg, subcommand);
+    }
+    if arg.starts_with(':') {
+        anyhow::bail!(
+            "Git pathspec magic '{}' is disabled for git {}",
+            arg,
+            subcommand
+        );
     }
     let path = Path::new(arg);
     if relative_escapes_base(path) {
@@ -304,19 +383,27 @@ fn validate_dangerous_git_flags(args: &[String]) -> Result<()> {
     let pre_sep = &args[1..options_end];
 
     for arg in pre_sep {
-        if arg == "--upload-pack" || arg.starts_with("--upload-pack=") {
+        if matches_long_opt_prefix(arg, "--upload-pack", "--upl")
+            || (subcommand == "clone" && matches_long_opt_prefix(arg, "--upload-pack", "--u"))
+        {
             anyhow::bail!("--upload-pack is disabled for Git commands");
         }
-        if arg == "--receive-pack" || arg.starts_with("--receive-pack=") {
+        if matches_long_opt_prefix(arg, "--receive-pack", "--rece") {
             anyhow::bail!("--receive-pack is disabled for Git commands");
         }
-        if arg == "--exec" || arg.starts_with("--exec=") {
+        if matches_long_opt_prefix(arg, "--exec", "--exe")
+            || (subcommand == "push" && matches_long_opt_prefix(arg, "--exec", "--e"))
+            || (subcommand == "rebase" && matches_long_opt_prefix(arg, "--exec", "--ex"))
+        {
             anyhow::bail!("--exec is disabled for Git commands");
         }
 
         if subcommand == "clone" {
-            if arg == "--config" || arg.starts_with("--config=") {
+            if matches_long_opt_prefix(arg, "--config", "--co") {
                 anyhow::bail!("--config is disabled for git clone");
+            }
+            if matches_long_opt_prefix(arg, "--template", "--te") {
+                anyhow::bail!("--template is disabled for git clone");
             }
             if short_option_cluster_has(arg, &['q', 'v', 'n', 'l', 's', '4', '6'], &['u']) {
                 anyhow::bail!("-u (--upload-pack) is disabled for git clone");
@@ -347,24 +434,6 @@ fn validate_dangerous_git_flags(args: &[String]) -> Result<()> {
 /// Extract the path arguments from `git grep` (`-f`/`--file` targets plus any
 /// non-pattern pathspecs before or after `--`).
 fn collect_git_grep_paths(args: &[String]) -> Vec<&str> {
-    const VALUE_FLAGS: &[&str] = &[
-        "-e",
-        "--regexp",
-        "-f",
-        "--file",
-        "-m",
-        "--max-count",
-        "-A",
-        "-B",
-        "-C",
-        "--after-context",
-        "--before-context",
-        "--context",
-        "--threads",
-        "--max-depth",
-        "--parent-basename",
-    ];
-
     let options_end = args.iter().position(|a| a == "--").unwrap_or(args.len());
     let pre_sep = &args[1..options_end];
     let mut paths = Vec::new();
@@ -374,41 +443,57 @@ fn collect_git_grep_paths(args: &[String]) -> Vec<&str> {
 
     while i < pre_sep.len() {
         let arg = pre_sep[i].as_str();
-        if arg == "-f" || arg == "--file" {
+        if matches_long_opt_prefix(arg, "--file", "--fi") {
             has_explicit_pattern = true;
-            if let Some(file_arg) = pre_sep.get(i + 1) {
+            if let Some((_, file_arg)) = arg.split_once('=') {
+                paths.push(file_arg);
+                i += 1;
+            } else if let Some(file_arg) = pre_sep.get(i + 1) {
                 paths.push(file_arg.as_str());
                 i += 2;
-                continue;
+            } else {
+                i += 1;
             }
-            i += 1;
             continue;
         }
-        if let Some(file_arg) = arg.strip_prefix("--file=") {
+        if matches_long_opt_prefix(arg, "--regexp", "--reg") {
             has_explicit_pattern = true;
-            paths.push(file_arg);
-            i += 1;
+            i += if arg.contains('=') { 1 } else { 2 };
             continue;
         }
-        if arg.starts_with("-f") && arg.len() > 2 && !arg.starts_with("--") {
-            has_explicit_pattern = true;
-            paths.push(&arg[2..]);
-            i += 1;
+        if matches_git_grep_other_value_long_opt(arg) {
+            i += if arg.contains('=') { 1 } else { 2 };
             continue;
         }
-        if arg == "-e" || arg == "--regexp" {
-            has_explicit_pattern = true;
-            i += 2;
-            continue;
-        }
-        if arg.starts_with("--regexp=") || (arg.starts_with("-e") && arg.len() > 2 && !arg.starts_with("--")) {
-            has_explicit_pattern = true;
-            i += 1;
-            continue;
-        }
-        if VALUE_FLAGS.contains(&arg) {
-            i += 2;
-            continue;
+        if let Some(cluster) = parse_git_grep_short_cluster(arg) {
+            match cluster {
+                GrepShortCluster::File(tail) => {
+                    has_explicit_pattern = true;
+                    if !tail.is_empty() {
+                        paths.push(tail);
+                        i += 1;
+                    } else if let Some(file_arg) = pre_sep.get(i + 1) {
+                        paths.push(file_arg.as_str());
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                    continue;
+                }
+                GrepShortCluster::Regexp(tail) => {
+                    has_explicit_pattern = true;
+                    i += if tail.is_empty() { 2 } else { 1 };
+                    continue;
+                }
+                GrepShortCluster::OtherValue { takes_next_arg } => {
+                    i += if takes_next_arg { 2 } else { 1 };
+                    continue;
+                }
+                GrepShortCluster::Pager | GrepShortCluster::FlagsOnly => {
+                    i += 1;
+                    continue;
+                }
+            }
         }
         if arg.starts_with('-') {
             i += 1;
@@ -435,7 +520,7 @@ fn collect_git_grep_paths(args: &[String]) -> Vec<&str> {
 /// diff and text conversion programs, write arbitrary files via `--output`,
 /// diff/grep paths outside the repository via `--no-index` / `--untracked`,
 /// or execute arbitrary commands via `--upload-pack`, `--receive-pack`,
-/// `--exec`/`-x`, `clone -c/-u`, or `bisect run`.
+/// `--exec`/`-x`, `clone -c/-u/--template`, or `bisect run`.
 fn harden_read_only_args(args: &[String]) -> Result<Vec<String>> {
     let Some(subcommand) = args.first().map(String::as_str) else {
         return Ok(Vec::new());
@@ -445,19 +530,44 @@ fn harden_read_only_args(args: &[String]) -> Result<Vec<String>> {
     let options_end = args.iter().position(|arg| arg == "--").unwrap_or(args.len());
 
     if subcommand == "grep" {
-        for arg in &args[1..options_end] {
-            if matches!(
-                arg.as_str(),
-                "--no-index" | "--untracked" | "--no-exclude-standard" | "--textconv"
-            ) {
+        let pre_sep = &args[1..options_end];
+        let mut i = 0;
+        while i < pre_sep.len() {
+            let arg = pre_sep[i].as_str();
+            if matches_long_opt_prefix(arg, "--no-index", "--no-ind")
+                || matches_long_opt_prefix(arg, "--untracked", "--u")
+                || matches_long_opt_prefix(arg, "--no-exclude-standard", "--no-exc")
+                || matches_long_opt_prefix(arg, "--textconv", "--textc")
+            {
                 anyhow::bail!("{} is disabled for git grep", arg);
             }
-            if arg == "--open-files-in-pager"
-                || arg.starts_with("--open-files-in-pager=")
-                || (arg.starts_with("-O") && !arg.starts_with("--"))
-            {
+            if matches_long_opt_prefix(arg, "--open-files-in-pager", "--op") {
                 anyhow::bail!("Pager execution options are disabled for git grep");
             }
+            if matches_long_opt_prefix(arg, "--file", "--fi")
+                || matches_long_opt_prefix(arg, "--regexp", "--reg")
+                || matches_git_grep_other_value_long_opt(arg)
+            {
+                i += if arg.contains('=') { 1 } else { 2 };
+                continue;
+            }
+            if let Some(cluster) = parse_git_grep_short_cluster(arg) {
+                match cluster {
+                    GrepShortCluster::Pager => {
+                        anyhow::bail!("Pager execution options are disabled for git grep");
+                    }
+                    GrepShortCluster::File(tail) | GrepShortCluster::Regexp(tail) => {
+                        i += if tail.is_empty() { 2 } else { 1 };
+                        continue;
+                    }
+                    GrepShortCluster::OtherValue { takes_next_arg } => {
+                        i += if takes_next_arg { 2 } else { 1 };
+                        continue;
+                    }
+                    GrepShortCluster::FlagsOnly => {}
+                }
+            }
+            i += 1;
         }
         for path_arg in collect_git_grep_paths(args) {
             validate_static_path_arg("grep", path_arg, false)?;
@@ -474,13 +584,15 @@ fn harden_read_only_args(args: &[String]) -> Result<Vec<String>> {
     }
 
     for arg in &args[1..options_end] {
-        if matches!(arg.as_str(), "--ext-diff" | "--textconv") {
+        if matches_long_opt_prefix(arg, "--ext-diff", "--ext")
+            || matches_long_opt_prefix(arg, "--textconv", "--textc")
+        {
             anyhow::bail!("External diff and textconv options are disabled for read-only Git commands");
         }
-        if arg == "--output" || arg.starts_with("--output=") {
+        if matches_long_opt_prefix(arg, "--output", "--out") {
             anyhow::bail!("--output is disabled for read-only Git commands");
         }
-        if arg == "--no-index" {
+        if matches_long_opt_prefix(arg, "--no-index", "--no-ind") {
             anyhow::bail!("--no-index is disabled for read-only Git commands");
         }
     }
@@ -1445,6 +1557,176 @@ mod tests {
         assert!(harden_read_only_args(&["bisect".into(), "good".into(), "run".into()]).is_ok());
         assert!(harden_read_only_args(&["clone".into(), "--".into(), "--config=foo".into()]).is_ok());
         assert!(harden_read_only_args(&["rebase".into(), "main".into()]).is_ok());
+    }
+
+    #[test]
+    fn blocks_git_long_option_abbreviations_and_clone_template() {
+        let blocked_cases: &[&[&str]] = &[
+            &["fetch", "--upload-p=id"],
+            &["fetch", "--upl=id"],
+            &["pull", "--upload-p", "id"],
+            &["clone", "--u=id", "repo"],
+            &["clone", "--upload-p=id", "repo"],
+            &["push", "--receive-p=id"],
+            &["push", "--rece=id"],
+            &["push", "--ex=id"],
+            &["push", "--e=id"],
+            &["rebase", "--ex=id"],
+            &["rebase", "--exe", "id"],
+            &["clone", "--conf=core.fsmonitor=id", "repo"],
+            &["clone", "--co=core.fsmonitor=id", "repo"],
+            &["clone", "--template", "/tmp/evil", "repo"],
+            &["clone", "--template=/tmp/evil", "repo"],
+            &["clone", "--temp=/tmp/evil", "repo"],
+            &["clone", "--templ", "/tmp/evil", "repo"],
+            &["clone", "--te=/tmp/evil", "repo"],
+            &["grep", "--no-ind", "foo"],
+            &["grep", "--untr", "foo"],
+            &["grep", "--u", "foo"],
+            &["grep", "--no-exclude-s", "foo"],
+            &["grep", "--no-exc", "foo"],
+            &["grep", "--textc", "foo"],
+            &["grep", "--open-files-in-p=sh", "foo"],
+            &["grep", "--op=sh", "foo"],
+            &["grep", "--fi=.env"],
+            &["grep", "--fi", ".env"],
+            &["grep", "--fil=../outside"],
+            &["grep", "--reg=foo", ".env"],
+            &["grep", "--reg", "foo", "../outside"],
+            &["diff", "--ext-d"],
+            &["diff", "--ext"],
+            &["diff", "--textc"],
+            &["diff", "--out=/tmp/pwn"],
+            &["diff", "--out", "/tmp/pwn"],
+            &["diff", "--no-ind"],
+            &["log", "--out=/tmp/pwn"],
+            &["show", "--ext-d"],
+            &["show", "--textc"],
+        ];
+
+        for case in blocked_cases {
+            let owned: Vec<String> = case.iter().map(|s| (*s).to_string()).collect();
+            assert!(
+                harden_read_only_args(&owned).is_err(),
+                "expected abbreviated git flag to be blocked: {case:?}"
+            );
+        }
+
+        // Legitimate flags sharing prefixes must remain allowed.
+        let allowed_cases: &[&[&str]] = &[
+            &["diff", "--output-indicator-new=+"],
+            &["diff", "--text"],
+            &["diff", "--exit-code"],
+            &["diff", "--no-indent-heuristic"],
+            &["grep", "--text", "foo"],
+            &["grep", "--only-matching", "foo"],
+            &["grep", "--fixed-strings", "foo"],
+            &["grep", "--files-with-matches", "foo"],
+            &["grep", "--no-extended-regexp", "foo"],
+            &["clone", "--checkout", "repo"],
+            &["clone", "--tags", "repo"],
+            &["clone", "--", "--template=/tmp/t"],
+            &["fetch", "--unshallow"],
+            &["fetch", "--update-shallow"],
+            &["push", "--recurse-submodules=check"],
+            &["rebase", "--edit-todo"],
+            &["rebase", "--empty=drop"],
+            &["clean", "--exclude=foo"],
+            &["clean", "--ex=foo"],
+        ];
+
+        for case in allowed_cases {
+            let owned: Vec<String> = case.iter().map(|s| (*s).to_string()).collect();
+            assert!(
+                harden_read_only_args(&owned).is_ok(),
+                "expected legitimate git flag to remain allowed: {case:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn git_grep_short_option_clustering_blocks_pager_and_checks_paths() {
+        let blocked_cases: &[&[&str]] = &[
+            &["grep", "-iO", "sh", "foo"],
+            &["grep", "-nOcat", "foo"],
+            &["grep", "-2Oecho", "foo"],
+            &["grep", "-e", "foo", "-iO", "sh"],
+            &["grep", "-if", ".env"],
+            &["grep", "-if.env"],
+            &["grep", "-if", "../outside"],
+            &["grep", "-if../outside"],
+            &["grep", "-iefoo", ".env"],
+            &["grep", "-ie", "foo", ".env"],
+            &["grep", "-iefoo", "../outside"],
+            &["grep", "-im", "5", "-e", "foo", ".env"],
+            &["grep", "-im5", "foo", ".env"],
+        ];
+
+        for case in blocked_cases {
+            let owned: Vec<String> = case.iter().map(|s| (*s).to_string()).collect();
+            assert!(
+                harden_read_only_args(&owned).is_err(),
+                "expected clustered git grep args to be blocked: {case:?}"
+            );
+        }
+
+        // Verify `collect_git_grep_paths` extracts clustered `-f` absolute paths too (checked by cwd validator).
+        let abs_f: Vec<String> = ["grep", "-if", "/etc/passwd"].map(str::to_string).to_vec();
+        assert_eq!(collect_git_grep_paths(&abs_f), vec!["/etc/passwd"]);
+        let inline_f: Vec<String> = ["grep", "-if/etc/passwd"].map(str::to_string).to_vec();
+        assert_eq!(collect_git_grep_paths(&inline_f), vec!["/etc/passwd"]);
+
+        // Benign clustered short options and patterns containing `-O` remain allowed.
+        for ok_case in [
+            &["grep", "-i", "foo"][..],
+            &["grep", "-in", "foo", "src/lib.rs"][..],
+            &["grep", "-ie", "foo", "src/lib.rs"][..],
+            &["grep", "-eO", "src/lib.rs"][..],
+            &["grep", "-e", "-O", "src/lib.rs"][..],
+        ] {
+            let owned: Vec<String> = ok_case.iter().map(|s| (*s).to_string()).collect();
+            assert!(
+                harden_read_only_args(&owned).is_ok(),
+                "expected benign git grep args to be allowed: {ok_case:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn blocks_git_pathspec_magic_in_diff_and_grep() {
+        let blocked_cases: &[&[&str]] = &[
+            &["diff", ":(literal).env"],
+            &["diff", ":(icase).ENV"],
+            &["diff", ":(glob).e?v"],
+            &["diff", ":(top)../outside"],
+            &["diff", "HEAD", "--", ":(literal).env"],
+            &["diff", "--", ":/.env"],
+            &["diff", "--", ":!src"],
+            &["diff", "--", ":^src"],
+            &["diff", ":0:.env"],
+            &["grep", "foo", ":(literal).env"],
+            &["grep", "foo", ":(icase).ENV"],
+            &["grep", "foo", ":(glob).e?v"],
+            &["grep", "foo", "--", ":(top).env"],
+            &["grep", "-e", "foo", ":!src"],
+            &["grep", "-e", "foo", ":^src"],
+            &["grep", "-e", "foo", ":/.env"],
+        ];
+
+        for case in blocked_cases {
+            let owned: Vec<String> = case.iter().map(|s| (*s).to_string()).collect();
+            assert!(
+                harden_read_only_args(&owned).is_err(),
+                "expected git pathspec magic to be blocked: {case:?}"
+            );
+        }
+
+        // Searching for a pattern starting with `:` (not a pathspec) remains allowed.
+        assert!(harden_read_only_args(&["grep".into(), ":foo".into()]).is_ok());
+        assert!(
+            harden_read_only_args(&["grep".into(), "-e".into(), ":foo".into(), "src/a.rs".into()])
+                .is_ok()
+        );
     }
 
     #[tokio::test]
