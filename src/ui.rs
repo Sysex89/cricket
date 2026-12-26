@@ -400,21 +400,7 @@ impl<W: Write, R: BufRead> PlainFrontend<W, R> {
         preview: Option<&str>,
         session_choices: bool,
     ) -> ApprovalDecision {
-        let _ = writeln!(out, "\n⚠  {header}");
-        let _ = writeln!(out, "   {tool_name}({args_summary})");
-        if let Some(body) = preview {
-            let _ = writeln!(out);
-            for line in body.lines() {
-                let _ = writeln!(out, "   {line}");
-            }
-            let _ = writeln!(out);
-        }
-        if session_choices {
-            let _ = write!(out, "   Proceed? [y/N/a(ll session)/e(dits session)] ");
-        } else {
-            let _ = write!(out, "   Proceed? [y/N] ");
-        }
-        let _ = out.flush();
+        write_approval_prompt(out, header, tool_name, args_summary, preview, session_choices);
 
         let mut line = String::new();
         if input.read_line(&mut line).is_err() {
@@ -430,6 +416,187 @@ impl<W: Write, R: BufRead> PlainFrontend<W, R> {
             self.handle_event(event);
         }
     }
+}
+
+/// Outcome of polling a file descriptor for readability until cancelled.
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StdinWait {
+    Ready,
+    Cancelled,
+}
+
+/// Outcome of reading a line from stdin with cancellation support.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ReadLineOutcome {
+    Line(String),
+    Eof,
+    Cancelled,
+}
+
+/// Poll `fd` in short (50 ms) intervals until readable/EOF or `is_cancelled()`
+/// returns `true`.
+#[cfg(unix)]
+pub(crate) fn wait_fd_readable_until_cancelled(
+    fd: std::os::fd::RawFd,
+    mut is_cancelled: impl FnMut() -> bool,
+) -> io::Result<StdinWait> {
+    #[repr(C)]
+    struct PollFd {
+        fd: std::ffi::c_int,
+        events: std::ffi::c_short,
+        revents: std::ffi::c_short,
+    }
+
+    #[cfg(target_os = "linux")]
+    type Nfds = std::ffi::c_ulong;
+    #[cfg(not(target_os = "linux"))]
+    type Nfds = std::ffi::c_uint;
+
+    extern "C" {
+        fn poll(fds: *mut PollFd, nfds: Nfds, timeout: std::ffi::c_int) -> std::ffi::c_int;
+    }
+
+    const POLLIN: std::ffi::c_short = 0x0001;
+    const POLLERR: std::ffi::c_short = 0x0008;
+    const POLLHUP: std::ffi::c_short = 0x0010;
+    const POLLNVAL: std::ffi::c_short = 0x0020;
+    const POLL_TIMEOUT_MS: std::ffi::c_int = 50;
+
+    loop {
+        if is_cancelled() {
+            return Ok(StdinWait::Cancelled);
+        }
+        let mut pfd = PollFd {
+            fd,
+            events: POLLIN,
+            revents: 0,
+        };
+        // Safety: valid single-element PollFd pointer with nfds = 1.
+        let rc = unsafe { poll(&mut pfd, 1, POLL_TIMEOUT_MS) };
+        if rc > 0 {
+            if (pfd.revents & POLLNVAL) != 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "input file descriptor is invalid",
+                ));
+            }
+            if (pfd.revents & (POLLIN | POLLHUP | POLLERR)) != 0 {
+                return Ok(StdinWait::Ready);
+            }
+        } else if rc < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+    }
+}
+
+/// Read one line from `reader` backed by Unix `fd`, polling `fd` first so the
+/// call exits promptly when `is_cancelled()` becomes `true`.
+#[cfg(unix)]
+pub(crate) fn read_fd_line_cancellable<R: BufRead>(
+    fd: std::os::fd::RawFd,
+    reader: &mut R,
+    mut is_cancelled: impl FnMut() -> bool,
+) -> io::Result<ReadLineOutcome> {
+    match wait_fd_readable_until_cancelled(fd, &mut is_cancelled)? {
+        StdinWait::Cancelled => Ok(ReadLineOutcome::Cancelled),
+        StdinWait::Ready => {
+            if is_cancelled() {
+                return Ok(ReadLineOutcome::Cancelled);
+            }
+            let mut line = String::new();
+            let n = reader.read_line(&mut line)?;
+            if n == 0 {
+                Ok(ReadLineOutcome::Eof)
+            } else {
+                Ok(ReadLineOutcome::Line(line))
+            }
+        }
+    }
+}
+
+/// Blocking stdin line read that checks `is_cancelled()` via `poll(2)` on Unix
+/// before calling `read_line()`, avoiding orphaned blocking stdin threads.
+pub(crate) fn read_stdin_line_blocking_cancellable(
+    is_cancelled: impl FnMut() -> bool,
+) -> io::Result<ReadLineOutcome> {
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        let stdin = io::stdin();
+        let fd = stdin.as_raw_fd();
+        let mut locked = stdin.lock();
+        read_fd_line_cancellable(fd, &mut locked, is_cancelled)
+    }
+    #[cfg(not(unix))]
+    {
+        let mut is_cancelled = is_cancelled;
+        if is_cancelled() {
+            return Ok(ReadLineOutcome::Cancelled);
+        }
+        let mut line = String::new();
+        let n = io::stdin().read_line(&mut line)?;
+        if n == 0 {
+            Ok(ReadLineOutcome::Eof)
+        } else {
+            Ok(ReadLineOutcome::Line(line))
+        }
+    }
+}
+
+async fn run_cancellable_blocking_read<F, B>(
+    ctrl_c: F,
+    blocking_read: B,
+) -> io::Result<ReadLineOutcome>
+where
+    F: std::future::Future<Output = io::Result<()>>,
+    B: FnOnce(std::sync::Arc<std::sync::atomic::AtomicBool>) -> io::Result<ReadLineOutcome>
+        + Send
+        + 'static,
+{
+    let cancel_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag_reader = cancel_flag.clone();
+    let mut read_handle = tokio::task::spawn_blocking(move || blocking_read(flag_reader));
+
+    let ctrl_c_wait = async {
+        if ctrl_c.await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    };
+
+    tokio::select! {
+        biased;
+        () = ctrl_c_wait => {
+            cancel_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_millis(250),
+                &mut read_handle,
+            )
+            .await;
+            Ok(ReadLineOutcome::Cancelled)
+        }
+        res = &mut read_handle => match res {
+            Ok(io_res) => io_res,
+            Err(e) => Err(io::Error::other(format!("stdin reader panicked: {e}"))),
+        },
+    }
+}
+
+/// Read a line from stdin asynchronously, cancelling cleanly when `ctrl_c`
+/// resolves so Tokio's installed `SIGINT` handler never leaves synchronous
+/// prompts uninterruptible or racing with `rustyline`.
+pub(crate) async fn read_stdin_line_cancellable<F>(ctrl_c: F) -> io::Result<ReadLineOutcome>
+where
+    F: std::future::Future<Output = io::Result<()>>,
+{
+    run_cancellable_blocking_read(ctrl_c, |flag| {
+        read_stdin_line_blocking_cancellable(|| flag.load(std::sync::atomic::Ordering::SeqCst))
+    })
+    .await
 }
 
 impl PlainFrontend<io::Stdout, io::BufReader<io::Stdin>> {
@@ -450,23 +617,27 @@ impl PlainFrontend<io::Stdout, io::BufReader<io::Stdin>> {
                         session_choices,
                         response_tx,
                     } => {
+                        if response_tx.is_closed() {
+                            continue;
+                        }
                         let shown = if use_color {
                             colored_preview.or(preview)
                         } else {
                             preview
                         };
-                        let decision = tokio::task::spawn_blocking(move || {
-                            prompt_approval_stdio_blocking(
+                        let _ = tokio::task::spawn_blocking(move || {
+                            if let Some(decision) = prompt_approval_stdio_cancellable(
                                 &header,
                                 &tool_name,
                                 &args_summary,
                                 shown.as_deref(),
                                 session_choices,
-                            )
+                                || response_tx.is_closed(),
+                            ) {
+                                let _ = response_tx.send(decision);
+                            }
                         })
-                        .await
-                        .unwrap_or(ApprovalDecision::Deny);
-                        let _ = response_tx.send(decision);
+                        .await;
                     }
                     other => {
                         handle_non_approval_event_stdout(other);
@@ -489,6 +660,9 @@ impl PlainFrontend<io::Stdout, io::BufReader<io::Stdin>> {
                 session_choices,
                 response_tx,
             } => {
+                if response_tx.is_closed() {
+                    return;
+                }
                 let use_color =
                     io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none();
                 let shown = if use_color {
@@ -496,14 +670,16 @@ impl PlainFrontend<io::Stdout, io::BufReader<io::Stdin>> {
                 } else {
                     preview
                 };
-                let decision = prompt_approval_stdio_blocking(
+                if let Some(decision) = prompt_approval_stdio_cancellable(
                     &header,
                     &tool_name,
                     &args_summary,
                     shown.as_deref(),
                     session_choices,
-                );
-                let _ = response_tx.send(decision);
+                    || response_tx.is_closed(),
+                ) {
+                    let _ = response_tx.send(decision);
+                }
             }
             other => handle_non_approval_event_stdout(other),
         }
@@ -517,6 +693,7 @@ impl PlainFrontend<io::Stdout, io::BufReader<io::Stdin>> {
         preview: Option<String>,
         colored_preview: Option<String>,
         session_choices: bool,
+        cancel: crate::llm::CancelToken,
     ) -> ApprovalDecision {
         let use_color = io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none();
         let shown = if use_color {
@@ -525,13 +702,15 @@ impl PlainFrontend<io::Stdout, io::BufReader<io::Stdin>> {
             preview
         };
         tokio::task::spawn_blocking(move || {
-            prompt_approval_stdio_blocking(
+            prompt_approval_stdio_cancellable(
                 &header,
                 &tool_name,
                 &args_summary,
                 shown.as_deref(),
                 session_choices,
+                || cancel.is_cancelled(),
             )
+            .unwrap_or(ApprovalDecision::Deny)
         })
         .await
         .unwrap_or(ApprovalDecision::Deny)
@@ -545,25 +724,60 @@ fn handle_non_approval_event_stdout(event: AgentEvent) {
     frontend.handle_event(event);
 }
 
-fn prompt_approval_stdio_blocking(
+fn write_approval_prompt(
+    out: &mut impl Write,
     header: &str,
     tool_name: &str,
     args_summary: &str,
     preview: Option<&str>,
     session_choices: bool,
-) -> ApprovalDecision {
+) {
+    let _ = writeln!(out, "\n⚠  {header}");
+    let _ = writeln!(out, "   {tool_name}({args_summary})");
+    if let Some(body) = preview {
+        let _ = writeln!(out);
+        for line in body.lines() {
+            let _ = writeln!(out, "   {line}");
+        }
+        let _ = writeln!(out);
+    }
+    if session_choices {
+        let _ = write!(out, "   Proceed? [y/N/a(ll session)/e(dits session)] ");
+    } else {
+        let _ = write!(out, "   Proceed? [y/N] ");
+    }
+    let _ = out.flush();
+}
+
+fn prompt_approval_stdio_cancellable(
+    header: &str,
+    tool_name: &str,
+    args_summary: &str,
+    preview: Option<&str>,
+    session_choices: bool,
+    mut is_cancelled: impl FnMut() -> bool,
+) -> Option<ApprovalDecision> {
+    if is_cancelled() {
+        return None;
+    }
     let mut out = io::stdout();
-    let stdin = io::stdin();
-    let mut locked = stdin.lock();
-    PlainFrontend::prompt_approval_io(
+    write_approval_prompt(
         &mut out,
-        &mut locked,
         header,
         tool_name,
         args_summary,
         preview,
         session_choices,
-    )
+    );
+    match read_stdin_line_blocking_cancellable(&mut is_cancelled) {
+        Ok(ReadLineOutcome::Cancelled) => {
+            let _ = writeln!(out);
+            let _ = out.flush();
+            None
+        }
+        Ok(ReadLineOutcome::Eof) | Err(_) => Some(ApprovalDecision::Deny),
+        Ok(ReadLineOutcome::Line(line)) => Some(parse_plain_approval_line(&line, session_choices)),
+    }
 }
 
 #[cfg(test)]
@@ -671,5 +885,114 @@ mod tests {
             AgentEvent::TextDelta { text } => assert_eq!(text, "hello"),
             other => panic!("expected TextDelta, got {other:?}"),
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unix_poll_fd_line_reader_cancels_cleanly_and_reads_data_or_eof() {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::net::UnixStream;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        // 1. Cancellation when response_rx drops (simulated via oneshot::Sender::is_closed)
+        //    must exit the blocking poll loop promptly without reading from the open socket.
+        let (read_sock, _write_sock) = UnixStream::pair().unwrap();
+        let (resp_tx, resp_rx) = oneshot::channel::<ApprovalDecision>();
+        let started = std::time::Instant::now();
+        let reader_exited = Arc::new(AtomicBool::new(false));
+        let exited_clone = reader_exited.clone();
+
+        let task = tokio::task::spawn_blocking(move || {
+            let fd = read_sock.as_raw_fd();
+            let mut br = io::BufReader::new(read_sock);
+            let res = read_fd_line_cancellable(fd, &mut br, || resp_tx.is_closed()).unwrap();
+            exited_clone.store(true, Ordering::SeqCst);
+            res
+        });
+
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        drop(resp_rx);
+        let outcome = tokio::time::timeout(std::time::Duration::from_secs(1), task)
+            .await
+            .expect("poll loop did not exit after response_rx drop")
+            .unwrap();
+        assert_eq!(outcome, ReadLineOutcome::Cancelled);
+        assert!(reader_exited.load(Ordering::SeqCst));
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+
+        // 2. Data arriving on the fd is read immediately.
+        let (read_sock, mut write_sock) = UnixStream::pair().unwrap();
+        write_sock.write_all(b"yes\n").unwrap();
+        let fd = read_sock.as_raw_fd();
+        let mut br = io::BufReader::new(read_sock);
+        let outcome = read_fd_line_cancellable(fd, &mut br, || false).unwrap();
+        assert_eq!(outcome, ReadLineOutcome::Line("yes\n".to_string()));
+
+        // 3. Peer closed -> immediate Eof.
+        let (read_sock, write_sock) = UnixStream::pair().unwrap();
+        drop(write_sock);
+        let fd = read_sock.as_raw_fd();
+        let mut br = io::BufReader::new(read_sock);
+        let outcome = read_fd_line_cancellable(fd, &mut br, || false).unwrap();
+        assert_eq!(outcome, ReadLineOutcome::Eof);
+
+        // 4. Async run_cancellable_blocking_read exits the blocking thread cleanly on Ctrl-C.
+        let (read_sock, _write_sock) = UnixStream::pair().unwrap();
+        let (sig_tx, sig_rx) = oneshot::channel::<()>();
+        let thread_finished = Arc::new(AtomicBool::new(false));
+        let tf_clone = thread_finished.clone();
+
+        let read_fut = run_cancellable_blocking_read(
+            async move {
+                let _ = sig_rx.await;
+                Ok(())
+            },
+            move |flag| {
+                let fd = read_sock.as_raw_fd();
+                let mut br = io::BufReader::new(read_sock);
+                let out = read_fd_line_cancellable(fd, &mut br, || flag.load(Ordering::SeqCst));
+                tf_clone.store(true, Ordering::SeqCst);
+                out
+            },
+        );
+
+        let canceller = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            let _ = sig_tx.send(());
+        });
+
+        let res = read_fut.await.unwrap();
+        canceller.await.unwrap();
+        assert_eq!(res, ReadLineOutcome::Cancelled);
+        assert!(
+            thread_finished.load(Ordering::SeqCst),
+            "blocking stdin reader thread must finish before returning"
+        );
+    }
+
+    #[tokio::test]
+    async fn spawn_stdio_skips_already_cancelled_approval_prompt() {
+        let (tx, rx) = event_channel();
+        let (resp_tx, resp_rx) = oneshot::channel();
+        drop(resp_rx);
+
+        tx.send(AgentEvent::ApprovalRequested {
+            header: "Approve?".into(),
+            tool_name: "bash".into(),
+            args_summary: "command=\"ls\"".into(),
+            preview: None,
+            colored_preview: None,
+            session_choices: true,
+            response_tx: resp_tx,
+        })
+        .unwrap();
+        drop(tx);
+
+        let handle = PlainFrontend::spawn_stdio(rx);
+        tokio::time::timeout(std::time::Duration::from_secs(1), handle)
+            .await
+            .expect("spawn_stdio should finish immediately for closed response_tx")
+            .unwrap();
     }
 }

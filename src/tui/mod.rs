@@ -535,14 +535,15 @@ pub async fn run_tui(
                             let res = if id == agent_ref.session_id() {
                                 agent_ref.rename_current_session(title.as_deref())
                             } else {
-                                session::rename_session(&id, title.as_deref())
+                                session::rename_session(&id, title.as_deref()).map(|t| (t, true))
                             };
                             match res {
-                                Ok(saved_title) => {
-                                    let msg = match saved_title {
-                                        Some(t) => format!("Renamed session {id} to '{t}'."),
-                                        None => format!("Cleared title for session {id}."),
-                                    };
+                                Ok((saved_title, persisted)) => {
+                                    let msg = crate::format_session_rename_message(
+                                        &id,
+                                        saved_title.as_deref(),
+                                        persisted,
+                                    );
                                     if from_picker {
                                         let prev_filter = app
                                             .picker_modal
@@ -560,7 +561,14 @@ pub async fn run_tui(
                                             }
                                         }
                                     } else {
-                                        app.push_notice(NoticeKind::Info, msg);
+                                        app.push_notice(
+                                            if persisted {
+                                                NoticeKind::Info
+                                            } else {
+                                                NoticeKind::Warning
+                                            },
+                                            msg,
+                                        );
                                     }
                                 }
                                 Err(e) => {
@@ -724,6 +732,8 @@ pub async fn run_tui(
                         other => app.apply_agent_event(other),
                     }
                 }
+                // No background turn is active anymore; clear any stale approval modal.
+                app.approval_modal = None;
                 match outcome {
                     Some(Ok(BgTaskOutcome::TurnFinished { agent, result, was_plan })) => {
                         let turn_succeeded = result.is_ok();
@@ -1049,17 +1059,28 @@ async fn handle_tui_slash_command(
                 {
                     agent.rename_current_session(title.as_deref())
                 } else {
-                    session::rename_session(&target, title.as_deref())
+                    session::rename_session(&target, title.as_deref()).map(|t| (t, true))
                 };
                 match res {
-                    Ok(Some(t)) => app.push_notice(
-                        NoticeKind::Info,
-                        format!("Renamed session '{}' to '{t}'.", target),
-                    ),
-                    Ok(None) => app.push_notice(
-                        NoticeKind::Info,
-                        format!("Cleared title for session '{}'.", target),
-                    ),
+                    Ok((saved_title, persisted)) => {
+                        let label = if target.eq_ignore_ascii_case("current") {
+                            agent.session_id()
+                        } else {
+                            target.as_str()
+                        };
+                        app.push_notice(
+                            if persisted {
+                                NoticeKind::Info
+                            } else {
+                                NoticeKind::Warning
+                            },
+                            crate::format_session_rename_message(
+                                label,
+                                saved_title.as_deref(),
+                                persisted,
+                            ),
+                        );
+                    }
                     Err(e) => app.push_notice(
                         NoticeKind::Error,
                         format!("Could not rename session '{}': {e:#}", target),
@@ -1691,6 +1712,7 @@ mod tests {
 
         // [y] approve once + scrolling
         let mut app = sample_app();
+        app.busy = true;
         let (tx, mut rx) = oneshot::channel();
         app.apply_agent_event(AgentEvent::ApprovalRequested {
             header: "Approve edit?".into(),
@@ -2289,6 +2311,7 @@ mod tests {
                 prof.term_program,
                 prof.konsole_version,
                 prof.tmux,
+                prof.sty,
                 None,
                 None,
             );
@@ -2544,5 +2567,157 @@ mod tests {
         )
         .unwrap();
         assert_eq!(restored.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn wide_unicode_cursor_and_horizontal_scroll_work_in_composer_and_modals() {
+        let mut app = sample_app();
+        let backend = TestBackend::new(40, 20);
+        let mut terminal = Terminal::new(backend).unwrap();
+
+        // 1. Composer with CJK + emoji wide characters: "你好🚀" = 3 chars, 6 display cols.
+        //    Inner x starts at 1, so cursor_x must be 1 + 6 = 7 (not 1 + 3 = 4).
+        app.composer.set_text("你好🚀");
+        terminal.draw(|frame| render::draw(frame, &mut app)).unwrap();
+        let pos = terminal.get_cursor_position().unwrap();
+        assert_eq!(pos.x, 7, "wide unicode cursor_x should be 7, got {pos:?}");
+
+        // 2. Composer with long line exceeding inner width (38 cols) scrolls horizontally
+        //    so the tail is visible and cursor stays on the right edge (38).
+        let long = format!("{}TAIL_VISIBLE", "x".repeat(60));
+        app.composer.set_text(long);
+        terminal.draw(|frame| render::draw(frame, &mut app)).unwrap();
+        let pos = terminal.get_cursor_position().unwrap();
+        assert_eq!(pos.x, 38, "long composer line cursor should sit at right edge");
+        let rendered = render_to_string(&mut app, 40, 20);
+        assert!(
+            rendered.contains("TAIL_VISIBLE"),
+            "composer should scroll horizontally to show tail:\n{rendered}"
+        );
+
+        // 3. ApprovalModal feedback_input: wide unicode cursor + long-line scroll.
+        app.composer.clear();
+        let (tx, _rx) = oneshot::channel();
+        app.approval_modal = Some(crate::tui::app::ApprovalModal {
+            header: "Approve?".into(),
+            tool_name: "bash".into(),
+            args_summary: "cmd".into(),
+            preview_lines: vec!["$ echo hi".into()],
+            scroll: 0,
+            session_choices: false,
+            feedback_mode: true,
+            feedback_input: "ab".into(),
+            response_tx: Some(tx),
+        });
+        terminal.draw(|frame| render::draw(frame, &mut app)).unwrap();
+        let ascii_pos = terminal.get_cursor_position().unwrap();
+        // Replace "ab" (2 cols) with "你好" (2 chars, 4 cols): cursor must shift +2 cols.
+        app.approval_modal.as_mut().unwrap().feedback_input = "你好".into();
+        terminal.draw(|frame| render::draw(frame, &mut app)).unwrap();
+        let cjk_pos = terminal.get_cursor_position().unwrap();
+        assert_eq!(
+            cjk_pos.x,
+            ascii_pos.x + 2,
+            "approval feedback CJK cursor should advance by 2 cols over 2 ASCII chars"
+        );
+        app.approval_modal.as_mut().unwrap().feedback_input =
+            format!("{}FB_TAIL", "f".repeat(60));
+        let fb_rendered = render_to_string(&mut app, 40, 20);
+        assert!(
+            fb_rendered.contains("FB_TAIL"),
+            "approval feedback input should scroll horizontally:\n{fb_rendered}"
+        );
+        app.approval_modal = None;
+
+        // 4. PickerModal filter: wide unicode cursor + long-line scroll.
+        app.open_model_picker(CatalogProvider::Mistral, "mistral-small-latest", &[]);
+        app.picker_modal.as_mut().unwrap().filter = "ab".into();
+        terminal.draw(|frame| render::draw(frame, &mut app)).unwrap();
+        let filt_ascii = terminal.get_cursor_position().unwrap();
+        app.picker_modal.as_mut().unwrap().filter = "你好".into();
+        terminal.draw(|frame| render::draw(frame, &mut app)).unwrap();
+        let filt_cjk = terminal.get_cursor_position().unwrap();
+        assert_eq!(
+            filt_cjk.x,
+            filt_ascii.x + 2,
+            "picker filter CJK cursor should advance by 2 cols over 2 ASCII chars"
+        );
+        app.picker_modal.as_mut().unwrap().filter = format!("{}FILT_END", "z".repeat(60));
+        let filt_rendered = render_to_string(&mut app, 40, 20);
+        assert!(
+            filt_rendered.contains("FILT_END"),
+            "picker filter should scroll horizontally:\n{filt_rendered}"
+        );
+
+        // 5. PickerModal rename_mode: wide unicode cursor + long-line scroll.
+        app.picker_modal.as_mut().unwrap().rename_mode =
+            Some(crate::tui::app::SessionRenameState {
+                session_id: "sess-1234567890".into(),
+                input: "ab".into(),
+            });
+        terminal.draw(|frame| render::draw(frame, &mut app)).unwrap();
+        let ren_ascii = terminal.get_cursor_position().unwrap();
+        app.picker_modal
+            .as_mut()
+            .unwrap()
+            .rename_mode
+            .as_mut()
+            .unwrap()
+            .input = "你好".into();
+        terminal.draw(|frame| render::draw(frame, &mut app)).unwrap();
+        let ren_cjk = terminal.get_cursor_position().unwrap();
+        assert_eq!(
+            ren_cjk.x,
+            ren_ascii.x + 2,
+            "picker rename CJK cursor should advance by 2 cols over 2 ASCII chars"
+        );
+        app.picker_modal
+            .as_mut()
+            .unwrap()
+            .rename_mode
+            .as_mut()
+            .unwrap()
+            .input = format!("{}REN_END", "r".repeat(60));
+        let ren_rendered = render_to_string(&mut app, 40, 20);
+        assert!(
+            ren_rendered.contains("REN_END"),
+            "picker rename input should scroll horizontally:\n{ren_rendered}"
+        );
+    }
+
+    #[test]
+    fn slash_and_file_popups_keep_selected_item_visible_on_short_terminals() {
+        // Terminal height 10: footer (2) + composer (3) => composer_area.y = 5,
+        // so popup height clamps to 5 (only 3 visible rows, less than max_visible=8).
+        let mut app = sample_app();
+        app.handle_key(key(KeyCode::Char('/')));
+        let popup = app.slash_popup.as_ref().expect("slash popup should open");
+        assert!(popup.matches.len() > 6, "need > 6 slash commands for test");
+        let target_cmd = popup.matches[5].name;
+        for _ in 0..5 {
+            app.handle_key(key(KeyCode::Down));
+        }
+        assert_eq!(app.slash_popup.as_ref().unwrap().selected, 5);
+        let slash_frame = render_to_string(&mut app, 80, 10);
+        assert!(
+            slash_frame.contains(target_cmd),
+            "selected slash command '{target_cmd}' was clipped on 80x10 terminal:\n{slash_frame}"
+        );
+
+        // Same check for `@` file popup on a short terminal.
+        let mut app = sample_app();
+        let files: Vec<String> = (0..10).map(|i| format!("src/file_{i:02}.rs")).collect();
+        app.set_workspace_files_for_test(files);
+        app.handle_key(key(KeyCode::Char('@')));
+        assert!(app.file_popup.is_some());
+        for _ in 0..6 {
+            app.handle_key(key(KeyCode::Down));
+        }
+        let target_file = app.file_popup.as_ref().unwrap().matches[6].clone();
+        let file_frame = render_to_string(&mut app, 80, 10);
+        assert!(
+            file_frame.contains(&target_file),
+            "selected file '{target_file}' was clipped on 80x10 terminal:\n{file_frame}"
+        );
     }
 }

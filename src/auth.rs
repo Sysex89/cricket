@@ -1237,8 +1237,10 @@ pub fn read_masked_secret(prompt: &str) -> Result<String> {
     }
 }
 
-/// Read a non-secret interactive line from TTY stdin (used for menus/base URLs).
-pub(crate) fn prompt_tty_line(prompt: &str) -> Result<String> {
+/// Read a non-secret interactive line from TTY stdin (used for menus/base URLs),
+/// cancelling cleanly on Ctrl-C even after `tokio::signal::ctrl_c()` has been
+/// installed.
+pub(crate) async fn prompt_tty_line(prompt: &str) -> Result<String> {
     if !io::stdin().is_terminal() {
         anyhow::bail!(
             "Interactive prompt requires a TTY terminal. Pass a provider explicitly or configure via environment variables."
@@ -1246,18 +1248,21 @@ pub(crate) fn prompt_tty_line(prompt: &str) -> Result<String> {
     }
     print!("{prompt}");
     io::stdout().flush()?;
-    let mut line = String::new();
-    let n = io::stdin()
-        .read_line(&mut line)
-        .context("Failed to read input")?;
-    if n == 0 {
-        anyhow::bail!("Input closed (EOF)");
+    match crate::ui::read_stdin_line_cancellable(tokio::signal::ctrl_c())
+        .await
+        .context("Failed to read input")?
+    {
+        crate::ui::ReadLineOutcome::Line(line) => Ok(line.trim().to_string()),
+        crate::ui::ReadLineOutcome::Eof => anyhow::bail!("Input closed (EOF)"),
+        crate::ui::ReadLineOutcome::Cancelled => {
+            println!();
+            anyhow::bail!("Cancelled (^C)")
+        }
     }
-    Ok(line.trim().to_string())
 }
 
-fn prompt_yes_no_tty(prompt: &str) -> Result<bool> {
-    let answer = prompt_tty_line(&format!("{prompt} [y/N] "))?;
+async fn prompt_yes_no_tty(prompt: &str) -> Result<bool> {
+    let answer = prompt_tty_line(&format!("{prompt} [y/N] ")).await?;
     Ok(matches!(answer.to_ascii_lowercase().as_str(), "y" | "yes"))
 }
 
@@ -1392,7 +1397,8 @@ pub async fn run_masked_key_login(
             "jev" => {
                 let entered = prompt_tty_line(
                     "TypeSafe Jev API URL (optional, press Enter to skip / use TYPESAFE_API_URL): ",
-                )?;
+                )
+                .await?;
                 if entered.is_empty() {
                     None
                 } else {
@@ -1402,7 +1408,8 @@ pub async fn run_masked_key_login(
             _ => {
                 let entered = prompt_tty_line(&format!(
                     "Base API URL for '{provider_key}' (e.g. https://api.example.com/v1): "
-                ))?;
+                ))
+                .await?;
                 if entered.is_empty() {
                     None
                 } else {
@@ -1442,7 +1449,7 @@ pub async fn run_masked_key_login(
         }
         KeyValidation::Indeterminate { reason } => {
             println!("Warning: could not verify credential: {reason}");
-            if !prompt_yes_no_tty("Save credential anyway?")? {
+            if !prompt_yes_no_tty("Save credential anyway?").await? {
                 anyhow::bail!("Cancelled without saving unverified credential.");
             }
             format!("Saved without live verification ({reason}).")
@@ -1485,7 +1492,8 @@ pub async fn run_interactive_login(
         Some(raw) => {
             let trimmed = raw.trim().to_ascii_lowercase();
             if trimmed == "custom" {
-                let name = prompt_tty_line("Custom provider name (e.g. deepseek, groq, custom): ")?;
+                let name = prompt_tty_line("Custom provider name (e.g. deepseek, groq, custom): ")
+                    .await?;
                 let chosen = if name.is_empty() {
                     "custom".to_string()
                 } else {
@@ -1511,7 +1519,7 @@ pub async fn run_interactive_login(
             println!("  4) OpenAI (API key)");
             println!("  5) TypeSafe Jev (claim checker API key)");
             println!("  6) Custom OpenAI-compatible endpoint");
-            let choice = prompt_tty_line("Choose [1-6]: ")?;
+            let choice = prompt_tty_line("Choose [1-6]: ").await?;
             match choice.to_ascii_lowercase().as_str() {
                 "1" | "openrouter" | "or" => {
                     run_openrouter_pkce_login(cricket_home, no_browser).await
@@ -1524,7 +1532,8 @@ pub async fn run_interactive_login(
                 "5" | "jev" | "typesafe" => run_masked_key_login(cricket_home, "jev", None).await,
                 "6" | "custom" => {
                     let name =
-                        prompt_tty_line("Custom provider name (e.g. deepseek, groq, custom): ")?;
+                        prompt_tty_line("Custom provider name (e.g. deepseek, groq, custom): ")
+                            .await?;
                     let chosen = if name.is_empty() {
                         "custom".to_string()
                     } else {

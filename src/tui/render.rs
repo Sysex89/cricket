@@ -506,14 +506,21 @@ fn render_composer(frame: &mut Frame, area: Rect, app: &TuiApp) {
 
     let inner = block.inner(area);
     let visible_rows = inner.height.max(1) as usize;
-    let (cur_row, cur_col) = app.composer.cursor_row_col();
+    let (cur_row, _cur_col) = app.composer.cursor_row_col();
     let v_scroll = if cur_row >= visible_rows {
         cur_row - visible_rows + 1
     } else {
         0
     };
 
-    let content: Vec<Line<'static>> = if app.composer.is_empty() && !app.busy {
+    let showing_placeholder = app.composer.is_empty() && !app.busy;
+    let (h_scroll, cursor_offset) = if showing_placeholder {
+        (0, 0)
+    } else {
+        horizontal_scroll_and_cursor(app.composer.current_line_before_cursor(), inner.width)
+    };
+
+    let content: Vec<Line<'static>> = if showing_placeholder {
         vec![Line::from(Span::styled(
             "Ask Cricket anything, type /help, or @file…",
             Style::default().fg(MUTED),
@@ -528,7 +535,7 @@ fn render_composer(frame: &mut Frame, area: Rect, app: &TuiApp) {
             .collect()
     };
 
-    let para = Paragraph::new(content).block(block);
+    let para = Paragraph::new(content).block(block).scroll((0, h_scroll));
     frame.render_widget(para, area);
 
     // Position terminal cursor inside the composer when no modal captures input.
@@ -539,10 +546,23 @@ fn render_composer(frame: &mut Frame, area: Rect, app: &TuiApp) {
         && inner.height > 0
     {
         let rel_row = cur_row.saturating_sub(v_scroll);
-        let cursor_x = inner.x + sat_u16(cur_col).min(inner.width.saturating_sub(1));
+        let cursor_x = inner.x + cursor_offset;
         let cursor_y = inner.y + sat_u16(rel_row).min(inner.height.saturating_sub(1));
         frame.set_cursor_position(Position::new(cursor_x, cursor_y));
     }
+}
+
+/// Compute horizontal scroll offset and cursor x-offset within a single-line
+/// input box of `inner_width` display columns for `before_cursor`.
+fn horizontal_scroll_and_cursor(before_cursor: &str, inner_width: u16) -> (u16, u16) {
+    if inner_width == 0 {
+        return (0, 0);
+    }
+    let vis_col = Span::raw(before_cursor).width();
+    let max_offset = usize::from(inner_width.saturating_sub(1));
+    let h_scroll = vis_col.saturating_sub(max_offset);
+    let cursor_offset = sat_u16(vis_col.saturating_sub(h_scroll)).min(inner_width.saturating_sub(1));
+    (sat_u16(h_scroll), cursor_offset)
 }
 
 fn render_footer(frame: &mut Frame, area: Rect, app: &TuiApp) {
@@ -681,16 +701,17 @@ fn render_slash_popup(frame: &mut Frame, composer_area: Rect, popup: &SlashPopup
         height,
     };
 
+    let visible_rows = (height.saturating_sub(2) as usize).max(1);
     let start = popup
         .selected
-        .saturating_sub(max_visible.saturating_sub(1));
+        .saturating_sub(visible_rows.saturating_sub(1));
     let mut lines = Vec::new();
     for (idx, spec) in popup
         .matches
         .iter()
         .enumerate()
         .skip(start)
-        .take(max_visible)
+        .take(visible_rows)
     {
         let is_sel = idx == popup.selected;
         let row_style = if is_sel {
@@ -737,16 +758,17 @@ fn render_file_popup(frame: &mut Frame, composer_area: Rect, popup: &FilePopup) 
         height,
     };
 
+    let visible_rows = (height.saturating_sub(2) as usize).max(1);
     let start = popup
         .selected
-        .saturating_sub(max_visible.saturating_sub(1));
+        .saturating_sub(visible_rows.saturating_sub(1));
     let mut lines = Vec::new();
     for (idx, path) in popup
         .matches
         .iter()
         .enumerate()
         .skip(start)
-        .take(max_visible)
+        .take(visible_rows)
     {
         let is_sel = idx == popup.selected;
         let style = if is_sel {
@@ -858,13 +880,14 @@ fn render_approval_modal(frame: &mut Frame, area: Rect, modal: &ApprovalModal) {
             .border_style(Style::default().fg(Color::Cyan))
             .title(" Edit / Feedback note (Enter to send denial · Esc back) ");
         let fb_inner = fb_block.inner(rows[2]);
-        let fb_para = Paragraph::new(modal.feedback_input.clone()).block(fb_block);
+        let (h_scroll, cursor_offset) =
+            horizontal_scroll_and_cursor(&modal.feedback_input, fb_inner.width);
+        let fb_para = Paragraph::new(modal.feedback_input.clone())
+            .block(fb_block)
+            .scroll((0, h_scroll));
         frame.render_widget(fb_para, rows[2]);
         if fb_inner.width > 0 && fb_inner.height > 0 {
-            let cx = fb_inner.x
-                + sat_u16(modal.feedback_input.chars().count())
-                    .min(fb_inner.width.saturating_sub(1));
-            frame.set_cursor_position(Position::new(cx, fb_inner.y));
+            frame.set_cursor_position(Position::new(fb_inner.x + cursor_offset, fb_inner.y));
         }
     } else {
         let mut actions = vec![
@@ -1022,21 +1045,32 @@ fn render_picker_modal(frame: &mut Frame, area: Rect, picker: &PickerModal) {
         .border_style(Style::default().fg(MUTED))
         .title(" Filter ");
     let filter_inner = filter_block.inner(rows[0]);
+    let (h_scroll, cursor_offset) = if picker.filter.is_empty() {
+        (0, 0)
+    } else {
+        horizontal_scroll_and_cursor(&picker.filter, filter_inner.width)
+    };
     let filter_text = if picker.filter.is_empty() {
         Line::from(Span::styled("Type to filter…", Style::default().fg(MUTED)))
     } else {
         Line::from(Span::raw(picker.filter.clone()))
     };
-    frame.render_widget(Paragraph::new(filter_text).block(filter_block), rows[0]);
+    frame.render_widget(
+        Paragraph::new(filter_text)
+            .block(filter_block)
+            .scroll((0, h_scroll)),
+        rows[0],
+    );
 
     if picker.rename_mode.is_none()
         && picker.confirm_delete.is_none()
         && filter_inner.width > 0
         && filter_inner.height > 0
     {
-        let cx = filter_inner.x
-            + sat_u16(picker.filter.chars().count()).min(filter_inner.width.saturating_sub(1));
-        frame.set_cursor_position(Position::new(cx, filter_inner.y));
+        frame.set_cursor_position(Position::new(
+            filter_inner.x + cursor_offset,
+            filter_inner.y,
+        ));
     }
 
     // Filtered list
@@ -1092,11 +1126,16 @@ fn render_picker_modal(frame: &mut Frame, area: Rect, picker: &PickerModal) {
                     &ren.session_id[..ren.session_id.len().min(12)]
                 ));
             let ren_inner = ren_block.inner(rows[2]);
-            frame.render_widget(Paragraph::new(ren.input.clone()).block(ren_block), rows[2]);
+            let (h_scroll, cursor_offset) =
+                horizontal_scroll_and_cursor(&ren.input, ren_inner.width);
+            frame.render_widget(
+                Paragraph::new(ren.input.clone())
+                    .block(ren_block)
+                    .scroll((0, h_scroll)),
+                rows[2],
+            );
             if ren_inner.width > 0 && ren_inner.height > 0 {
-                let cx = ren_inner.x
-                    + sat_u16(ren.input.chars().count()).min(ren_inner.width.saturating_sub(1));
-                frame.set_cursor_position(Position::new(cx, ren_inner.y));
+                frame.set_cursor_position(Position::new(ren_inner.x + cursor_offset, ren_inner.y));
             }
         } else if let Some((_, ref label)) = picker.confirm_delete {
             let bar = Paragraph::new(vec![
@@ -1291,7 +1330,7 @@ fn without_escapes(line: &Line<'_>) -> Line<'static> {
 
 #[cfg(test)]
 mod tests {
-    use super::sat_u16;
+    use super::{horizontal_scroll_and_cursor, sat_u16};
 
     #[test]
     fn sat_u16_clamps_values_above_u16_max() {
@@ -1300,5 +1339,19 @@ mod tests {
         assert_eq!(sat_u16(u16::MAX as usize), u16::MAX);
         assert_eq!(sat_u16(u16::MAX as usize + 1), u16::MAX);
         assert_eq!(sat_u16(usize::MAX), u16::MAX);
+    }
+
+    #[test]
+    fn horizontal_scroll_and_cursor_measures_wide_unicode_and_scrolls_long_lines() {
+        // CJK chars are 2 display columns each; 2 chars = 4 columns.
+        assert_eq!(horizontal_scroll_and_cursor("你好", 10), (0, 4));
+        // Emoji (2 cols) + ASCII (1 col) = 3 columns.
+        assert_eq!(horizontal_scroll_and_cursor("🚀a", 10), (0, 3));
+        // Long ASCII line exceeding 10 cols scrolls so cursor sits at column 9.
+        assert_eq!(horizontal_scroll_and_cursor("0123456789abc", 10), (4, 9));
+        // Long CJK line (6 chars = 12 cols) in 10-col box scrolls by 3, cursor at 9.
+        assert_eq!(horizontal_scroll_and_cursor("你好世界测试", 10), (3, 9));
+        // Zero-width box never panics.
+        assert_eq!(horizontal_scroll_and_cursor("abc", 0), (0, 0));
     }
 }

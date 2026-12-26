@@ -1185,7 +1185,8 @@ async fn handle_cli_subcommand(
                         let raw = auth::prompt_tty_line(&format!(
                             "Select a peer to probe & save [1-{}, Enter to skip]: ",
                             online.len()
-                        ))?;
+                        ))
+                        .await?;
                         if let Ok(n) = raw.trim().parse::<usize>() {
                             if n >= 1 && n <= online.len() {
                                 let host = online[n - 1].probe_host().to_string();
@@ -1297,7 +1298,7 @@ async fn handle_cli_subcommand(
                     &outcome.endpoints,
                     requested_num_ctx,
                 ));
-                if let Some(selection) = local::prompt_local_selection(&choices)? {
+                if let Some(selection) = local::prompt_local_selection(&choices).await? {
                     for w in &selection.warnings {
                         println!("Warning: {w}");
                     }
@@ -1628,7 +1629,7 @@ async fn run_interactive_mode(
 
                         // After producing a plan, offer to carry it out.
                         if should_offer_plan_execution(was_plan, agent.plan_mode(), turn_succeeded)
-                            && prompt_yes_no("\nExecute this plan now?")
+                            && prompt_yes_no("\nExecute this plan now?").await
                         {
                             agent.set_plan_mode(false);
                             println!("Switching to execution mode...");
@@ -1749,15 +1750,25 @@ async fn handle_slash_command(
                 Err(e) => error!("Could not list sessions: {}", e),
             },
             commands::SessionsAction::Rename { target, title } => {
-                let res = if target.eq_ignore_ascii_case("current") || target == agent.session_id()
-                {
+                let is_current =
+                    target.eq_ignore_ascii_case("current") || target == agent.session_id();
+                let res = if is_current {
                     agent.rename_current_session(title.as_deref())
                 } else {
-                    session::rename_session(&target, title.as_deref())
+                    session::rename_session(&target, title.as_deref()).map(|t| (t, true))
                 };
                 match res {
-                    Ok(Some(t)) => println!("Renamed session '{}' to '{}'.", target, t),
-                    Ok(None) => println!("Cleared title for session '{}'.", target),
+                    Ok((saved_title, persisted)) => {
+                        let label = if target.eq_ignore_ascii_case("current") {
+                            agent.session_id()
+                        } else {
+                            target.as_str()
+                        };
+                        println!(
+                            "{}",
+                            format_session_rename_message(label, saved_title.as_deref(), persisted)
+                        );
+                    }
                     Err(e) => error!("Could not rename session '{}': {}", target, e),
                 }
             }
@@ -2076,7 +2087,7 @@ async fn handle_slash_command(
                         &outcome.endpoints,
                         requested_num_ctx,
                     ));
-                    match local::prompt_local_selection(&choices) {
+                    match local::prompt_local_selection(&choices).await {
                         Ok(Some(selection)) => {
                             let persist = selection.persist_to_config;
                             let selection_for_save = selection.clone();
@@ -2229,7 +2240,7 @@ pub(crate) async fn run_interactive_setup_wizard(
     explicit_api_key: Option<&str>,
     explicit_judge_key: Option<&str>,
 ) -> Result<()> {
-    if !prompt_yes_no("\nRun guided provider/auth & config.toml setup now?") {
+    if !prompt_yes_no("\nRun guided provider/auth & config.toml setup now?").await {
         return Ok(());
     }
 
@@ -2241,7 +2252,7 @@ pub(crate) async fn run_interactive_setup_wizard(
     println!("  5) llama.cpp / llama-server (local)");
     println!("  6) TypeSafe Jev (receipt claim checker)");
     println!("  7) Keep current provider");
-    let choice = auth::prompt_tty_line("Provider [1-7, Enter to keep current]: ")?;
+    let choice = auth::prompt_tty_line("Provider [1-7, Enter to keep current]: ").await?;
 
     let cricket_home = session::cricket_home();
     let selected_provider: Option<&str> = match choice.to_ascii_lowercase().as_str() {
@@ -2283,16 +2294,17 @@ pub(crate) async fn run_interactive_setup_wizard(
         );
         let should_login = if existing_key.is_some() {
             println!("Existing {} credentials found via {source}.", target_cp.display_name());
-            prompt_yes_no("Update/re-authenticate credentials?")
+            prompt_yes_no("Update/re-authenticate credentials?").await
         } else {
             println!("No {} credentials configured yet.", target_cp.display_name());
-            prompt_yes_no("Authenticate now?")
+            prompt_yes_no("Authenticate now?").await
         };
         if should_login {
             let login_target = if target_cp == CatalogProvider::OpenRouter {
                 let mode = auth::prompt_tty_line(
                     "OpenRouter login method: [1] OAuth 2.0 PKCE (recommended), [2] Manual API key [1]: ",
-                )?;
+                )
+                .await?;
                 if mode == "2" {
                     "openrouter-key"
                 } else {
@@ -2324,7 +2336,7 @@ pub(crate) async fn run_interactive_setup_wizard(
         }
     }
     let entered_model =
-        auth::prompt_tty_line(&format!("Model [Enter for {default_model}]: "))?;
+        auth::prompt_tty_line(&format!("Model [Enter for {default_model}]: ")).await?;
     let chosen_model = if entered_model.is_empty() {
         default_model
     } else {
@@ -2345,11 +2357,30 @@ pub(crate) async fn run_interactive_setup_wizard(
         .refresh_auth(original_root, explicit_api_key, explicit_judge_key)
         .await?;
 
-    if prompt_yes_no("\nSave these defaults to ~/.cricket/config.toml (0o600)?") {
+    if prompt_yes_no("\nSave these defaults to ~/.cricket/config.toml (0o600)?").await {
         save_agent_defaults_to_config(agent);
     }
 
     Ok(())
+}
+
+/// Format the user-facing notice after renaming (or clearing the title of) a
+/// session, distinguishing persisted renames from in-memory `--no-save` updates.
+pub(crate) fn format_session_rename_message(
+    id: &str,
+    title: Option<&str>,
+    persisted: bool,
+) -> String {
+    match (title, persisted) {
+        (Some(t), true) => format!("Renamed session '{id}' to '{t}'."),
+        (None, true) => format!("Cleared title for session '{id}'."),
+        (Some(t), false) => format!(
+            "Updated in-memory title for '{id}' to '{t}' (unsaved under --no-save; run /save to persist)."
+        ),
+        (None, false) => format!(
+            "Cleared in-memory title for '{id}' (unsaved under --no-save; run /save to persist)."
+        ),
+    }
 }
 
 /// Finish awaiting the plain-text frontend task after dropping its event sender.
@@ -2361,7 +2392,7 @@ async fn await_frontend_shutdown(
     cancelled: bool,
 ) {
     if cancelled {
-        if tokio::time::timeout(std::time::Duration::from_millis(100), &mut frontend)
+        if tokio::time::timeout(std::time::Duration::from_millis(250), &mut frontend)
             .await
             .is_err()
         {
@@ -2441,16 +2472,29 @@ fn should_offer_plan_execution(was_plan: bool, is_plan: bool, turn_succeeded: bo
     turn_succeeded && was_plan && is_plan
 }
 
-/// Prompt the user for a yes/no answer, defaulting to no.
-fn prompt_yes_no(question: &str) -> bool {
+/// Prompt the user for a yes/no answer, defaulting to no. Cancellable via
+/// Ctrl-C even after `tokio::signal::ctrl_c()` has installed Tokio's SIGINT handler.
+async fn prompt_yes_no(question: &str) -> bool {
+    prompt_yes_no_with_ctrl_c(question, tokio::signal::ctrl_c()).await
+}
+
+async fn prompt_yes_no_with_ctrl_c<F>(question: &str, ctrl_c: F) -> bool
+where
+    F: std::future::Future<Output = std::io::Result<()>>,
+{
     use std::io;
     print!("{} [y/N] ", question);
     let _ = io::stdout().flush();
-    let mut line = String::new();
-    if io::stdin().read_line(&mut line).is_err() {
-        return false;
+    match ui::read_stdin_line_cancellable(ctrl_c).await {
+        Ok(ui::ReadLineOutcome::Line(line)) => {
+            matches!(line.trim().to_lowercase().as_str(), "y" | "yes")
+        }
+        Ok(ui::ReadLineOutcome::Cancelled) => {
+            println!();
+            false
+        }
+        Ok(ui::ReadLineOutcome::Eof) | Err(_) => false,
     }
-    matches!(line.trim().to_lowercase().as_str(), "y" | "yes")
 }
 
 #[cfg(test)]
@@ -3442,5 +3486,71 @@ mod tests {
             agent.compact_threshold(),
             local::compact_threshold_for_n_ctx(4_096)
         );
+    }
+
+    #[test]
+    fn format_session_rename_message_distinguishes_persisted_and_no_save() {
+        assert_eq!(
+            format_session_rename_message("s-123", Some("My work"), true),
+            "Renamed session 's-123' to 'My work'."
+        );
+        assert_eq!(
+            format_session_rename_message("s-123", None, true),
+            "Cleared title for session 's-123'."
+        );
+        let unsaved = format_session_rename_message("s-123", Some("My work"), false);
+        assert!(unsaved.contains("in-memory"), "{unsaved}");
+        assert!(unsaved.contains("--no-save"), "{unsaved}");
+        assert!(unsaved.contains("/save"), "{unsaved}");
+        let unsaved_clear = format_session_rename_message("s-123", None, false);
+        assert!(unsaved_clear.contains("in-memory"), "{unsaved_clear}");
+        assert!(unsaved_clear.contains("--no-save"), "{unsaved_clear}");
+    }
+
+    #[tokio::test]
+    async fn prompt_yes_no_with_ctrl_c_returns_false_immediately_on_interrupt() {
+        let answer = prompt_yes_no_with_ctrl_c("Continue?", async { Ok(()) }).await;
+        assert!(!answer);
+    }
+
+    #[tokio::test]
+    async fn rename_current_session_reports_unpersisted_under_no_save() {
+        let cricket_home = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let _env = ScopedEnvVars::set(&[(
+            "CRICKET_HOME",
+            Some(cricket_home.path().to_str().unwrap()),
+        )]);
+
+        let cfg = Config {
+            codebase_path: project.path().to_path_buf(),
+            provider: Provider::Ollama,
+            model: "qwen3:8b".to_string(),
+            ..Default::default()
+        };
+        let llm = llm::providers::create_provider(&cfg).await.unwrap();
+        let mut agent = Agent::new(cfg, llm).unwrap();
+        agent.set_auto_save(false);
+
+        let sid = agent.session_id().to_string();
+        let (title, persisted) = agent.rename_current_session(Some("Draft title")).unwrap();
+        assert_eq!(title.as_deref(), Some("Draft title"));
+        assert!(!persisted, "auto_save=false must report persisted=false");
+        assert!(
+            !session::list_sessions()
+                .unwrap()
+                .iter()
+                .any(|m| m.id == sid),
+            "session must not be written to disk under --no-save"
+        );
+
+        // Switching auto_save on persists the rename to disk.
+        agent.set_auto_save(true);
+        let (title2, persisted2) = agent.rename_current_session(Some("Saved title")).unwrap();
+        assert_eq!(title2.as_deref(), Some("Saved title"));
+        assert!(persisted2);
+        drop(agent);
+        let loaded = session::Session::load(&sid).unwrap();
+        assert_eq!(loaded.title.as_deref(), Some("Saved title"));
     }
 }

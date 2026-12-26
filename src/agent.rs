@@ -675,6 +675,12 @@ impl Agent {
         self.auto_save = auto_save;
     }
 
+    /// Whether automatic session persistence is enabled (`false` under `--no-save`).
+    #[allow(dead_code)]
+    pub fn auto_save(&self) -> bool {
+        self.auto_save
+    }
+
     /// Enable/disable automatic history compaction
     pub fn set_compaction(&mut self, enabled: bool) {
         self.compact_enabled = enabled;
@@ -1693,13 +1699,17 @@ impl Agent {
         Ok(Vec::new())
     }
 
-    /// Rename the currently active session and persist the change atomically.
-    pub fn rename_current_session(&mut self, title: Option<&str>) -> Result<Option<String>> {
+    /// Rename the currently active session and persist the change atomically
+    /// when `auto_save` is enabled. Returns `(normalized_title, persisted)`.
+    pub fn rename_current_session(
+        &mut self,
+        title: Option<&str>,
+    ) -> Result<(Option<String>, bool)> {
         let normalized = crate::session::normalize_title(title);
         self.session.title = normalized.clone();
         self.session.updated_at = crate::session::now_secs();
         self.persist()?;
-        Ok(normalized)
+        Ok((normalized, self.auto_save))
     }
 
     /// Tools advertised to the model this session, dropping shell/freeform git
@@ -4587,6 +4597,7 @@ impl Agent {
         }
 
         let cancel = self.cancel_token.clone();
+        let prompt_cancel = cancel.clone();
         tokio::select! {
             biased;
             _ = cancel.cancelled() => ApprovalDecision::Deny,
@@ -4597,6 +4608,7 @@ impl Agent {
                 preview,
                 colored_preview,
                 session_choices,
+                prompt_cancel,
             ) => decision,
         }
     }

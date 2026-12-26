@@ -392,31 +392,41 @@ pub fn supports_kitty_graphics() -> bool {
         std::env::var("TERM_PROGRAM").ok().as_deref(),
         std::env::var("KONSOLE_VERSION").ok().as_deref(),
         std::env::var("TMUX").ok().as_deref(),
+        std::env::var("STY").ok().as_deref(),
         std::env::var("NO_COLOR").ok().as_deref(),
         std::env::var("CRICKET_NO_KITTY").ok().as_deref(),
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn supports_kitty_graphics_env(
     kitty_window_id: Option<&str>,
     term: Option<&str>,
     term_program: Option<&str>,
     konsole_version: Option<&str>,
     tmux: Option<&str>,
+    sty: Option<&str>,
     no_color: Option<&str>,
     no_kitty: Option<&str>,
 ) -> bool {
     if no_color.is_some() || no_kitty.is_some() {
         return false;
     }
-    // Avoid sending raw APC graphics sequences through tmux without passthrough.
-    if tmux.map(|v| !v.is_empty()).unwrap_or(false) {
+    // Avoid sending raw APC graphics sequences through tmux or GNU screen
+    // without passthrough (including SSH hops inheriting TERM=screen*/tmux*).
+    if tmux.is_some_and(|v| !v.is_empty()) || sty.is_some_and(|v| !v.is_empty()) {
         return false;
     }
-    if kitty_window_id.map(|v| !v.is_empty()).unwrap_or(false) {
+    if term.is_some_and(|t| {
+        let lower = t.to_ascii_lowercase();
+        lower.starts_with("screen") || lower.starts_with("tmux")
+    }) {
+        return false;
+    }
+    if kitty_window_id.is_some_and(|v| !v.is_empty()) {
         return true;
     }
-    if konsole_version.map(|v| !v.is_empty()).unwrap_or(false) {
+    if konsole_version.is_some_and(|v| !v.is_empty()) {
         return true;
     }
     if matches!(term, Some("xterm-kitty" | "xterm-ghostty")) {
@@ -867,18 +877,19 @@ mod tests {
 
     #[test]
     fn kitty_detection_and_rgba_chunking_work() {
-        assert!(supports_kitty_graphics_env(Some("1"), None, None, None, None, None, None));
-        assert!(supports_kitty_graphics_env(None, Some("xterm-kitty"), None, None, None, None, None));
-        assert!(supports_kitty_graphics_env(None, None, Some("ghostty"), None, None, None, None));
-        assert!(supports_kitty_graphics_env(None, None, Some("WezTerm"), None, None, None, None));
+        assert!(supports_kitty_graphics_env(Some("1"), None, None, None, None, None, None, None));
+        assert!(supports_kitty_graphics_env(None, Some("xterm-kitty"), None, None, None, None, None, None));
+        assert!(supports_kitty_graphics_env(None, None, Some("ghostty"), None, None, None, None, None));
+        assert!(supports_kitty_graphics_env(None, None, Some("WezTerm"), None, None, None, None, None));
         // Konsole detection via KONSOLE_VERSION (and TERM_PROGRAM=konsole)
-        assert!(supports_kitty_graphics_env(None, Some("xterm-256color"), None, Some("241201"), None, None, None));
-        assert!(supports_kitty_graphics_env(None, None, Some("Konsole"), None, None, None, None));
-        // Suppressed under tmux, NO_COLOR, CRICKET_NO_KITTY, or unsupported terminals
-        assert!(!supports_kitty_graphics_env(Some("1"), None, None, Some("241201"), Some("/tmp/tmux"), None, None));
-        assert!(!supports_kitty_graphics_env(Some("1"), None, None, Some("241201"), None, Some("1"), None));
-        assert!(!supports_kitty_graphics_env(Some("1"), None, None, Some("241201"), None, None, Some("1")));
-        assert!(!supports_kitty_graphics_env(None, Some("xterm-256color"), None, None, None, None, None));
+        assert!(supports_kitty_graphics_env(None, Some("xterm-256color"), None, Some("241201"), None, None, None, None));
+        assert!(supports_kitty_graphics_env(None, None, Some("Konsole"), None, None, None, None, None));
+        // Suppressed under tmux, GNU screen, NO_COLOR, CRICKET_NO_KITTY, or unsupported terminals
+        assert!(!supports_kitty_graphics_env(Some("1"), None, None, Some("241201"), Some("/tmp/tmux"), None, None, None));
+        assert!(!supports_kitty_graphics_env(Some("1"), None, None, Some("241201"), None, Some("1234.pts-0"), None, None));
+        assert!(!supports_kitty_graphics_env(Some("1"), None, None, Some("241201"), None, None, Some("1"), None));
+        assert!(!supports_kitty_graphics_env(Some("1"), None, None, Some("241201"), None, None, None, Some("1")));
+        assert!(!supports_kitty_graphics_env(None, Some("xterm-256color"), None, None, None, None, None, None));
 
         let payload = render_kitty_rgba(40).expect("kitty rgba payload");
         assert!(payload.starts_with("\x1b_Ga=T,f=32,s="));
@@ -902,6 +913,48 @@ mod tests {
 
         let del = kitty_delete_image(KITTY_LOGO_IMAGE_ID);
         assert_eq!(del, format!("\x1b_Ga=d,d=I,i={KITTY_LOGO_IMAGE_ID},q=2\x1b\\"));
+    }
+
+    #[test]
+    fn kitty_detection_excludes_gnu_screen_and_screen_or_tmux_term() {
+        // STY set suppresses Kitty graphics even when parent terminal env vars leaked in.
+        assert!(!supports_kitty_graphics_env(
+            Some("1"),
+            Some("xterm-kitty"),
+            Some("kitty"),
+            None,
+            None,
+            Some("4321.pts-0.host"),
+            None,
+            None,
+        ));
+        // Empty STY does not falsely suppress Kitty graphics.
+        assert!(supports_kitty_graphics_env(
+            Some("1"),
+            Some("xterm-kitty"),
+            Some("kitty"),
+            None,
+            None,
+            Some(""),
+            None,
+            None,
+        ));
+        // TERM=screen* and TERM=tmux* suppress Kitty graphics (e.g. over SSH from screen/tmux).
+        for mux_term in ["screen", "screen-256color", "SCREEN-256color", "tmux", "tmux-256color"] {
+            assert!(
+                !supports_kitty_graphics_env(
+                    Some("1"),
+                    Some(mux_term),
+                    Some("ghostty"),
+                    Some("241201"),
+                    None,
+                    None,
+                    None,
+                    None,
+                ),
+                "expected TERM={mux_term} to disable Kitty graphics"
+            );
+        }
     }
 
     #[test]

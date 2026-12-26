@@ -1064,7 +1064,7 @@ pub fn choice_to_model_target(choice: &LocalChoice) -> ModelTarget {
 
 /// Interactive TTY selector over discovered local models.
 /// Returns `Ok(None)` if the user cancels (empty input / `q`).
-pub fn prompt_local_selection(choices: &[LocalChoice]) -> Result<Option<LocalSelection>> {
+pub async fn prompt_local_selection(choices: &[LocalChoice]) -> Result<Option<LocalSelection>> {
     if choices.is_empty() {
         return Ok(None);
     }
@@ -1077,7 +1077,8 @@ pub fn prompt_local_selection(choices: &[LocalChoice]) -> Result<Option<LocalSel
     let raw = crate::auth::prompt_tty_line(&format!(
         "Select a local model [1-{}, Enter to cancel]: ",
         choices.len()
-    ))?;
+    ))
+    .await?;
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("q") || trimmed.eq_ignore_ascii_case("quit")
     {
@@ -1095,7 +1096,8 @@ pub fn prompt_local_selection(choices: &[LocalChoice]) -> Result<Option<LocalSel
 
     let persist_raw = crate::auth::prompt_tty_line(
         "Save this selection as default in ~/.cricket/config.toml (0o600)? [y/N] ",
-    )?;
+    )
+    .await?;
     let persist_to_config = matches!(
         persist_raw.trim().to_ascii_lowercase().as_str(),
         "y" | "yes"

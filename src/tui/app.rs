@@ -312,6 +312,17 @@ impl Composer {
         (row, col)
     }
 
+    /// Slice of the active logical line before the cursor (used for visual
+    /// display-width cursor placement and horizontal scrolling).
+    pub fn current_line_before_cursor(&self) -> &str {
+        let cursor_byte = self.byte_index_at(self.cursor);
+        let prefix = &self.text[..cursor_byte];
+        match prefix.rfind('\n') {
+            Some(nl) => &prefix[nl + 1..],
+            None => prefix,
+        }
+    }
+
     /// Number of logical lines in the composer (at least 1).
     pub fn line_count(&self) -> usize {
         self.text.chars().filter(|&c| c == '\n').count() + 1
@@ -1274,6 +1285,9 @@ impl TuiApp {
                 response_tx,
                 ..
             } => {
+                if !self.busy || response_tx.is_closed() {
+                    return;
+                }
                 let preview_lines = preview
                     .map(|p| p.lines().map(str::to_string).collect())
                     .unwrap_or_else(|| vec![format!("{tool_name}({args_summary})")]);
@@ -1323,6 +1337,7 @@ impl TuiApp {
                 unverified,
             } => {
                 self.busy = false;
+                self.approval_modal = None;
                 // Close any lingering streaming marker.
                 if let Some(TranscriptEntry::Assistant { streaming, .. }) = self.entries.last_mut()
                 {
@@ -1901,6 +1916,15 @@ impl TuiApp {
                     self.composer.set_text("/resume ");
                     self.popup_dismissed = true;
                     self.mark_dirty();
+                    return Some(TuiAction::None);
+                }
+                if self.busy && !matches!(spec.name, "/quit" | "/exit") {
+                    self.composer.set_text(spec.name);
+                    self.popup_dismissed = true;
+                    self.push_notice(
+                        NoticeKind::Warning,
+                        "A turn is already running. Press Ctrl-C to cancel it first.",
+                    );
                     return Some(TuiAction::None);
                 }
                 self.composer.set_text(spec.name);
@@ -2570,5 +2594,106 @@ mod tests {
         assert_eq!(app.viewer_modal.as_ref().unwrap().scroll, 4);
         app.handle_key(key(KeyCode::End));
         assert_eq!(app.viewer_modal.as_ref().unwrap().scroll, u16::MAX);
+    }
+
+    #[test]
+    fn approval_modal_ignores_stale_requests_and_clears_on_turn_finished() {
+        let mut app = test_app();
+
+        // 1. Not busy -> ApprovalRequested must be ignored.
+        let (tx, _rx) = oneshot::channel();
+        app.apply_agent_event(AgentEvent::ApprovalRequested {
+            header: "Approve?".into(),
+            tool_name: "bash".into(),
+            args_summary: "cmd".into(),
+            preview: None,
+            colored_preview: None,
+            session_choices: false,
+            response_tx: tx,
+        });
+        assert!(app.approval_modal.is_none());
+
+        // 2. Busy, but receiver already dropped (cancelled) -> must be ignored.
+        app.busy = true;
+        let (tx_closed, rx_dropped) = oneshot::channel();
+        drop(rx_dropped);
+        app.apply_agent_event(AgentEvent::ApprovalRequested {
+            header: "Approve?".into(),
+            tool_name: "bash".into(),
+            args_summary: "cmd".into(),
+            preview: None,
+            colored_preview: None,
+            session_choices: false,
+            response_tx: tx_closed,
+        });
+        assert!(app.approval_modal.is_none());
+
+        // 3. Busy + open receiver -> opens modal; TurnFinished clears it.
+        let (tx_live, _rx_live) = oneshot::channel();
+        app.apply_agent_event(AgentEvent::ApprovalRequested {
+            header: "Approve?".into(),
+            tool_name: "bash".into(),
+            args_summary: "cmd".into(),
+            preview: None,
+            colored_preview: None,
+            session_choices: false,
+            response_tx: tx_live,
+        });
+        assert!(app.approval_modal.is_some());
+
+        app.apply_agent_event(AgentEvent::TurnFinished {
+            succeeded: false,
+            unverified: false,
+        });
+        assert!(!app.busy);
+        assert!(app.approval_modal.is_none());
+    }
+
+    #[test]
+    fn enter_on_slash_popup_while_busy_preserves_composer_and_allows_quit() {
+        let mut app = test_app();
+        app.busy = true;
+
+        // Typing "/dif" opens slash popup with /diff selected.
+        for c in "/dif".chars() {
+            app.handle_key(key(KeyCode::Char(c)));
+        }
+        assert!(app.slash_popup.is_some());
+
+        // Enter while busy must NOT discard composer or return RunSlashCommand.
+        let act = app.handle_key(key(KeyCode::Enter));
+        assert_eq!(act, TuiAction::None);
+        assert_eq!(app.composer.text(), "/diff");
+        assert!(app.slash_popup.is_none());
+        assert!(app.entries.iter().any(|e| matches!(
+            e,
+            TranscriptEntry::Notice {
+                kind: NoticeKind::Warning,
+                text
+            } if text.contains("already running")
+        )));
+
+        // Typing "/qui" and pressing Enter while busy still permits /quit.
+        app.composer.clear();
+        app.popup_dismissed = false;
+        for c in "/qui".chars() {
+            app.handle_key(key(KeyCode::Char(c)));
+        }
+        assert!(app.slash_popup.is_some());
+        let quit_act = app.handle_key(key(KeyCode::Enter));
+        assert_eq!(quit_act, TuiAction::Quit);
+    }
+
+    #[test]
+    fn composer_current_line_before_cursor_handles_wide_unicode_and_multiline() {
+        let mut c = Composer::default();
+        c.set_text("line1\n你好🚀abc");
+        // Move cursor left by 2 chars (before "bc").
+        c.move_left();
+        c.move_left();
+        assert_eq!(c.current_line_before_cursor(), "你好🚀a");
+
+        c.move_line_start();
+        assert_eq!(c.current_line_before_cursor(), "");
     }
 }
