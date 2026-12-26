@@ -1,7 +1,8 @@
 //! Shared helpers for keeping credentials out of child processes and tool output.
 
-use std::collections::BTreeSet;
-use std::path::Path;
+use std::collections::{BTreeSet, VecDeque};
+use std::ffi::OsString;
+use std::path::{Component, Path, PathBuf};
 use std::sync::{OnceLock, RwLock};
 use tokio::process::Command;
 
@@ -146,64 +147,143 @@ pub fn is_secret_path(path: &Path) -> bool {
     if is_secret_name(path) {
         return true;
     }
-    canonicalize_with_missing(path)
+    canonicalize_with_missing_in(None, path)
         .map(|canonical| is_secret_name(&canonical))
         .unwrap_or(true)
 }
 
-/// Resolve existing symlink prefixes while allowing the final path not to
-/// exist yet (for example, a write target). `canonicalize` alone misses a
-/// dangling symlink whose target has a secret filename.
-fn canonicalize_with_missing(path: &Path) -> std::io::Result<std::path::PathBuf> {
-    let mut current = if path.is_absolute() {
+/// Like [`is_secret_path`], but anchors relative `path` arguments to `root`
+/// instead of the process's current working directory before checking
+/// `is_secret_name` (which inspects `symlink_metadata` for `"key"`) and
+/// resolving symlinks.
+pub fn is_secret_path_in(root: &Path, path: &Path) -> bool {
+    let anchored = if path.is_absolute() {
         path.to_path_buf()
+    } else {
+        root.join(path)
+    };
+    if is_secret_name(&anchored) {
+        return true;
+    }
+    canonicalize_with_missing_in(Some(root), path)
+        .map(|canonical| is_secret_name(&canonical))
+        .unwrap_or(true)
+}
+
+const MAX_SYMLINK_EXPANSIONS: usize = 40;
+
+enum PendingComp {
+    Prefix(OsString),
+    RootDir,
+    CurDir,
+    ParentDir,
+    Normal(OsString),
+}
+
+impl PendingComp {
+    fn from_component(comp: Component<'_>) -> Self {
+        match comp {
+            Component::Prefix(p) => Self::Prefix(p.as_os_str().to_os_string()),
+            Component::RootDir => Self::RootDir,
+            Component::CurDir => Self::CurDir,
+            Component::ParentDir => Self::ParentDir,
+            Component::Normal(s) => Self::Normal(s.to_os_string()),
+        }
+    }
+}
+
+/// Resolve existing symlink prefixes left-to-right while allowing missing tails
+/// (for example, write targets or `..` over nonexistent directories).
+/// `canonicalize` alone misses a dangling symlink whose target has a secret
+/// filename and fails on `..` over a nonexistent directory.
+fn canonicalize_with_missing_in(base: Option<&Path>, path: &Path) -> std::io::Result<PathBuf> {
+    let start = if path.is_absolute() {
+        path.to_path_buf()
+    } else if let Some(root) = base {
+        if root.is_absolute() {
+            root.join(path)
+        } else {
+            std::env::current_dir()?.join(root).join(path)
+        }
     } else {
         std::env::current_dir()?.join(path)
     };
-    let mut suffix = Vec::new();
-    let mut seen_links = std::collections::HashSet::new();
 
-    for _ in 0..40 {
-        if let Ok(canonical) = std::fs::canonicalize(&current) {
-            let mut resolved = canonical;
-            for component in suffix.iter().rev() {
-                resolved.push(component);
-            }
-            return Ok(resolved);
-        }
+    let mut queue: VecDeque<PendingComp> = start
+        .components()
+        .map(PendingComp::from_component)
+        .collect();
+    let mut resolved = PathBuf::new();
+    let mut missing_depth = 0usize;
+    let mut symlinks_followed = 0usize;
 
-        if let Ok(metadata) = std::fs::symlink_metadata(&current) {
-            if metadata.file_type().is_symlink() {
-                if !seen_links.insert(current.clone()) {
-                    break;
+    while let Some(comp) = queue.pop_front() {
+        match comp {
+            PendingComp::Prefix(p) => resolved.push(p),
+            PendingComp::RootDir => resolved.push(Component::RootDir.as_os_str()),
+            PendingComp::CurDir => {}
+            PendingComp::ParentDir => {
+                if missing_depth > 0 {
+                    resolved.pop();
+                    missing_depth -= 1;
+                } else if matches!(resolved.components().next_back(), Some(Component::Normal(_))) {
+                    let meta = std::fs::metadata(&resolved)?;
+                    if !meta.is_dir() {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::NotADirectory,
+                            format!("'{}' is not a directory", resolved.display()),
+                        ));
+                    }
+                    resolved.pop();
                 }
-                let target = std::fs::read_link(&current)?;
-                current = if target.is_absolute() {
-                    target
-                } else {
-                    current
-                        .parent()
-                        .unwrap_or_else(|| Path::new("."))
-                        .join(target)
-                };
-                continue;
+            }
+            PendingComp::Normal(name) => {
+                resolved.push(&name);
+                if missing_depth > 0 {
+                    missing_depth += 1;
+                    continue;
+                }
+                match std::fs::symlink_metadata(&resolved) {
+                    Ok(meta) => {
+                        if meta.file_type().is_symlink() {
+                            symlinks_followed += 1;
+                            if symlinks_followed > MAX_SYMLINK_EXPANSIONS {
+                                return Err(std::io::Error::new(
+                                    std::io::ErrorKind::InvalidInput,
+                                    "too many levels of symbolic links",
+                                ));
+                            }
+                            let target = std::fs::read_link(&resolved)?;
+                            resolved.pop();
+                            if target.is_absolute() {
+                                resolved.clear();
+                            }
+                            let target_comps: Vec<PendingComp> = target
+                                .components()
+                                .map(PendingComp::from_component)
+                                .collect();
+                            for tc in target_comps.into_iter().rev() {
+                                queue.push_front(tc);
+                            }
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        missing_depth = 1;
+                    }
+                    Err(e) => return Err(e),
+                }
             }
         }
-
-        let Some(name) = current.file_name() else {
-            break;
-        };
-        suffix.push(name.to_os_string());
-        let Some(parent) = current.parent() else {
-            break;
-        };
-        current = parent.to_path_buf();
     }
 
-    Err(std::io::Error::new(
-        std::io::ErrorKind::NotFound,
-        "could not resolve path",
-    ))
+    if resolved.as_os_str().is_empty() {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "could not resolve path",
+        ))
+    } else {
+        Ok(resolved)
+    }
 }
 
 pub(crate) fn is_secret_name(path: &Path) -> bool {
@@ -466,5 +546,73 @@ mod tests {
             None => std::env::remove_var("JEV_API_KEY"),
         }
         assert_eq!(rendered, "Authorization: Bearer <redacted>");
+    }
+
+    #[test]
+    fn is_secret_path_in_anchors_relative_paths_to_root() {
+        let root = std::env::temp_dir().join(format!(
+            "cricket-security-root-anchor-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("src/key")).unwrap();
+        std::fs::write(root.join("key"), "secret-value").unwrap();
+        std::fs::write(root.join(".env"), "API_KEY=1").unwrap();
+
+        // Relative "src/key" is a directory under `root`, even though it does not exist in cwd.
+        assert!(!is_secret_path_in(&root, Path::new("src/key")));
+        // Relative "key" is a file under `root`.
+        assert!(is_secret_path_in(&root, Path::new("key")));
+
+        #[cfg(unix)]
+        {
+            symlink(".env", root.join("public_alias.txt")).unwrap();
+            symlink("auth.json", root.join("dangling_alias.txt")).unwrap();
+            assert!(is_secret_path_in(&root, Path::new("public_alias.txt")));
+            assert!(is_secret_path_in(&root, Path::new("dangling_alias.txt")));
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn is_secret_path_handles_dotdot_over_missing_dirs_and_symlink_dotdot() {
+        let root = std::env::temp_dir().join(format!(
+            "cricket-security-dotdot-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        // `..` over a nonexistent directory must not falsely fail closed as secret.
+        assert!(!is_secret_path_in(&root, Path::new("missing/..")));
+        assert!(!is_secret_path_in(&root, Path::new("missing/../safe.rs")));
+        assert!(!is_secret_path(&root.join("missing/..")));
+        assert!(!is_secret_path(&root.join("missing/../safe.rs")));
+        assert!(is_secret_path_in(&root, Path::new("missing/../.env")));
+
+        #[cfg(unix)]
+        {
+            let outside = std::env::temp_dir().join(format!(
+                "cricket-security-dotdot-out-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&outside);
+            std::fs::create_dir_all(outside.join("sub")).unwrap();
+            std::fs::write(outside.join(".env"), "SECRET=1").unwrap();
+            symlink(outside.join("sub"), root.join("link")).unwrap();
+
+            assert!(is_secret_path_in(&root, Path::new("link/../.env")));
+            assert!(!is_secret_path_in(&root, Path::new("link/../safe.txt")));
+
+            // Symlink loop must fail closed as secret.
+            symlink(root.join("loop_b"), root.join("loop_a")).unwrap();
+            symlink(root.join("loop_a"), root.join("loop_b")).unwrap();
+            assert!(is_secret_path_in(&root, Path::new("loop_a")));
+
+            let _ = std::fs::remove_dir_all(&outside);
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

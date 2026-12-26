@@ -441,7 +441,7 @@ fn parse_diff_git_header_paths(rest: &str) -> Vec<String> {
 
 /// Filter a unified git diff to redact any secret-named file sections and
 /// apply runtime secret redaction, capping output at [`MAX_DIFF_PREVIEW_LINES`].
-fn sanitize_unified_diff(raw: &str) -> Vec<String> {
+fn sanitize_unified_diff(repo_root: &Path, raw: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut skip_secret_section = false;
     let mut truncated = false;
@@ -450,7 +450,7 @@ fn sanitize_unified_diff(raw: &str) -> Vec<String> {
         if let Some(rest) = line.strip_prefix("diff --git ") {
             skip_secret_section = parse_diff_git_header_paths(rest)
                 .iter()
-                .any(|p| crate::security::is_secret_path(Path::new(p)));
+                .any(|p| crate::security::is_secret_path_in(repo_root, Path::new(p)));
             if skip_secret_section {
                 out.push("[secret file diff redacted]".to_string());
                 continue;
@@ -558,7 +558,7 @@ pub fn preview_restore(repo_root: &Path, entry: &GitUndoEntry) -> Result<UndoPre
         .output()
         .context("Failed to render git undo preview diff")?;
     let diff_lines = if patch_out.status.success() {
-        sanitize_unified_diff(&String::from_utf8_lossy(&patch_out.stdout))
+        sanitize_unified_diff(repo_root, &String::from_utf8_lossy(&patch_out.stdout))
     } else {
         Vec::new()
     };
@@ -601,7 +601,7 @@ pub fn workspace_diff(repo_root: &Path) -> Result<Vec<String>> {
             let stderr = String::from_utf8_lossy(&out.stderr);
             bail!("git diff HEAD failed: {}", stderr.trim());
         }
-        lines.extend(sanitize_unified_diff(&String::from_utf8_lossy(&out.stdout)));
+        lines.extend(sanitize_unified_diff(repo_root, &String::from_utf8_lossy(&out.stdout)));
     } else {
         // Unborn branch: combine staged and unstaged diffs.
         for args in [
@@ -630,7 +630,7 @@ pub fn workspace_diff(repo_root: &Path) -> Result<Vec<String>> {
                 .output()
                 .context("Failed to run git diff")?;
             if out.status.success() {
-                lines.extend(sanitize_unified_diff(&String::from_utf8_lossy(&out.stdout)));
+                lines.extend(sanitize_unified_diff(repo_root, &String::from_utf8_lossy(&out.stdout)));
             }
         }
     }
@@ -656,7 +656,7 @@ pub fn workspace_diff(repo_root: &Path) -> Result<Vec<String>> {
             .split(|&b| b == 0)
             .filter(|s| !s.is_empty())
             .filter_map(|b| std::str::from_utf8(b).ok())
-            .filter(|p| !crate::security::is_secret_path(Path::new(p)))
+            .filter(|p| !crate::security::is_secret_path_in(repo_root, Path::new(p)))
             .map(str::to_string)
             .collect();
         untracked.sort();
@@ -864,7 +864,7 @@ diff --git \"a/caf\\303\\251/safe.rs\" \"b/caf\\303\\251/safe.rs\"
 +pub fn cafe_ok() {}
 ";
 
-        let sanitized = sanitize_unified_diff(raw).join("\n");
+        let sanitized = sanitize_unified_diff(Path::new("."), raw).join("\n");
         for leak in ["SPACE_SECRET", "QUOTED_SPACE_SECRET", "NON_ASCII_SECRET", "PEM_SECRET"] {
             assert!(
                 !sanitized.contains(leak),
@@ -925,5 +925,50 @@ diff --git \"a/caf\\303\\251/safe.rs\" \"b/caf\\303\\251/safe.rs\"
         assert!(!preview.contains("NEW_SPACE_SECRET"), "spaced .env leaked in preview: {preview}");
         assert!(!preview.contains("NEW_UTF8_SECRET"), "non-ASCII .env leaked in preview: {preview}");
         assert!(preview.contains("+hello v0"), "non-secret UTF-8 file should show in preview: {preview}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn workspace_diff_anchors_secret_checks_to_repo_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        init_repo(&root);
+
+        std::fs::write(root.join("README.md"), "init\n").unwrap();
+        assert!(git_cmd(&root).args(["add", "-A"]).output().unwrap().status.success());
+        assert!(git_cmd(&root).args(["commit", "-m", "init"]).output().unwrap().status.success());
+
+        // Untracked symlink inside `repo_root` pointing to `.env` (not present in process cwd).
+        std::fs::write(root.join(".env"), "REPO_ONLY_SECRET=1\n").unwrap();
+        std::os::unix::fs::symlink(".env", root.join("public_alias.txt")).unwrap();
+        // Tracked normal file + untracked normal file inside a `key/` directory.
+        std::fs::create_dir_all(root.join("src/key")).unwrap();
+        std::fs::write(root.join("src/key/mod.rs"), "pub fn ok() {}\n").unwrap();
+
+        let diff = workspace_diff(&root).unwrap().join("\n");
+        assert!(
+            !diff.contains("public_alias.txt"),
+            "symlink to .env inside repo_root must be filtered from untracked listing:\n{diff}"
+        );
+        assert!(
+            !diff.contains(".env"),
+            ".env must be filtered from untracked listing:\n{diff}"
+        );
+        assert!(
+            diff.contains("src/key/mod.rs"),
+            "normal file under src/key/ should still appear:\n{diff}"
+        );
+
+        // Also verify diff sections for a repo-relative symlink to a secret are redacted.
+        let raw_diff = "\
+diff --git a/public_alias.txt b/public_alias.txt
+--- a/public_alias.txt
++++ b/public_alias.txt
+@@ -1 +1 @@
++LEAKED_VIA_SYMLINK=1
+";
+        let sanitized = sanitize_unified_diff(&root, raw_diff).join("\n");
+        assert!(!sanitized.contains("LEAKED_VIA_SYMLINK"), "got:\n{sanitized}");
+        assert!(sanitized.contains("[secret file diff redacted]"));
     }
 }
