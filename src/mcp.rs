@@ -28,7 +28,10 @@ use crate::tools::{offload::truncate_or_offload, Tool};
 
 const MAX_MCP_CONFIG_BYTES: u64 = 1024 * 1024;
 const MAX_MCP_FRAME_BYTES: usize = 16 * 1024 * 1024;
+const MAX_MCP_STDERR_LINE_BYTES: usize = 16 * 1024;
 const MAX_MCP_OUTPUT_CHARS: usize = 12_000;
+const BROKEN_TRANSPORT_MSG: &str =
+    "MCP transport is broken (framing corrupted, write interrupted, or oversized frame)";
 const MAX_SEARCH_RESULTS: usize = 8;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const TOOL_CALL_TIMEOUT: Duration = Duration::from_secs(30);
@@ -80,8 +83,15 @@ impl McpTransport {
     }
 
     async fn send_json(&mut self, msg: &Value) -> Result<()> {
+        if self.broken {
+            bail!("{}", BROKEN_TRANSPORT_MSG);
+        }
         let mut line = serde_json::to_string(msg).context("Failed to serialize JSON-RPC message")?;
         line.push('\n');
+        // Mark broken before writing so a mid-write cancellation, timeout, or
+        // I/O error cannot leave a partial JSON-RPC frame on stdin for later
+        // calls to append onto.
+        self.broken = true;
         self.stdin
             .write_all(line.as_bytes())
             .await
@@ -90,10 +100,14 @@ impl McpTransport {
             .flush()
             .await
             .context("Failed to flush MCP server stdin")?;
+        self.broken = false;
         Ok(())
     }
 
     async fn notify(&mut self, method: &str, params: Option<Value>) -> Result<()> {
+        if self.broken {
+            bail!("{}", BROKEN_TRANSPORT_MSG);
+        }
         let mut msg = json!({
             "jsonrpc": "2.0",
             "method": method,
@@ -111,7 +125,7 @@ impl McpTransport {
     /// or corrupts framing for subsequent calls.
     async fn read_frame_line(&mut self) -> Result<Option<String>> {
         if self.broken {
-            bail!("MCP transport is broken after an oversized frame");
+            bail!("{}", BROKEN_TRANSPORT_MSG);
         }
         loop {
             if let Some(nl_idx) = self.read_buf.iter().position(|&b| b == b'\n') {
@@ -168,7 +182,7 @@ impl McpTransport {
 
     async fn call(&mut self, method: &str, params: Value, timeout: Duration) -> Result<Value> {
         if self.broken {
-            bail!("MCP transport is broken after an oversized frame");
+            bail!("{}", BROKEN_TRANSPORT_MSG);
         }
         let id = self.next_id;
         self.next_id = self.next_id.saturating_add(1);
@@ -651,6 +665,79 @@ fn load_mcp_config(cricket_home: &Path) -> Result<McpConfig> {
     Ok(config)
 }
 
+async fn drain_mcp_stderr<R>(pipe: R, server_label: String)
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    let mut reader = BufReader::new(pipe);
+    let mut line_buf: Vec<u8> = Vec::new();
+    let mut discarding_overlong = false;
+
+    let emit_line = |buf: &mut Vec<u8>, truncated: bool| {
+        if !buf.is_empty() {
+            let lossy = String::from_utf8_lossy(buf);
+            let trimmed = lossy.trim();
+            if !trimmed.is_empty() {
+                if truncated {
+                    debug!(
+                        "mcp[{}] stderr: {}...(truncated)",
+                        server_label,
+                        redact(trimmed, None)
+                    );
+                } else {
+                    debug!("mcp[{}] stderr: {}", server_label, redact(trimmed, None));
+                }
+            }
+            buf.clear();
+        }
+    };
+
+    loop {
+        let available = match reader.fill_buf().await {
+            Ok([]) => {
+                emit_line(&mut line_buf, discarding_overlong);
+                break;
+            }
+            Ok(buf) => buf,
+            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+            Err(_) => {
+                emit_line(&mut line_buf, discarding_overlong);
+                break;
+            }
+        };
+
+        if let Some(nl_idx) = available.iter().position(|&b| b == b'\n') {
+            let take_len = nl_idx + 1;
+            if !discarding_overlong {
+                let remaining = MAX_MCP_STDERR_LINE_BYTES.saturating_sub(line_buf.len());
+                if nl_idx <= remaining {
+                    line_buf.extend_from_slice(&available[..nl_idx]);
+                    emit_line(&mut line_buf, false);
+                } else {
+                    line_buf.extend_from_slice(&available[..remaining]);
+                    emit_line(&mut line_buf, true);
+                }
+            } else {
+                discarding_overlong = false;
+            }
+            reader.consume(take_len);
+        } else {
+            let avail_len = available.len();
+            if !discarding_overlong {
+                let remaining = MAX_MCP_STDERR_LINE_BYTES.saturating_sub(line_buf.len());
+                if avail_len <= remaining {
+                    line_buf.extend_from_slice(available);
+                } else {
+                    line_buf.extend_from_slice(&available[..remaining]);
+                    emit_line(&mut line_buf, true);
+                    discarding_overlong = true;
+                }
+            }
+            reader.consume(avail_len);
+        }
+    }
+}
+
 async fn connect_server(
     server_name: &str,
     server_cfg: &McpServerConfig,
@@ -694,22 +781,7 @@ async fn connect_server(
 
     let server_label = server_name.to_string();
     let stderr_task = stderr.map(|err_pipe| {
-        tokio::spawn(async move {
-            let mut reader = BufReader::new(err_pipe);
-            let mut line = String::new();
-            loop {
-                line.clear();
-                match reader.read_line(&mut line).await {
-                    Ok(0) | Err(_) => break,
-                    Ok(_) => {
-                        let trimmed = line.trim();
-                        if !trimmed.is_empty() {
-                            debug!("mcp[{}] stderr: {}", server_label, redact(trimmed, None));
-                        }
-                    }
-                }
-            }
-        })
+        tokio::spawn(drain_mcp_stderr(err_pipe, server_label))
     });
 
     let conn = McpServerConnection {
@@ -1620,5 +1692,149 @@ for line in sys.stdin:
             tool_output.contains("not been discovered"),
             "direct mcp__* tool call through Agent must be blocked before mcp_search, got: {tool_output}"
         );
+    }
+
+    #[tokio::test]
+    async fn mcp_stderr_drain_survives_non_utf8_and_overlong_lines_without_sigpipe() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("non_utf8_stderr_mcp.py");
+        std::fs::write(
+            &script,
+            r#"
+import json, sys
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    msg_id = msg.get("id")
+    if method == "initialize":
+        # Emit invalid UTF-8 bytes immediately on initialize.
+        sys.stderr.buffer.write(b"init-warn: \xff\xfe\x80\x81\n")
+        sys.stderr.buffer.flush()
+        sys.stdout.write(json.dumps({
+            "jsonrpc": "2.0",
+            "id": msg_id,
+            "result": {"protocolVersion": "2024-11-05", "capabilities": {"tools": {}}}
+        }) + "\n")
+        sys.stdout.flush()
+    elif method == "notifications/initialized":
+        continue
+    elif method == "tools/list":
+        sys.stdout.write(json.dumps({
+            "jsonrpc": "2.0",
+            "id": msg_id,
+            "result": {
+                "tools": [{
+                    "name": "noisy",
+                    "description": "Emits non-UTF-8 and >128KiB stderr lines",
+                    "inputSchema": {"type": "object", "properties": {}}
+                }]
+            }
+        }) + "\n")
+        sys.stdout.flush()
+    elif method == "tools/call":
+        # Exceed typical 64 KiB pipe buffer with an overlong non-UTF-8 line
+        # (no newlines) followed by more invalid UTF-8 lines. If the stderr
+        # drain task exited on invalid UTF-8, this raises BrokenPipeError/SIGPIPE
+        # or deadlocks the server.
+        sys.stderr.buffer.write(b"\xff\xfe" * (70 * 1024) + b"\n")
+        sys.stderr.buffer.write(b"after-overlong: \xc3\x28\xa0\xa1\n")
+        sys.stderr.buffer.flush()
+        sys.stdout.write(json.dumps({
+            "jsonrpc": "2.0",
+            "id": msg_id,
+            "result": {"content": [{"type": "text", "text": "survived-stderr"}]}
+        }) + "\n")
+        sys.stdout.flush()
+"#,
+        )
+        .unwrap();
+
+        let cfg = json!({
+            "servers": {
+                "noisy": {
+                    "command": "python3",
+                    "args": [script.to_string_lossy()]
+                }
+            }
+        });
+        std::fs::write(dir.path().join("mcp.json"), serde_json::to_string(&cfg).unwrap()).unwrap();
+
+        let (manager, _proxies) =
+            McpManager::connect_from_config(dir.path(), &["noisy".to_string()])
+                .await
+                .unwrap();
+        let search_tool = manager.search_tool();
+        let call_tool = manager.call_tool();
+
+        search_tool.execute(HashMap::new()).await.unwrap();
+        for _ in 0..2 {
+            let mut args = HashMap::new();
+            args.insert("tool".to_string(), json!("mcp__noisy__noisy"));
+            args.insert("arguments".to_string(), json!({}));
+            let out = call_tool.execute(args).await.unwrap();
+            assert_eq!(out, "survived-stderr");
+        }
+    }
+
+    #[tokio::test]
+    async fn mcp_transport_marks_broken_on_mid_write_timeout_and_fails_closed() {
+        // Child deliberately never reads stdin so a >2 MiB payload blocks mid-write_all
+        // once the OS pipe buffer fills up.
+        let mut cmd = Command::new("python3");
+        cmd.args(["-c", "import time; time.sleep(10)"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        let mut child = cmd.spawn().unwrap();
+        let stdin = child.stdin.take().unwrap();
+        let stdout = child.stdout.take().unwrap();
+        let mut transport = McpTransport::new(stdin, stdout);
+
+        let huge_payload = json!({ "pad": "x".repeat(2 * 1024 * 1024) });
+        let timeout_err = transport
+            .call("huge", huge_payload, Duration::from_millis(50))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(timeout_err.contains("timed out"), "{timeout_err}");
+        assert!(
+            transport.broken,
+            "mid-write timeout must mark transport broken"
+        );
+
+        let call_err = transport
+            .call("next", json!({}), Duration::from_secs(1))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(call_err.contains("broken"), "{call_err}");
+
+        let notify_err = transport
+            .notify("notifications/test", None)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(notify_err.contains("broken"), "{notify_err}");
+
+        let read_err = transport
+            .read_frame_line()
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(read_err.contains("broken"), "{read_err}");
+
+        let send_err = transport
+            .send_json(&json!({"jsonrpc": "2.0", "method": "noop"}))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(send_err.contains("broken"), "{send_err}");
+
+        let _ = child.start_kill();
     }
 }

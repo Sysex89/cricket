@@ -7,7 +7,7 @@
 //! [`crate::session::Session::git_undo_stack`] so `/undo` survives `--resume`.
 
 use anyhow::{anyhow, bail, Context, Result};
-use std::io::Write;
+use std::io::{ErrorKind, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -75,6 +75,146 @@ pub fn git_repo_root(codebase_path: &Path) -> Option<PathBuf> {
 pub fn capture_tree(repo_root: &Path) -> Result<String> {
     let tmp_dir = tempfile::tempdir().context("Failed to create temp dir for git undo index")?;
     let index_path = tmp_dir.path().join("index");
+
+    // Seed the temporary index from the repository's real index (or HEAD if no
+    // index file exists yet) so tracked-but-gitignored files remain tracked
+    // across `git add -A` while untracked ignored files stay ignored.
+    let git_path_out = git_cmd(repo_root)
+        .args(["rev-parse", "--git-path", "index"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .context("Failed to locate git index path for undo snapshot")?;
+    if !git_path_out.status.success() {
+        let stderr = String::from_utf8_lossy(&git_path_out.stderr);
+        bail!("git rev-parse --git-path index failed: {}", stderr.trim());
+    }
+    let raw_index_path = String::from_utf8(git_path_out.stdout)
+        .context("Non-UTF-8 output from git rev-parse --git-path index")?;
+    let raw_index_path = raw_index_path.trim();
+    let real_index = if raw_index_path.is_empty() {
+        None
+    } else {
+        let p = PathBuf::from(raw_index_path);
+        Some(if p.is_absolute() {
+            p
+        } else {
+            repo_root.join(p)
+        })
+    };
+
+    let seed_tree = if let Some(real_index) = real_index.filter(|p| p.is_file()) {
+        // Materialize a tree from a temporary copy of the real index rather than
+        // running `git add -A` directly on the copy: copying `.git/index` gives
+        // the new file a fresher mtime while preserving old stat-cache entries,
+        // which breaks Git's racy-git check for same-second, same-size edits.
+        // Populating `index_path` via `git read-tree` zeroes all stat metadata.
+        let seed_index = tmp_dir.path().join("seed_index");
+        std::fs::copy(&real_index, &seed_index).with_context(|| {
+            format!(
+                "Failed to copy git index '{}' for undo snapshot",
+                real_index.display()
+            )
+        })?;
+        let rm_out = git_cmd(repo_root)
+            .env("GIT_INDEX_FILE", &seed_index)
+            .args([
+                "rm",
+                "-r",
+                "-f",
+                "--cached",
+                "--ignore-unmatch",
+                "-q",
+                "--",
+                ".cricket",
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .context("Failed to exclude .cricket from temp git undo index")?;
+        if !rm_out.status.success() {
+            let stderr = String::from_utf8_lossy(&rm_out.stderr);
+            bail!(
+                "git rm --cached .cricket for undo snapshot failed: {}",
+                stderr.trim()
+            );
+        }
+        let seed_tree_out = git_cmd(repo_root)
+            .env("GIT_INDEX_FILE", &seed_index)
+            .arg("write-tree")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .context("Failed to materialize seed tree from git index")?;
+        if seed_tree_out.status.success() {
+            let sha = String::from_utf8(seed_tree_out.stdout)
+                .context("Non-UTF-8 output from git write-tree (seed)")?
+                .trim()
+                .to_string();
+            is_valid_git_sha(&sha).then_some(sha)
+        } else {
+            // Fall back to HEAD if the user's real index has unmerged conflict stages.
+            git_cmd(repo_root)
+                .args(["rev-parse", "--verify", "-q", "HEAD"])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|_| "HEAD".to_string())
+        }
+    } else {
+        git_cmd(repo_root)
+            .args(["rev-parse", "--verify", "-q", "HEAD"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|_| "HEAD".to_string())
+    };
+
+    if let Some(treeish) = seed_tree {
+        let read_out = git_cmd(repo_root)
+            .env("GIT_INDEX_FILE", &index_path)
+            .args(["read-tree", &treeish])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .context("Failed to seed temp git index from tree")?;
+        if !read_out.status.success() {
+            let stderr = String::from_utf8_lossy(&read_out.stderr);
+            bail!(
+                "git read-tree for undo snapshot failed: {}",
+                stderr.trim()
+            );
+        }
+        if treeish == "HEAD" {
+            let rm_out = git_cmd(repo_root)
+                .env("GIT_INDEX_FILE", &index_path)
+                .args([
+                    "rm",
+                    "-r",
+                    "-f",
+                    "--cached",
+                    "--ignore-unmatch",
+                    "-q",
+                    "--",
+                    ".cricket",
+                ])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .output()
+                .context("Failed to exclude .cricket from temp git undo index")?;
+            if !rm_out.status.success() {
+                let stderr = String::from_utf8_lossy(&rm_out.stderr);
+                bail!(
+                    "git rm --cached .cricket for undo snapshot failed: {}",
+                    stderr.trim()
+                );
+            }
+        }
+    }
 
     let add_out = git_cmd(repo_root)
         .env("GIT_INDEX_FILE", &index_path)
@@ -189,7 +329,7 @@ pub fn restore_tree(repo_root: &Path, entry: &GitUndoEntry) -> Result<RestoreSum
             "diff-tree",
             "-r",
             "-z",
-            "--name-status",
+            "--raw",
             "--no-renames",
             &entry.before_tree,
             &entry.after_tree,
@@ -203,7 +343,8 @@ pub fn restore_tree(repo_root: &Path, entry: &GitUndoEntry) -> Result<RestoreSum
         bail!("git diff-tree failed: {}", stderr.trim());
     }
 
-    // Parse NUL-delimited pairs: `<status>\0<path>\0...`
+    // Parse NUL-delimited pairs:
+    // `:<old_mode> <new_mode> <old_sha> <new_sha> <status>\0<path>\0...`
     let mut fields = diff_out
         .stdout
         .split(|&b| b == 0)
@@ -212,15 +353,41 @@ pub fn restore_tree(repo_root: &Path, entry: &GitUndoEntry) -> Result<RestoreSum
     let mut to_restore: Vec<String> = Vec::new();
     let mut type_changed: Vec<String> = Vec::new();
 
-    while let Some(status_bytes) = fields.next() {
+    while let Some(meta_bytes) = fields.next() {
         let Some(path_bytes) = fields.next() else {
-            break;
+            bail!("Truncated git diff-tree --raw output");
         };
-        let status = std::str::from_utf8(status_bytes)
-            .context("Non-UTF-8 status in git diff-tree")?;
+        let meta = std::str::from_utf8(meta_bytes)
+            .context("Non-UTF-8 metadata in git diff-tree")?;
         let rel = std::str::from_utf8(path_bytes)
             .context("Non-UTF-8 path in git diff-tree")?;
+        let header = meta
+            .strip_prefix(':')
+            .ok_or_else(|| anyhow!("Unexpected git diff-tree --raw header: '{}'", meta))?;
+        let mut parts = header.split_whitespace();
+        let old_mode = parts
+            .next()
+            .ok_or_else(|| anyhow!("Missing old mode in git diff-tree --raw: '{}'", meta))?;
+        let new_mode = parts
+            .next()
+            .ok_or_else(|| anyhow!("Missing new mode in git diff-tree --raw: '{}'", meta))?;
+        let _old_sha = parts
+            .next()
+            .ok_or_else(|| anyhow!("Missing old SHA in git diff-tree --raw: '{}'", meta))?;
+        let _new_sha = parts
+            .next()
+            .ok_or_else(|| anyhow!("Missing new SHA in git diff-tree --raw: '{}'", meta))?;
+        let status = parts
+            .next()
+            .ok_or_else(|| anyhow!("Missing status in git diff-tree --raw: '{}'", meta))?;
+
         let _ = validate_rel_path(rel)?;
+        if old_mode == "160000" || new_mode == "160000" {
+            bail!(
+                "Cannot undo: nested git repository or submodule '{}' was changed; revert it manually.",
+                rel
+            );
+        }
         match status.chars().next() {
             Some('A') => to_remove.push(rel.to_string()),
             Some('M') | Some('D') => to_restore.push(rel.to_string()),
@@ -276,11 +443,20 @@ pub fn restore_tree(repo_root: &Path, entry: &GitUndoEntry) -> Result<RestoreSum
             .spawn()
             .context("Failed to spawn git checkout-index for undo restore")?;
 
+        let mut write_err: Option<std::io::Error> = None;
         if let Some(mut stdin) = child.stdin.take() {
             for rel in &to_restore {
-                stdin.write_all(rel.as_bytes())?;
-                stdin.write_all(&[0])?;
+                if let Err(e) = stdin
+                    .write_all(rel.as_bytes())
+                    .and_then(|()| stdin.write_all(&[0]))
+                {
+                    if e.kind() != ErrorKind::BrokenPipe {
+                        write_err = Some(e);
+                    }
+                    break;
+                }
             }
+            drop(stdin);
         }
 
         let out = child
@@ -289,6 +465,9 @@ pub fn restore_tree(repo_root: &Path, entry: &GitUndoEntry) -> Result<RestoreSum
         if !out.status.success() {
             let stderr = String::from_utf8_lossy(&out.stderr);
             bail!("git checkout-index failed: {}", stderr.trim());
+        }
+        if let Some(err) = write_err {
+            return Err(err).context("Failed to write paths to git checkout-index stdin");
         }
     }
 
@@ -970,5 +1149,303 @@ diff --git a/public_alias.txt b/public_alias.txt
         let sanitized = sanitize_unified_diff(&root, raw_diff).join("\n");
         assert!(!sanitized.contains("LEAKED_VIA_SYMLINK"), "got:\n{sanitized}");
         assert!(sanitized.contains("[secret file diff redacted]"));
+    }
+
+    #[test]
+    fn capture_and_restore_preserves_tracked_gitignored_files_and_excludes_untracked_ignored() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        init_repo(&root);
+
+        // (a) Commit a file first, then add a .gitignore rule matching it.
+        std::fs::write(root.join("committed_ignored.log"), "committed-v0\n").unwrap();
+        std::fs::write(root.join("app.txt"), "app-v0\n").unwrap();
+        assert!(git_cmd(&root).args(["add", "committed_ignored.log", "app.txt"]).output().unwrap().status.success());
+        assert!(git_cmd(&root).args(["commit", "-q", "-m", "init"]).output().unwrap().status.success());
+
+        std::fs::write(root.join(".gitignore"), "*.log\n").unwrap();
+        assert!(git_cmd(&root).args(["add", ".gitignore"]).output().unwrap().status.success());
+        assert!(git_cmd(&root).args(["commit", "-q", "-m", "ignore logs"]).output().unwrap().status.success());
+
+        // (b) Stage an ignored file via `git add -f`.
+        std::fs::write(root.join("staged_ignored.log"), "staged-v0\n").unwrap();
+        assert!(git_cmd(&root).args(["add", "-f", "staged_ignored.log"]).output().unwrap().status.success());
+
+        // Also force-stage a `.cricket/` file to verify `.cricket/` is always excluded.
+        std::fs::create_dir_all(root.join(".cricket")).unwrap();
+        std::fs::write(root.join(".cricket/state.txt"), "cricket-v0\n").unwrap();
+        assert!(git_cmd(&root).args(["add", "-f", ".cricket/state.txt"]).output().unwrap().status.success());
+
+        // (c) Create an untracked ignored file (must stay ignored).
+        std::fs::write(root.join("untracked_ignored.log"), "untracked-v0\n").unwrap();
+
+        let index_before = Sha256::digest(std::fs::read(root.join(".git/index")).unwrap());
+
+        let before_tree = capture_tree(&root).unwrap();
+
+        // Modifying ONLY an untracked ignored file must not change the snapshot tree.
+        std::fs::write(root.join("untracked_ignored.log"), "untracked-v1\n").unwrap();
+        assert_eq!(
+            capture_tree(&root).unwrap(),
+            before_tree,
+            "untracked ignored file must remain excluded from snapshot"
+        );
+
+        // Now mutate tracked-but-ignored files, `.cricket/state.txt`, and normal files.
+        std::fs::write(root.join("committed_ignored.log"), "committed-v1\n").unwrap();
+        std::fs::write(root.join("staged_ignored.log"), "staged-v1\n").unwrap();
+        std::fs::write(root.join(".cricket/state.txt"), "cricket-v1\n").unwrap();
+        std::fs::write(root.join("app.txt"), "app-v1\n").unwrap();
+
+        let after_tree = capture_tree(&root).unwrap();
+        assert_ne!(before_tree, after_tree);
+
+        let entry = GitUndoEntry {
+            before_tree,
+            after_tree,
+        };
+        let summary = restore_tree(&root, &entry).unwrap();
+        assert_eq!(
+            summary.restored,
+            vec!["app.txt", "committed_ignored.log", "staged_ignored.log"]
+        );
+        assert!(summary.removed.is_empty());
+
+        assert_eq!(
+            std::fs::read_to_string(root.join("committed_ignored.log")).unwrap(),
+            "committed-v0\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("staged_ignored.log")).unwrap(),
+            "staged-v0\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("untracked_ignored.log")).unwrap(),
+            "untracked-v1\n",
+            "untracked ignored file must not be touched by undo"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join(".cricket/state.txt")).unwrap(),
+            "cricket-v1\n",
+            ".cricket/ must never be reverted even if tracked in the real index"
+        );
+        let index_after = Sha256::digest(std::fs::read(root.join(".git/index")).unwrap());
+        assert_eq!(index_before, index_after, "real .git/index must never be modified");
+
+        // Also verify deleting a tracked-but-gitignored file is undone cleanly.
+        let before_del = capture_tree(&root).unwrap();
+        std::fs::remove_file(root.join("committed_ignored.log")).unwrap();
+        let after_del = capture_tree(&root).unwrap();
+        assert_ne!(before_del, after_del);
+        restore_tree(
+            &root,
+            &GitUndoEntry {
+                before_tree: before_del,
+                after_tree: after_del,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(root.join("committed_ignored.log")).unwrap(),
+            "committed-v0\n"
+        );
+    }
+
+    #[test]
+    fn capture_and_restore_works_on_unborn_repo() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        init_repo(&root);
+
+        // No commits and no `.git/index` yet.
+        assert!(!root.join(".git/index").exists());
+        std::fs::write(root.join("draft.txt"), "v0\n").unwrap();
+        let before_tree = capture_tree(&root).unwrap();
+
+        std::fs::write(root.join("draft.txt"), "v1\n").unwrap();
+        std::fs::write(root.join("extra.txt"), "added\n").unwrap();
+        let after_tree = capture_tree(&root).unwrap();
+
+        let summary = restore_tree(
+            &root,
+            &GitUndoEntry {
+                before_tree,
+                after_tree,
+            },
+        )
+        .unwrap();
+        assert_eq!(summary.restored, vec!["draft.txt"]);
+        assert_eq!(summary.removed, vec!["extra.txt"]);
+        assert_eq!(std::fs::read_to_string(root.join("draft.txt")).unwrap(), "v0\n");
+        assert!(!root.join("extra.txt").exists());
+        assert!(!root.join(".git/index").exists());
+
+        // Unborn repo with a force-staged ignored file (`.git/index` exists, still no HEAD).
+        std::fs::write(root.join(".gitignore"), "*.secret\n").unwrap();
+        std::fs::write(root.join("forced.secret"), "s0\n").unwrap();
+        assert!(git_cmd(&root).args(["add", "-f", "forced.secret"]).output().unwrap().status.success());
+
+        let before2 = capture_tree(&root).unwrap();
+        std::fs::write(root.join("forced.secret"), "s1\n").unwrap();
+        let after2 = capture_tree(&root).unwrap();
+        restore_tree(
+            &root,
+            &GitUndoEntry {
+                before_tree: before2,
+                after_tree: after2,
+            },
+        )
+        .unwrap();
+        assert_eq!(std::fs::read_to_string(root.join("forced.secret")).unwrap(), "s0\n");
+    }
+
+    #[test]
+    fn restore_tree_fails_closed_on_changed_or_added_gitlink_without_mutating_workspace() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        init_repo(&root);
+
+        // Set up an initial tracked file and a nested git repo committed as a 160000 gitlink.
+        std::fs::write(root.join("keep.txt"), "v0\n").unwrap();
+        let sub = root.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        init_repo(&sub);
+        std::fs::write(sub.join("inner.txt"), "inner-v0\n").unwrap();
+        assert!(git_cmd(&sub).args(["add", "inner.txt"]).output().unwrap().status.success());
+        assert!(git_cmd(&sub).args(["commit", "-q", "-m", "sub init"]).output().unwrap().status.success());
+
+        assert!(git_cmd(&root).args(["add", "keep.txt", "sub"]).output().unwrap().status.success());
+        assert!(git_cmd(&root).args(["commit", "-q", "-m", "root init"]).output().unwrap().status.success());
+
+        // Case A: modified gitlink (160000 -> 160000) alongside regular edits and a new file.
+        let before_mod = capture_tree(&root).unwrap();
+        std::fs::write(root.join("keep.txt"), "v1\n").unwrap();
+        std::fs::write(root.join("new_file.txt"), "created\n").unwrap();
+        std::fs::write(sub.join("inner.txt"), "inner-v1\n").unwrap();
+        assert!(git_cmd(&sub).args(["add", "inner.txt"]).output().unwrap().status.success());
+        assert!(git_cmd(&sub).args(["commit", "-q", "-m", "sub v1"]).output().unwrap().status.success());
+        let after_mod = capture_tree(&root).unwrap();
+
+        let err = restore_tree(
+            &root,
+            &GitUndoEntry {
+                before_tree: before_mod,
+                after_tree: after_mod,
+            },
+        )
+        .unwrap_err()
+        .to_string();
+        assert_eq!(
+            err,
+            "Cannot undo: nested git repository or submodule 'sub' was changed; revert it manually."
+        );
+        // Must have failed BEFORE mutating any other files.
+        assert_eq!(std::fs::read_to_string(root.join("keep.txt")).unwrap(), "v1\n");
+        assert!(root.join("new_file.txt").exists());
+        assert_eq!(std::fs::read_to_string(sub.join("inner.txt")).unwrap(), "inner-v1\n");
+
+        // Case B: newly added nested git repo (000000 -> 160000, status A).
+        let before_add = capture_tree(&root).unwrap();
+        std::fs::write(root.join("keep.txt"), "v2\n").unwrap();
+        let nested_new = root.join("nested_new");
+        std::fs::create_dir_all(&nested_new).unwrap();
+        init_repo(&nested_new);
+        std::fs::write(nested_new.join("important.txt"), "precious\n").unwrap();
+        assert!(git_cmd(&nested_new).args(["add", "important.txt"]).output().unwrap().status.success());
+        assert!(git_cmd(&nested_new).args(["commit", "-q", "-m", "nested init"]).output().unwrap().status.success());
+        let after_add = capture_tree(&root).unwrap();
+
+        let err_add = restore_tree(
+            &root,
+            &GitUndoEntry {
+                before_tree: before_add,
+                after_tree: after_add,
+            },
+        )
+        .unwrap_err()
+        .to_string();
+        assert_eq!(
+            err_add,
+            "Cannot undo: nested git repository or submodule 'nested_new' was changed; revert it manually."
+        );
+        // Nested repo must NOT have been deleted by remove_dir_all, and keep.txt untouched.
+        assert_eq!(
+            std::fs::read_to_string(nested_new.join("important.txt")).unwrap(),
+            "precious\n"
+        );
+        assert_eq!(std::fs::read_to_string(root.join("keep.txt")).unwrap(), "v2\n");
+    }
+
+    #[test]
+    fn restore_tree_reaps_checkout_index_and_surfaces_stderr_on_broken_pipe() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        init_repo(&root);
+
+        // Create >600 files with long paths (~150 bytes each => >90 KiB total,
+        // exceeding the 64 KiB Linux pipe buffer) so early child exit triggers
+        // EPIPE while `restore_tree` is still writing paths to `checkout-index --stdin`.
+        let sub_dir = root.join(format!("dir_{}", "a".repeat(120)));
+        std::fs::create_dir_all(&sub_dir).unwrap();
+        let count = 650usize;
+        for i in 0..count {
+            std::fs::write(
+                sub_dir.join(format!("file_{i:04}.txt")),
+                format!("before-{i}\n"),
+            )
+            .unwrap();
+        }
+
+        let before_tree = capture_tree(&root).unwrap();
+
+        // Find the loose blob SHA for the first file in `before_tree` and remove it
+        // after capturing `after_tree` so `checkout-index` fails immediately on the
+        // very first path while `diff-tree` and `read-tree` still succeed.
+        let first_rel = format!("dir_{}/file_0000.txt", "a".repeat(120));
+        let blob_out = git_cmd(&root)
+            .args(["rev-parse", &format!("{before_tree}:{first_rel}")])
+            .output()
+            .unwrap();
+        assert!(blob_out.status.success());
+        let blob_sha = String::from_utf8(blob_out.stdout).unwrap().trim().to_string();
+
+        for i in 0..count {
+            std::fs::write(
+                sub_dir.join(format!("file_{i:04}.txt")),
+                format!("after-{i}\n"),
+            )
+            .unwrap();
+        }
+        let after_tree = capture_tree(&root).unwrap();
+
+        let loose_blob = root
+            .join(".git/objects")
+            .join(&blob_sha[..2])
+            .join(&blob_sha[2..]);
+        assert!(loose_blob.is_file(), "expected loose blob at {}", loose_blob.display());
+        // Make writable before removing (git writes loose objects 0o444).
+        let mut perms = std::fs::metadata(&loose_blob).unwrap().permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        perms.set_readonly(false);
+        std::fs::set_permissions(&loose_blob, perms).unwrap();
+        std::fs::remove_file(&loose_blob).unwrap();
+
+        let err = restore_tree(
+            &root,
+            &GitUndoEntry {
+                before_tree,
+                after_tree,
+            },
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("git checkout-index failed:"),
+            "expected git checkout-index stderr instead of BrokenPipe, got: {err}"
+        );
+        assert!(
+            !err.to_ascii_lowercase().contains("broken pipe"),
+            "must surface git stderr rather than BrokenPipe, got: {err}"
+        );
     }
 }
