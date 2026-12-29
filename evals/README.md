@@ -8,6 +8,7 @@ Minimal eval suite for Cricket. Each task runs in a fresh disposable copy of the
 - `results/` - structured JSON results written by the runner (timestamped).
 - `transcripts/` - captured setup, agent, grader, and cleanup output.
 - `run.sh` / `runner.py` - shell entrypoint and Python standard-library runner.
+- `BASELINE.md` - the standard measure: how to run it, its rules, and the current scores per model.
 - `test_runner.py` - offline regression test using fake agent and grader executables.
 
 ## Quick start
