@@ -36,7 +36,9 @@ def ignored_copy(directory: str, names: list[str], repo_root: Path) -> set[str]:
         excluded.update({".git", "target", ".cricket"})
     if current == repo_root / "evals":
         # The hard tasks' hidden tests and solutions are nobody's reading matter.
-        excluded.update({"results", "transcripts", "hard"})
+        # Their own test goes too: without them it fails, and with it every
+        # Python change an agent makes looks broken.
+        excluded.update({"results", "transcripts", "hard", "test_hard_tasks.py"})
     ignored = {name for name in names if name in excluded}
     ignored.update(name for name in names if (current / name).is_symlink())
     ignored.update(name for name in names if name.startswith(".env."))

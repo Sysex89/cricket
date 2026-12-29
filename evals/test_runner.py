@@ -78,6 +78,14 @@ assert os.environ.get('HOME', '').endswith('grader-home')
 """)
         return repo, agent, outside
 
+    def test_workspace_leaves_out_the_hard_tasks_and_the_test_that_needs_them(self):
+        """That test fails without them, and the verify gate runs every test it finds."""
+        repo = Path(runner.__file__).resolve().parent.parent
+        names = [path.name for path in (repo / "evals").iterdir()]
+        left_out = runner.ignored_copy(str(repo / "evals"), names, repo)
+        self.assertLessEqual({"hard", "test_hard_tasks.py"}, left_out)
+        self.assertNotIn("test_runner.py", left_out)
+
     def test_success_multiple_task_isolation_credentials_and_symlinks(self):
         with tempfile.TemporaryDirectory(prefix="cricket-eval-test-") as temp:
             base = Path(temp)

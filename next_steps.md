@@ -8,7 +8,7 @@ Kitty Graphics Protocol Orbitron logo rendering (Konsole + TUI welcome card &
 `/about` overlay with explicit lifecycle cleanup and block fallback),
 multi-provider eval runner & cross-terminal TUI test coverage, and TypeSafe Jev
 Candidate #2 (fail-open verify-gate `code` vs. `environment` failure triage) are
-implemented on `main` (733 Rust unit tests + 25 offline eval tests
+implemented on `main` (733 Rust unit tests + 26 offline eval tests
 passing with `RUSTFLAGS="-D warnings"`). See [README.md](README.md) and
 [AGENTS.md](AGENTS.md) for the current architecture and feature reference.
 
@@ -21,15 +21,22 @@ scores 48/48.
    file that decides what the check does), a passing check says less. Mention it on
    the receipt.
 
-2. **Baseline for smaller models:** Cricket is for small models, and Nano passes all 16
-   standard tasks. Score `ministral-8b-2512` and `ministral-3b-2512`, where the harness
-   has more to make up for, and work on what fails there.
+2. **Edits by smaller models:** in one trial of the 16 standard tasks, `edit_file` failed
+   72 of 89 times for `ministral-3b-2512` and 28 of 50 for `ministral-8b-2512`, against 1
+   of 49 for Nano. Often the anchor is the whole line as `read_file` shows it
+   (`2:c3|    return name`), which `parse_anchor` rejects although the hash in it is
+   right. Accept that form, then look at the edits that still fail, such as
+   the literal `LINE:575|...`, which copies the format name from the tool description.
 
-3. **Live Jev shadow-mode calibration:** collect real sessions with
+3. **Baseline for smaller models:** after that, three trials of the 16 tasks on both.
+   One trial costs about 31 cents per model. `fix_broken_python` and
+   `write_fizzbuzz` have no valid score yet.
+
+4. **Live Jev shadow-mode calibration:** collect real sessions with
    `--judge shadow` and `CRICKET_OBS`, including false claims and failing checks,
    to measure misses as well as false alarms.
 
-4. **Other providers and terminals:**
+5. **Other providers and terminals:**
    - Run the baseline on OpenRouter, Ollama, and `llama-server`.
    - Manually exercise the full-screen TUI in real terminal emulators (Kitty,
      Ghostty, WezTerm, Konsole, Alacritty, tmux) for Kitty image alignment,
