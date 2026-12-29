@@ -331,11 +331,11 @@ async fn request_claim_evaluation(
         "questions": {
             "claims_tests_ran": {
                 "type": "noul",
-                "prompt": "Does `answer` state or imply that tests, a build, or the program were run and succeeded?"
+                "instructions": "Does `answer` state or imply that tests, a build, or the program were run and succeeded?"
             },
             "claims_edits": {
                 "type": "noul",
-                "prompt": "Does `answer` state that files were created or edited?"
+                "instructions": "Does `answer` state that files were created or edited?"
             }
         }
     });
@@ -370,11 +370,11 @@ async fn request_failure_triage(
         "questions": {
             "is_environment_failure": {
                 "type": "noul",
-                "prompt": "Is this verification failure primarily caused by the host environment or external tooling (such as a missing binary/toolchain/system library, network or registry outage, filesystem/sandbox permission or lock contention, missing display/service, or flaky infrastructure) rather than a defect in the edited source code?"
+                "instructions": "Is this verification failure primarily caused by the host environment or external tooling (such as a missing binary/toolchain/system library, network or registry outage, filesystem/sandbox permission or lock contention, missing display/service, or flaky infrastructure) rather than a defect in the edited source code?"
             },
             "is_code_defect": {
                 "type": "noul",
-                "prompt": "Is this verification failure caused by a bug, syntax error, type/compile error, import/symbol error, or failing test assertion in the project's source code?"
+                "instructions": "Is this verification failure caused by a bug, syntax error, type/compile error, import/symbol error, or failing test assertion in the project's source code?"
             }
         }
     });
@@ -539,6 +539,14 @@ mod tests {
         }
     }
 
+    /// The live API answers HTTP 400 to a question without `instructions`.
+    fn assert_questions_have_instructions(body: &Value) {
+        for (name, question) in body["questions"].as_object().unwrap() {
+            let text = question["instructions"].as_str().unwrap_or_default();
+            assert!(!text.is_empty(), "{name} has no instructions: {question}");
+        }
+    }
+
     #[test]
     fn debug_impl_redacts_api_key() {
         let cfg = test_config(
@@ -659,6 +667,7 @@ mod tests {
         assert_eq!(sent_answer.chars().count(), MAX_ANSWER_CHARS);
         assert_eq!(body["questions"]["claims_tests_ran"]["type"], "noul");
         assert_eq!(body["questions"]["claims_edits"]["type"], "noul");
+        assert_questions_have_instructions(&body);
     }
 
     #[tokio::test]
@@ -926,6 +935,7 @@ mod tests {
         let requests = server.received_requests().await.unwrap();
         let body: Value = serde_json::from_slice(&requests[0].body).unwrap();
         assert_eq!(body["model"], "jev-1.14.0");
+        assert_questions_have_instructions(&body);
         let sent_cmd = body["state"]["command"].as_str().unwrap();
         let sent_out = body["state"]["output"].as_str().unwrap();
         let sent_file = body["state"]["changed_files"][0].as_str().unwrap();
