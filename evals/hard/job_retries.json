@@ -1,0 +1,13 @@
+{
+  "id": "job_retries",
+  "name": "A new state that reaches every module of a Rust crate",
+  "project": "evals/hard/job_retries/project",
+  "prompt": "Add retries to this job queue, as described under \"Retries\" in DESIGN.md. The part above it describes what exists today and must keep working, including reading files written by today's version. Do not change DESIGN.md or the existing tests; add tests of your own.",
+  "graders": [
+    {
+      "type": "shell",
+      "cmd": "python3 -B \"$EVAL_FIXTURE/check.py\""
+    }
+  ],
+  "timeout_seconds": 900
+}

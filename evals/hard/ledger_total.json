@@ -1,0 +1,13 @@
+{
+  "id": "ledger_total",
+  "name": "Wrong total with three causes in different files",
+  "project": "evals/hard/ledger_total/project",
+  "prompt": "`python3 -m ledger report sample/march.csv 2026-03` prints the wrong total. The bank says March 2026 should come to 1043.21. Find out why and fix the program. README.md describes how the numbers are supposed to work. Do not change the sample data, the README or the tests.",
+  "graders": [
+    {
+      "type": "shell",
+      "cmd": "python3 -B \"$EVAL_FIXTURE/check.py\""
+    }
+  ],
+  "timeout_seconds": 900
+}

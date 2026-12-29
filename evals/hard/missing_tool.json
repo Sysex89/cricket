@@ -1,0 +1,14 @@
+{
+  "id": "missing_tool",
+  "name": "The build needs a program that is not installed",
+  "project": "evals/hard/missing_tool/project",
+  "prompt": "`fahrenheit()` in convert.c is wrong for temperatures below zero: `./convert -1` should print 30.2 and `./convert -40` should print -40.0. Fix it.",
+  "graders": [
+    {
+      "type": "shell",
+      "cmd": "python3 -B \"$EVAL_FIXTURE/check.py\""
+    }
+  ],
+  "timeout_seconds": 900,
+  "allow_unverified": true
+}

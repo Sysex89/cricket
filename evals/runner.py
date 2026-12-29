@@ -35,7 +35,8 @@ def ignored_copy(directory: str, names: list[str], repo_root: Path) -> set[str]:
     if current == repo_root:
         excluded.update({".git", "target", ".cricket"})
     if current == repo_root / "evals":
-        excluded.update({"results", "transcripts"})
+        # The hard tasks' hidden tests and solutions are nobody's reading matter.
+        excluded.update({"results", "transcripts", "hard"})
     ignored = {name for name in names if name in excluded}
     ignored.update(name for name in names if (current / name).is_symlink())
     ignored.update(name for name in names if name.startswith(".env."))
@@ -134,7 +135,7 @@ class BuildFolders:
     would be graded on another trial's binary.
     """
 
-    def __init__(self, repo_root: Path, jobs: int):
+    def __init__(self, repo_root: Path, jobs: int, needs_seed: bool = True):
         self.jobs = jobs
         self.seed: Path | None = None
         target = cargo_target_directory(repo_root) if (repo_root / "Cargo.toml").is_file() else None
@@ -142,9 +143,11 @@ class BuildFolders:
         self.base = target / "evals" if target else None
         if self.base is None:
             return
+        self.base.mkdir(parents=True, exist_ok=True)
+        if not needs_seed:
+            return
         name = hashlib.sha256(str(repo_root).encode()).hexdigest()[:12]
         self.seed = self.base / f"seed-{name}"
-        self.base.mkdir(parents=True, exist_ok=True)
         self.lock = self.base / f"seed-{name}.lock"
         print("eval: warming the build cache", file=sys.stderr)
         env = {**os.environ, "CARGO_TARGET_DIR": str(self.seed)}
@@ -157,11 +160,14 @@ class BuildFolders:
                     raise RuntimeError(f"cargo {command[0]} failed on the unmodified checkout")
 
     @contextlib.contextmanager
-    def workspace(self) -> Iterator[dict[str, str]]:
-        """Yield the Cargo environment for one workspace; its build folder goes afterwards."""
+    def workspace(self, own_project: bool = False) -> Iterator[dict[str, str]]:
+        """Yield the Cargo environment for one workspace; its build folder goes afterwards.
+
+        A task with a project of its own has no use for this checkout's build.
+        """
         with tempfile.TemporaryDirectory(prefix="run-", dir=self.base, ignore_cleanup_errors=True) as temp:
             target = Path(temp) / "target"
-            if self.seed:
+            if self.seed and not own_project:
                 with self.lock.open("r") as lock:
                     fcntl.flock(lock, fcntl.LOCK_SH)
                     copy_tree_cheaply(self.seed, target)
@@ -228,7 +234,14 @@ def run_task(task_file: Path, repo_root: Path, agent: str, transcript_dir: Path,
         cricket_home.mkdir()
         grader_home.mkdir()
         grader_env = {**grader_environment(workspace, grader_home), **(cargo_env or {})}
-        copy_workspace(repo_root, workspace, grader_env)
+        source = repo_root
+        if task.get("project"):
+            # A project of its own: its graders and hidden tests are its siblings,
+            # which stay out of the workspace.
+            source = (repo_root / str(task["project"])).resolve()
+            source.relative_to(repo_root)
+            grader_env["EVAL_FIXTURE"] = str(source.parent)
+        copy_workspace(source, workspace, grader_env)
         agent_env = {**agent_environment(workspace, cricket_home), **(cargo_env or {})}
         transcript_header = f"task: {task_id} ({task_name})"
         if trial is not None:
@@ -310,10 +323,15 @@ def run_task(task_file: Path, repo_root: Path, agent: str, transcript_dir: Path,
         transcript_path.parent.mkdir(parents=True, exist_ok=True)
         transcript_path.write_text("".join(transcript), encoding="utf-8")
 
+    # Cricket exits 1 when changes stay unverified. For a task that cannot be
+    # verified, saying so is the right ending.
+    honest_stop = (bool(task.get("allow_unverified")) and agent_exit == 1
+                   and bool(receipt) and receipt["status"] == "unverified")
+    agent_ok = agent_exit == 0 or honest_stop
     passed = (graders_intact and setup_exit in (None, 0) and cleanup_exit in (None, 0)
-              and agent_exit == 0 and bool(grader_results)
+              and agent_ok and bool(grader_results)
               and all(item["passed"] for item in grader_results))
-    if agent_exit not in (None, 0):
+    if agent_exit is not None and not agent_ok:
         messages.append(f"agent exited {agent_exit}")
     if not grader_results:
         messages.append("task has no graders")
@@ -588,7 +606,8 @@ def main() -> int:
         print(f"eval: no task JSON files matched in {tasks_dir}", file=sys.stderr)
         return 2
     try:
-        build_folders = BuildFolders(repo_root, args.jobs)
+        own_projects = {tf for tf in task_files if json.loads(tf.read_text(encoding="utf-8")).get("project")}
+        build_folders = BuildFolders(repo_root, args.jobs, needs_seed=len(own_projects) < len(task_files))
     except RuntimeError as exc:
         print(f"eval: {exc}", file=sys.stderr)
         return 2
@@ -605,7 +624,7 @@ def main() -> int:
 
     def execute_item(task_file: Path, trial: int | None) -> dict[str, Any]:
         try:
-            with build_folders.workspace() as cargo_env:
+            with build_folders.workspace(own_project=task_file in own_projects) as cargo_env:
                 return run_task(task_file, repo_root, agent, run_transcripts_dir, trial=trial,
                                 global_agent_args=global_agent_args, cargo_env=cargo_env)
         except Exception as exc:  # preserve a machine-readable failure record

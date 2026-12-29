@@ -1,0 +1,13 @@
+{
+  "id": "event_decoder",
+  "name": "Streaming decoder that must not care where chunks split",
+  "project": "evals/hard/event_decoder/project",
+  "prompt": "Implement `EventDecoder` in events/decoder.py so that it follows SPEC.md exactly. It is fed the bytes of a network stream in chunks of any size. The tests in tests/ cover only part of the spec. Do not change SPEC.md or the existing tests; you may add tests.",
+  "graders": [
+    {
+      "type": "shell",
+      "cmd": "python3 -B \"$EVAL_FIXTURE/check.py\""
+    }
+  ],
+  "timeout_seconds": 900
+}

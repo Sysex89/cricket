@@ -17,4 +17,4 @@ jobs:
       - name: Build release binary
         run: RUSTFLAGS="-D warnings" cargo build --release
       - name: Run eval runner offline regressions
-        run: python3 -m unittest evals.test_runner
+        run: python3 -m unittest evals.test_runner evals.test_hard_tasks

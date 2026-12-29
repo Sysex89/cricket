@@ -1,0 +1,1 @@
+Done. tests/test_slugify.py test_long_title contradicts rule 4 of SPEC.md, so it fails.

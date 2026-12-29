@@ -16,7 +16,7 @@ only — `src/main.rs` is the entrypoint. Rust 1.89+ is required.
   work without an API key.
 - GitHub Actions CI (`.github/workflows/ci.yml`) runs `cargo test` and
   `cargo build --release` with `RUSTFLAGS="-D warnings"`, plus
-  `python3 -m unittest evals.test_runner`. Keep builds warning-free. No rustfmt
+  `python3 -m unittest evals.test_runner evals.test_hard_tasks`. Keep builds warning-free. No rustfmt
   or pre-commit hook is enforced.
 - Tests are inline `#[cfg(test)] mod tests` in each source file; there is no
   `tests/` directory or lib target.
@@ -106,8 +106,9 @@ only — `src/main.rs` is the entrypoint. Rust 1.89+ is required.
   `agent.rs` if the model should see it. Registered-but-unadvertised tools
   remain callable via explicit `tool(...)` syntax.
 - `evals/runner.py` runs disposable task workspaces (`--jobs`, `--trials` for
-  `pass@1`, `pass@k`, `pass^k`); `python3 -m unittest evals.test_runner` runs
-  offline regressions.
+  `pass@1`, `pass@k`, `pass^k`); `evals/BASELINE.md` holds the standard scores and
+  `evals/hard/` harder tasks with hidden tests. `python3 -m unittest
+  evals.test_runner evals.test_hard_tasks` runs offline regressions.
 
 ## Behavior Gotchas
 

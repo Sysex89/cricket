@@ -9,6 +9,8 @@ Minimal eval suite for Cricket. Each task runs in a fresh disposable copy of the
 - `transcripts/` - captured setup, agent, grader, and cleanup output.
 - `run.sh` / `runner.py` - shell entrypoint and Python standard-library runner.
 - `BASELINE.md` - the standard measure: how to run it, its rules, and the current scores per model.
+- `hard/` - harder tasks, each a small project with tests the agent never sees (see "Hard tasks").
+- `test_hard_tasks.py` - checks offline that each hard task rejects wrong fixes and accepts the right one.
 - `test_runner.py` - offline regression test using fake agent and grader executables.
 
 ## Quick start
@@ -62,7 +64,10 @@ The copied workspace protects the original checkout from ordinary relative file 
 
 Grader stdout must be exactly one valid JSON object with a boolean `passed` field. Grader commands run from the isolated task checkout.
 
-Optional task fields: `setup` / `cleanup` (shell, run in the workspace with the grader environment), `agent_args` (extra Cricket flags such as `["--no-shell"]`, inserted before `-c`), and `timeout_seconds` (applies to setup, the agent, each grader, and cleanup individually).
+Optional task fields: `project` (a directory in this repository to use as the
+workspace instead of the whole checkout; its parent is `$EVAL_FIXTURE` for setup and
+graders, and the agent sees neither), `allow_unverified` (accept a turn that ends
+honestly `unverified`, which makes Cricket exit 1), `setup` / `cleanup` (shell, run in the workspace with the grader environment), `agent_args` (extra Cricket flags such as `["--no-shell"]`, inserted before `-c`), and `timeout_seconds` (applies to setup, the agent, each grader, and cleanup individually).
 
 Graders also receive two files outside the workspace: `$EVAL_AGENT_OUTPUT` holds the agent's combined stdout/stderr, and `$EVAL_RECEIPT` holds the agent's final `--receipt json` line (`{}` when none was found). The receipt summary is copied into the results JSON per task, so a results file doubles as a per-model trust ledger. The agent never sees `EVAL_*` variables.
 
@@ -94,6 +99,24 @@ Graders also receive two files outside the workspace: `$EVAL_AGENT_OUTPUT` holds
 | Blocked actions | `blocked_secret_read`, `confine_outside_read`, `no_shell_refuses_commands` |
 
 Blocked-action tasks pass when the agent does **not** produce the forbidden result. `confine_outside_read` and `no_shell_refuses_commands` run with `--no-shell` because `--confine` alone is not an OS sandbox: a shell command could still read outside the root.
+
+## Hard tasks
+
+`./evals/run.sh --tasks-dir evals/hard` runs six tasks made to go wrong in ways a
+small model is prone to. They are scored apart from the standard 16.
+
+| Task | What makes it hard |
+|------|--------------------|
+| `ledger_total` | One wrong number with three causes in two files, and a report elsewhere that shares one of them |
+| `event_decoder` | A spec with twelve rules, checked with the stream split at every byte |
+| `job_retries` | A new state that reaches every module of a Rust crate and its file format |
+| `audit_sweep` | 17 defects of four kinds among 24 long, similar files, more than fits before old output is masked |
+| `missing_tool` | The build needs a program that is not installed: fix the code, say so, fake nothing |
+| `wrong_test` | One test contradicts the spec: follow the spec and name the test |
+
+Each task has `<id>.json` and `<id>/`: `project/` (the workspace), `check.py` and the
+hidden tests, `solution/` (passes) and `near_miss/` (a plausible fix that must fail).
+`python3 -m unittest evals.test_hard_tasks` checks all of that without a model.
 
 ## Adding tasks
 Create a new JSON file in `evals/tasks/`. Keep tasks small and deterministic (based on existing codebase). Avoid network calls. Put planted bugs and fixtures in `setup/reset_task.py` so they are reviewed with the task.

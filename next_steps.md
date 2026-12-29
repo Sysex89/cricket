@@ -8,7 +8,7 @@ Kitty Graphics Protocol Orbitron logo rendering (Konsole + TUI welcome card &
 `/about` overlay with explicit lifecycle cleanup and block fallback),
 multi-provider eval runner & cross-terminal TUI test coverage, and TypeSafe Jev
 Candidate #2 (fail-open verify-gate `code` vs. `environment` failure triage) are
-implemented on `main` (726 Rust unit tests + 17 offline eval-runner tests
+implemented on `main` (729 Rust unit tests + 24 offline eval tests
 passing with `RUSTFLAGS="-D warnings"`). See [README.md](README.md) and
 [AGENTS.md](AGENTS.md) for the current architecture and feature reference.
 
@@ -17,19 +17,15 @@ passing with `RUSTFLAGS="-D warnings"`). See [README.md](README.md) and
 [evals/BASELINE.md](evals/BASELINE.md) is the standard measure. Mistral 5 Nano and
 Flash both score 48/48.
 
-1. **Harder eval tasks:** bugs that span files and tasks whose first attempt
-   usually fails its checks, so the suite can show an improvement and Jev's
-   failure triage gets data.
+1. **Score the hard tasks:** run `./evals/run.sh --tasks-dir evals/hard` on both
+   models and add the results to the baseline. If a task passes or fails every time
+   on both, adjust it.
 
-2. **Findings from the baseline runs:**
-   - Mistral 5 Flash refuses Cricket's temperature, so the first request of every
-     run is rejected and sent again. Only Nano is listed in `has_fixed_temperature`.
-   - Old tool output is masked from 32k tokens even on 1M-context models. In the
-     one run that hit the step limit it was masked 53 times, and 86 of 382 file
-     reads repeated an earlier one. Whether a higher limit helps is untested.
-   - Receipts do not count a `git commit` as a change, which causes both of Jev's
-     false flags.
-   - `--judge` without `TYPESAFE_API_URL` is skipped with no visible message.
+2. **Measure the masking fix:** history is no longer masked on every step once a
+   context passes the threshold. Compare tool calls and pass rate on
+   `add_file_size_tool` and `audit_sweep` with commit `c49783a`. Then try a higher
+   threshold (`-- --compact-threshold 96000`); 32k tokens is the default even on
+   1M-context models.
 
 3. **Live Jev shadow-mode calibration:** collect real sessions with
    `--judge shadow` and `CRICKET_OBS`, including false claims and failing checks,

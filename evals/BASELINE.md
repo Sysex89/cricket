@@ -82,6 +82,6 @@ code defect (0.93), which is arguable, since the race was in the project's tests
 ## Limits
 
 - Both models pass everything, so the suite can show a regression but not an
-  improvement. It needs harder tasks for that.
+  improvement. The tasks in `evals/hard` are for that; they have no scores yet.
 - Three trials are few: a task that fails one time in five passes 3/3 about half
   the time.

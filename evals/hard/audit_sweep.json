@@ -1,0 +1,14 @@
+{
+  "id": "audit_sweep",
+  "name": "Find the defects among 24 similar files",
+  "project": "evals/hard/audit_sweep/project",
+  "prompt": "Some functions in app/handlers do not follow docs/AUDIT.md. Find every one and fix it. Functions that already follow it must stay as they are. `python3 -m unittest` covers only two of the modules. Do not change app/db.py, app/audit.py, the docs or the existing tests.",
+  "graders": [
+    {
+      "type": "shell",
+      "cmd": "python3 -B \"$EVAL_FIXTURE/check.py\""
+    }
+  ],
+  "timeout_seconds": 900,
+  "setup": "python3 -B \"$EVAL_FIXTURE/build.py\" . && git add -A && git commit --quiet -m \"app\""
+}
