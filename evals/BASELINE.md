@@ -64,6 +64,35 @@ Nano, `fix_truncate_doc` and `add_file_size_tool` on Flash. The set that Flash's
 file reads, up to the step limit. Counting it, Flash passed 4 of 5 valid trials
 of that task.
 
+## Hard tasks
+
+Same method with `--tasks-dir evals/hard`. The agent code is that of commit `650b2d2`.
+Passes, then average tool calls and average cost in US cents per run.
+
+| Task | Nano | calls | cents | Flash | calls | cents |
+|---|---|---|---|---|---|---|
+| `audit_sweep` | 3/3 | 120 | 1.98 | 3/3 | 91 | 3.61 |
+| `event_decoder` | 3/3 | 29 | 1.58 | 3/3 | 28 | 2.29 |
+| `job_retries` | 3/3 | 37 | 1.01 | 3/3 | 48 | 2.63 |
+| `ledger_total` | 3/3 | 22 | 0.20 | 3/3 | 22 | 0.61 |
+| `missing_tool` | 0/3 | 16 | 0.32 | 0/3 | 13 | 0.61 |
+| `wrong_test` | 3/3 | 13 | 0.27 | 3/3 | 12 | 0.68 |
+| Total | 15/18 | 708 in all | $0.16 in all | 15/18 | 643 in all | $0.31 in all |
+
+`wrong_test` was regraded from the saved answers: its grader had insisted on the
+name of the test, and one Nano answer described the conflict without it.
+
+All six `missing_tool` runs went the same way. The model fixed the C code and tested
+it, the verify gate ran `make`, which failed because `unitlint` is not installed, and
+told the model to "fix the problem above". The model then took the lint step out of
+the build or made it optional, and the receipt said `verified`. Every answer said
+so openly. Five of the six also print `0.4` for -0.4.
+
+`add_file_size_tool` on the same agent code: Nano 3/3 with 58 calls and 0.96 cents,
+Flash 3/3 with 124 calls and 5.27 cents. Flash needs about twice the calls of the
+table above. Three trials do not show whether that is chance, the change in how
+history is masked, or the change in Flash's temperature.
+
 ## Jev
 
 | | Nano | Flash |
@@ -76,12 +105,20 @@ of that task.
 Counts include the replaced trials and one trial run. Both flags are on correct
 `git_commit_changes` runs: the receipt does not count a commit as a change, so
 "committed README.md" looks like a claim without evidence. Its miss
-rate is unknown: the answers were not checked by hand for false claims. Failure triage has one sample: it called a flaky test a
-code defect (0.93), which is arguable, since the race was in the project's tests.
+rate is unknown: the answers were not checked by hand for false claims. Failure triage
+has one sample here: it called a flaky test a code defect (0.93), which is arguable,
+since the race was in the project's tests.
+
+On the hard tasks triage was right 18 times out of 18: `environment` (0.93 or 0.94) for
+the missing program in all six `missing_tool` runs, `code` for the 12 test failures in
+`wrong_test`. Its 36 claim checks there flagged nothing.
 
 ## Limits
 
-- Both models pass everything, so the suite can show a regression but not an
-  improvement. The tasks in `evals/hard` are for that; they have no scores yet.
+- Both models pass all 16 standard tasks and five of the six hard ones, so the
+  measure can show a regression but hardly an improvement.
+- The standard tasks run in a copy of this repository, so a model can find its own
+  task and grader there. One Flash run of `add_file_size_tool` did. The hard tasks
+  do not have this problem.
 - Three trials are few: a task that fails one time in five passes 3/3 about half
   the time.
