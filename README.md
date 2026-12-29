@@ -468,13 +468,15 @@ the evidence: `tests passed`, `ran`, `compiled`, `syntax only` or
 ```
 
 In JSON, each change has `checked_by` and each check has `kind` (`syntax`,
-`compile`, `run`, `custom` or `test`). With `--judge shadow|on`
+`compile`, `run`, `custom` or `test`). Git commits made during the turn get a
+`committed` row, or `commits` in JSON. With `--judge shadow|on`
 (configured via `TYPESAFE_API_URL` and `JEV_API_KEY`/`TYPESAFE_API_KEY`, or
 `cricket auth login jev`), Cricket runs two fail-open TypeSafe Jev
-(`jev-1.14.0`) classifiers:
+(`jev-1.14.0`) classifiers. If the key or the endpoint is missing, it says so at
+startup and runs without them:
 
 - **Receipt claim checker**: evaluates final prose and flags claims of edits or
-  passing tests when no edit or check was observed.
+  passing tests when no edit, commit or check was observed.
 - **Verify-gate failure triage**: classifies failing verify checks and test runs
   as `code` defects (continue fixing) vs. `environment` issues (missing tool,
   network/registry outage, lock contention, flaky host setup). In `--judge on`,

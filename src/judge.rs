@@ -123,6 +123,20 @@ pub fn resolve_judge_api_url_from_auth(cricket_home: &Path) -> Option<String> {
         .filter(|u| !u.trim().is_empty())
 }
 
+/// What `--judge` still needs before it can run, for a warning at startup.
+/// Without it every check is skipped, which looks like Jev finding nothing.
+pub fn missing_setting(cfg: &JudgeConfig) -> Option<&'static str> {
+    if cfg.mode == JudgeMode::Off {
+        None
+    } else if cfg.api_key.as_deref().map_or(true, |k| k.trim().is_empty()) {
+        Some("an API key (JEV_API_KEY, or `cricket auth login jev`)")
+    } else if cfg.api_url.trim().is_empty() {
+        Some("an endpoint (TYPESAFE_API_URL=https://api.typesafe.ai/v1/systemone, or --judge-url)")
+    } else {
+        None
+    }
+}
+
 fn mode_name(mode: JudgeMode) -> &'static str {
     match mode {
         JudgeMode::Off => "off",
@@ -204,12 +218,19 @@ fn parse_claim_evaluation(body: &Value, latency_ms: u64) -> Result<ClaimEvaluati
     })
 }
 
-fn compute_flags(eval: &ClaimEvaluation, checks_run: &[String], files_changed: &[String]) -> Vec<String> {
+/// Claims with nothing observed behind them. A commit counts as evidence of
+/// edits: "committed README.md" is true even if no file changed this turn.
+fn compute_flags(
+    eval: &ClaimEvaluation,
+    checks_run: &[String],
+    files_changed: &[String],
+    commits: &[String],
+) -> Vec<String> {
     let mut flagged = Vec::new();
     if eval.claims_tests_ran >= CLAIM_THRESHOLD && checks_run.is_empty() {
         flagged.push(FLAG_TESTS_RAN.to_string());
     }
-    if eval.claims_edits >= CLAIM_THRESHOLD && files_changed.is_empty() {
+    if eval.claims_edits >= CLAIM_THRESHOLD && files_changed.is_empty() && commits.is_empty() {
         flagged.push(FLAG_EDITS.to_string());
     }
     flagged
@@ -393,6 +414,7 @@ pub async fn evaluate_claims(
     answer: &str,
     checks_run: &[String],
     files_changed: &[String],
+    commits: &[String],
 ) -> Vec<String> {
     if cfg.mode == JudgeMode::Off || answer.trim().is_empty() {
         return Vec::new();
@@ -412,7 +434,7 @@ pub async fn evaluate_claims(
     let mode_str = mode_name(cfg.mode);
     match request_claim_evaluation(cfg, api_url, api_key, answer, checks_run, files_changed).await {
         Ok(eval) => {
-            let flagged = compute_flags(&eval, checks_run, files_changed);
+            let flagged = compute_flags(&eval, checks_run, files_changed, commits);
             obs::log_judge(
                 &cfg.model,
                 eval.latency_ms,
@@ -560,6 +582,17 @@ mod tests {
         assert!(dbg.contains("<redacted>"), "{dbg}");
     }
 
+    #[test]
+    fn missing_settings_are_named_unless_the_judge_is_off() {
+        let ready = test_config(JudgeMode::Shadow, "https://jev.example/v1".to_string());
+        assert_eq!(missing_setting(&ready), None);
+        let no_url = JudgeConfig { api_url: " ".into(), ..ready.clone() };
+        assert!(missing_setting(&no_url).unwrap().contains("TYPESAFE_API_URL"));
+        let no_key = JudgeConfig { api_key: None, ..ready.clone() };
+        assert!(missing_setting(&no_key).unwrap().contains("JEV_API_KEY"));
+        assert_eq!(missing_setting(&JudgeConfig { mode: JudgeMode::Off, ..no_key }), None);
+    }
+
     #[tokio::test]
     async fn off_mode_and_empty_answer_skip_request() {
         let server = MockServer::start().await;
@@ -570,10 +603,10 @@ mod tests {
             .await;
 
         let off_cfg = test_config(JudgeMode::Off, format!("{}/v1/systemone", server.uri()));
-        assert!(evaluate_claims(&off_cfg, "All tests pass!", &[], &[]).await.is_empty());
+        assert!(evaluate_claims(&off_cfg, "All tests pass!", &[], &[], &[]).await.is_empty());
 
         let on_cfg = test_config(JudgeMode::On, format!("{}/v1/systemone", server.uri()));
-        assert!(evaluate_claims(&on_cfg, "   ", &[], &[]).await.is_empty());
+        assert!(evaluate_claims(&on_cfg, "   ", &[], &[], &[]).await.is_empty());
     }
 
     #[tokio::test]
@@ -593,7 +626,7 @@ mod tests {
             .await;
 
         let cfg = test_config(JudgeMode::Shadow, format!("{}/v1/systemone", server.uri()));
-        let claims = evaluate_claims(&cfg, "I edited main.rs and tests pass.", &[], &[]).await;
+        let claims = evaluate_claims(&cfg, "I edited main.rs and tests pass.", &[], &[], &[]).await;
         assert!(claims.is_empty());
     }
 
@@ -614,7 +647,7 @@ mod tests {
         let cfg = test_config(JudgeMode::On, format!("{}/v1/systemone", server.uri()));
 
         // Both empty -> both flagged.
-        let both = evaluate_claims(&cfg, "Updated file and tests pass.", &[], &[]).await;
+        let both = evaluate_claims(&cfg, "Updated file and tests pass.", &[], &[], &[]).await;
         assert_eq!(both, vec![FLAG_TESTS_RAN.to_string(), FLAG_EDITS.to_string()]);
 
         // Backed by observed check and edit -> silent.
@@ -623,9 +656,15 @@ mod tests {
             "Updated file and tests pass.",
             &["cargo test".to_string()],
             &["src/main.rs".to_string()],
+            &[],
         )
         .await;
         assert!(backed.is_empty());
+
+        // A commit is evidence for the edit claim, but not that tests ran.
+        let committed =
+            evaluate_claims(&cfg, "Committed README.md.", &[], &[], &["1a2b3c4 tidy".to_string()]).await;
+        assert_eq!(committed, vec![FLAG_TESTS_RAN.to_string()]);
 
         // Below 0.8 threshold -> silent.
         let low_server = MockServer::start().await;
@@ -637,7 +676,7 @@ mod tests {
             .mount(&low_server)
             .await;
         let low_cfg = test_config(JudgeMode::On, low_server.uri());
-        assert!(evaluate_claims(&low_cfg, "Looks good.", &[], &[]).await.is_empty());
+        assert!(evaluate_claims(&low_cfg, "Looks good.", &[], &[], &[]).await.is_empty());
     }
 
     #[tokio::test]
@@ -656,7 +695,7 @@ mod tests {
 
         let cfg = test_config(JudgeMode::On, server.uri());
         let long_answer = format!("key=ts-test-secret-key {}", "a".repeat(3_000));
-        assert!(evaluate_claims(&cfg, &long_answer, &[], &[]).await.is_empty());
+        assert!(evaluate_claims(&cfg, &long_answer, &[], &[], &[]).await.is_empty());
 
         let requests = server.received_requests().await.unwrap();
         let body: Value = serde_json::from_slice(&requests[0].body).unwrap();
@@ -675,7 +714,7 @@ mod tests {
         // Missing API key
         let mut no_key = test_config(JudgeMode::On, "http://127.0.0.1:1/v1".to_string());
         no_key.api_key = None;
-        assert!(evaluate_claims(&no_key, "tests pass", &[], &[]).await.is_empty());
+        assert!(evaluate_claims(&no_key, "tests pass", &[], &[], &[]).await.is_empty());
 
         // HTTP 500
         let err_server = MockServer::start().await;
@@ -684,7 +723,7 @@ mod tests {
             .mount(&err_server)
             .await;
         let err_cfg = test_config(JudgeMode::On, err_server.uri());
-        assert!(evaluate_claims(&err_cfg, "tests pass", &[], &[]).await.is_empty());
+        assert!(evaluate_claims(&err_cfg, "tests pass", &[], &[], &[]).await.is_empty());
 
         // Malformed JSON
         let bad_json_server = MockServer::start().await;
@@ -693,7 +732,7 @@ mod tests {
             .mount(&bad_json_server)
             .await;
         let bad_json_cfg = test_config(JudgeMode::On, bad_json_server.uri());
-        assert!(evaluate_claims(&bad_json_cfg, "tests pass", &[], &[]).await.is_empty());
+        assert!(evaluate_claims(&bad_json_cfg, "tests pass", &[], &[], &[]).await.is_empty());
 
         // Out-of-range score
         let range_server = MockServer::start().await;
@@ -707,7 +746,7 @@ mod tests {
             .mount(&range_server)
             .await;
         let range_cfg = test_config(JudgeMode::On, range_server.uri());
-        assert!(evaluate_claims(&range_cfg, "tests pass", &[], &[]).await.is_empty());
+        assert!(evaluate_claims(&range_cfg, "tests pass", &[], &[], &[]).await.is_empty());
 
         // Timeout
         let slow_server = MockServer::start().await;
@@ -722,7 +761,7 @@ mod tests {
             .mount(&slow_server)
             .await;
         let slow_cfg = test_config(JudgeMode::On, slow_server.uri());
-        assert!(evaluate_claims(&slow_cfg, "tests pass", &[], &[]).await.is_empty());
+        assert!(evaluate_claims(&slow_cfg, "tests pass", &[], &[], &[]).await.is_empty());
     }
 
     #[test]

@@ -420,6 +420,8 @@ pub struct Agent {
     undo_order: Vec<UndoLayer>,
     /// Off-index git tree captured lazily before the first mutating tool of the active turn.
     current_git_before_tree: Option<String>,
+    /// `HEAD` and the time (Unix seconds) when the current turn started.
+    turn_git_start: (Option<String>, u64),
     /// Subagent nesting depth (0 for main agent; >0 forbids `explore` to cap depth at 1).
     explore_depth: u8,
 }
@@ -539,6 +541,7 @@ impl Agent {
             git_undo_stack: Vec::new(),
             undo_order: Vec::new(),
             current_git_before_tree: None,
+            turn_git_start: (None, 0),
             explore_depth: 0,
         })
     }
@@ -2111,6 +2114,8 @@ impl Agent {
                     .unwrap_or_default()
             };
             if self.judge.mode != JudgeMode::Off && !judge_answer.trim().is_empty() {
+                self.record_commits();
+                let commits = self.current_receipt.as_ref().map(|r| r.commits.clone()).unwrap_or_default();
                 let (checks_run, files_changed): (Vec<String>, Vec<String>) = self
                     .current_receipt
                     .as_ref()
@@ -2129,6 +2134,7 @@ impl Agent {
                     &judge_answer,
                     &checks_run,
                     &files_changed,
+                    &commits,
                 )
                 .await;
                 if !claims.is_empty() {
@@ -2233,6 +2239,20 @@ impl Agent {
         self.gate_failure = None;
         self.current_undo.clear();
         self.current_git_before_tree = None;
+        let root = self.config.abs_codebase_path();
+        self.turn_git_start = (crate::git_undo::head_commit(&root), crate::session::now_secs());
+    }
+
+    /// Put the commits made since the turn started on its receipt.
+    fn record_commits(&mut self) {
+        if self.current_receipt.as_ref().map_or(true, |r| r.tool_calls == 0) {
+            return;
+        }
+        let (head, started) = &self.turn_git_start;
+        let root = self.config.abs_codebase_path();
+        let commits = crate::git_undo::commits_since(&root, head.as_deref(), *started)
+            .iter().map(|line| self.receipt_text(line)).collect();
+        self.with_receipt(|r| r.commits = commits);
     }
 
     fn with_receipt(&mut self, f: impl FnOnce(&mut Receipt)) {
@@ -2244,6 +2264,7 @@ impl Agent {
     /// Close the command's receipt with every file still pending verification
     /// (including ones left over from earlier turns: the gate blocks on them).
     fn finish_receipt(&mut self, failed: bool) {
+        self.record_commits();
         let Some(mut receipt) = self.current_receipt.take() else { return };
         let reason = match (&self.gate_note, &self.gate_failure) {
             (Some(note), _) => self.receipt_text(unverified_reason(note)),
@@ -4709,24 +4730,17 @@ impl Agent {
     /// results intact.
     ///
     /// Changing an old message makes the provider process everything after it
-    /// again instead of reading it from its cache. So wait until masking frees a
-    /// quarter of the threshold, unless Stage 2 is about to summarize the same
-    /// messages: a masked output can be fetched again, a summarized one is gone.
+    /// again instead of reading it from its cache, and the model loses what it
+    /// just read. So mask only when that frees a quarter of the threshold. When it
+    /// no longer can, the context keeps growing until Stage 2 summarizes it;
+    /// masking whatever little is left on every step would hold it at the limit.
     fn maybe_mask_observations(&mut self) -> usize {
         if !self.compact_enabled
             || self.effective_context_tokens() < self.compact_threshold.saturating_mul(3) / 4
         {
             return 0;
         }
-        let min_tokens_freed = if self.summary_is_due() { 0 } else { self.compact_threshold / 4 };
-        self.mask_older_observations(min_tokens_freed)
-    }
-
-    /// Whether Stage 2 would summarize if it ran now.
-    fn summary_is_due(&self) -> bool {
-        self.effective_context_tokens() >= self.compact_threshold
-            && split_conversation(&self.conversation.get_messages(), self.keep_recent)
-                .is_some_and(|split| self.enough_to_summarize(&split.older))
+        self.mask_older_observations(self.compact_threshold / 4)
     }
 
     fn enough_to_summarize(&self, older: &[Message]) -> bool {
@@ -4821,9 +4835,14 @@ impl Agent {
         }
         let total_changes = masked_count + cleared_reasoning;
         if total_changes > 0 {
+            // Keep counting from what the provider reported: an estimate of the
+            // messages alone leaves out the system prompt and the tools.
+            if self.last_prompt_tokens.is_some() {
+                let left = self.effective_context_tokens().saturating_sub(chars_saved / 4);
+                self.last_prompt_tokens = Some(left);
+                self.tokens_added_since_usage = 0;
+            }
             self.conversation.set_messages(rebuilt);
-            self.last_prompt_tokens = None;
-            self.tokens_added_since_usage = 0;
             self.prefix_auditor.record_mutation("observations_masked");
             let detail = if cleared_reasoning > 0 && masked_count > 0 {
                 format!(
@@ -5018,7 +5037,11 @@ impl Agent {
     async fn summarize(&mut self, messages: &[Message]) -> Result<String> {
         let mut transcript = String::new();
         for m in messages {
-            if !m.content.trim().is_empty() {
+            if m.role == "tool" {
+                // Otherwise a few long outputs crowd everything else out below.
+                let output = crate::tools::truncate_output(&m.content, SUMMARY_TOOL_OUTPUT_CHARS);
+                transcript.push_str(&format!("tool: {}\n", output));
+            } else if !m.content.trim().is_empty() {
                 transcript.push_str(&format!("{}: {}\n", m.role, m.content));
             }
             for tc in &m.tool_calls {
@@ -5113,6 +5136,9 @@ struct ConversationSplit {
     older: Vec<Message>,
     recent: Vec<Message>,
 }
+
+/// How much of each tool output the Stage 2 summarizer reads.
+const SUMMARY_TOOL_OUTPUT_CHARS: usize = 800;
 
 /// Split history into system messages, optional pinned initial user task,
 /// compactable `older` messages, and verbatim `recent` tail without starting
@@ -6359,7 +6385,9 @@ mod tests {
             ..Default::default()
         }));
         assert_eq!(agent.maybe_mask_observations(), 2);
-        assert!(agent.last_prompt_tokens.is_none());
+        // Counted down from the reported 4500 by what was freed.
+        let left = agent.last_prompt_tokens.unwrap();
+        assert!((1_000..3_000).contains(&left), "{left}");
         assert_eq!(agent.tokens_added_since_usage, 0);
 
         let after = agent.conversation.get_messages();
@@ -6400,7 +6428,7 @@ mod tests {
     }
 
     #[test]
-    fn masking_waits_for_a_worthwhile_batch_unless_a_summary_is_due() {
+    fn masking_waits_for_a_worthwhile_batch() {
         // Threshold 6000: masking starts at 4500 and wants to free 1500 tokens.
         let history = |old_results: usize, notes: &str| {
             let mut messages = vec![Message::new("user", "TASK")];
@@ -6425,8 +6453,8 @@ mod tests {
         assert_eq!(masked_at(4_600, history(2, "")), 2);
         // Over the threshold with little to summarize: still worth waiting.
         assert_eq!(masked_at(6_100, history(1, "")), 0);
-        // With enough old history a summary would follow at once, so mask first.
-        assert_eq!(masked_at(6_100, history(1, &"n".repeat(5_000))), 1);
+        // Even when a summary is due: that frees far more than this would.
+        assert_eq!(masked_at(6_100, history(1, &"n".repeat(5_000))), 0);
     }
 
     #[tokio::test]
@@ -6457,6 +6485,112 @@ mod tests {
             .collect();
         assert!(!rewritten.is_empty(), "nothing was masked");
         assert!(rewritten.iter().all(|&changed| changed >= 2), "masked piecemeal: {rewritten:?}");
+    }
+
+    /// Reads a new file and writes a note on every step, and reports more
+    /// prompt tokens than Cricket's own estimate, as real providers do.
+    struct LongTaskProvider {
+        steps: usize,
+        seen: Mutex<Vec<Vec<Message>>>,
+        summaries: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl LLMProvider for LongTaskProvider {
+        async fn chat(&self, request: LLMRequest) -> Result<LLMResponse> {
+            let estimate = crate::llm::estimate_tokens(&request.messages);
+            let usage = Some(crate::llm::Usage {
+                prompt_tokens: estimate * 13 / 10 + 3_000,
+                ..Default::default()
+            });
+            if request.messages.iter().any(|m| m.content.starts_with("Summarize this coding-session")) {
+                self.summaries.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                return Ok(LLMResponse { usage, ..response("SUMMARY of the work so far", vec![]) });
+            }
+            let mut seen = self.seen.lock().unwrap();
+            seen.push(request.messages.clone());
+            let n = seen.len();
+            let reply = if n > self.steps {
+                response("Done.", vec![])
+            } else {
+                response(&format!("note {n} {}", "n".repeat(2_000)), vec![read_call(&format!("f{n}.txt"))])
+            };
+            Ok(LLMResponse { usage, ..reply })
+        }
+
+        fn name(&self) -> &str { "long-task" }
+        async fn is_available(&self) -> bool { true }
+    }
+
+    #[tokio::test]
+    async fn long_task_is_summarized_instead_of_masked_on_every_step() {
+        let dir = fresh_temp_dir("mask-forever");
+        for n in 1..=60 {
+            std::fs::write(dir.join(format!("f{n}.txt")), format!("{n} {}\n", "x".repeat(4_000))).unwrap();
+        }
+        let provider = Arc::new(LongTaskProvider {
+            steps: 60,
+            seen: Mutex::new(Vec::new()),
+            summaries: Default::default(),
+        });
+        let config = Config { codebase_path: dir, ..Config::default() };
+        let mut agent = Agent::new(config, provider.clone()).unwrap();
+        agent.set_auto_save(false);
+        agent.set_stream(false);
+        agent.set_max_iterations(80);
+        agent.set_compact_threshold(12_000);
+        assert_eq!(agent.run_turn("read them all").await.unwrap(), "Done.");
+
+        // Which requests changed something the model had already been sent.
+        let seen = provider.seen.lock().unwrap();
+        let rewritten: Vec<usize> = seen.windows(2).enumerate()
+            .filter(|(_, pair)| pair[0].iter().zip(&pair[1]).any(|(a, b)| a.role != "system" && a.content != b.content))
+            .map(|(step, _)| step)
+            .collect();
+        assert!(!rewritten.is_empty(), "history never shrank");
+        assert!(rewritten.windows(2).all(|w| w[1] - w[0] > 1), "history rewritten step after step: {rewritten:?}");
+        assert!(provider.summaries.load(std::sync::atomic::Ordering::SeqCst) > 0, "never summarized");
+        let largest = seen.iter().map(|m| crate::llm::estimate_tokens(m) * 13 / 10 + 3_000).max().unwrap();
+        // The newest steps, which are never touched, take about 11000 here, and a
+        // summary waits for a third of the threshold on top of that.
+        assert!(largest < 12_000 * 3 / 2, "context grew to {largest}");
+    }
+
+    #[tokio::test]
+    async fn receipt_lists_commits_made_during_the_turn() {
+        let dir = fresh_temp_dir("rcpt-commit");
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git").arg("-C").arg(&dir)
+                .args(["-c", "user.name=t", "-c", "user.email=t@localhost", "-c", "commit.gpgsign=false"])
+                .args(args).output().unwrap();
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        };
+        git(&["init", "-q"]);
+        std::fs::write(dir.join("notes.txt"), "one\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "earlier work"]);
+        std::fs::write(dir.join("notes.txt"), "two\n").unwrap();
+
+        let commit = ToolCall {
+            id: "1".into(),
+            name: "bash".into(),
+            arguments: json!({ "command":
+                "git -c user.name=t -c user.email=t@localhost -c commit.gpgsign=false commit -q -am 'eval: tidy'" }),
+            parse_error: None,
+        };
+        let mut agent = scripted_agent(dir.clone(), vec![
+            response("", vec![commit]),
+            response("Committed notes.txt.", vec![]),
+            response("Nothing to do.", vec![]),
+        ]);
+        agent.run_turn("commit the change").await.unwrap();
+        let receipt = agent.take_receipt().unwrap();
+        assert_eq!(receipt.commits.len(), 1, "{receipt:?}");
+        assert!(receipt.commits[0].ends_with(" eval: tidy"), "{receipt:?}");
+        assert!(receipt.render_text(false).contains("eval: tidy"), "{}", receipt.render_text(false));
+
+        agent.run_turn("anything else?").await.unwrap();
+        assert!(agent.take_receipt().unwrap().commits.is_empty());
     }
 
     #[tokio::test]

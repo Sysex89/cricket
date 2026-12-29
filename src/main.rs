@@ -962,13 +962,17 @@ async fn main() -> Result<()> {
         .clone()
         .or_else(|| judge::resolve_judge_api_url_from_auth(&session::cricket_home()))
         .unwrap_or_default();
-    agent.set_judge(judge::JudgeConfig {
+    let judge_config = judge::JudgeConfig {
         mode: args.judge,
         api_url: judge_url,
         api_key: judge_api_key,
         model: args.judge_model.clone(),
         timeout_secs: 5,
-    });
+    };
+    if let Some(missing) = judge::missing_setting(&judge_config) {
+        warn!("--judge will be skipped: it needs {missing}");
+    }
+    agent.set_judge(judge_config);
     if !args.mcp.is_empty() {
         agent
             .connect_mcp_servers(&args.mcp)

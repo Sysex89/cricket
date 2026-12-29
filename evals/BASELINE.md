@@ -13,7 +13,8 @@ export CRICKET_OBS=$PWD/evals/transcripts/obs-<name>.jsonl
 ```
 
 Keys must be in the environment: each run gets an empty `CRICKET_HOME`, so
-`auth.json` is not read. Without `TYPESAFE_API_URL` the judge is skipped silently.
+`auth.json` is not read. Cricket warns at the top of each transcript if the
+judge is missing its key or URL, and then runs without it.
 
 Rules that keep scores comparable:
 

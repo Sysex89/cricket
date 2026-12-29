@@ -120,6 +120,10 @@ pub struct Receipt {
     pub tool_calls: usize,
     pub changes: Vec<FileChange>,
     pub checks: Vec<Check>,
+    /// Git commits made during the turn, as `<short hash> <subject>`. A commit of
+    /// work that was already there changes no file, so it is not in `changes`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub commits: Vec<String>,
     /// Files still pending at turn end, with the harness's reason.
     pub unverified: Vec<Unverified>,
     /// Why some checked files were not covered by a test run.
@@ -161,6 +165,7 @@ impl Receipt {
             tool_calls: 0,
             changes: Vec::new(),
             checks: Vec::new(),
+            commits: Vec::new(),
             unverified: Vec::new(),
             untested: None,
             claims: Vec::new(),
@@ -303,6 +308,7 @@ impl Receipt {
         let failed = self.status == ReceiptStatus::Failed;
         if self.changes.is_empty()
             && self.checks.is_empty()
+            && self.commits.is_empty()
             && self.unverified.is_empty()
             && self.claims.is_empty()
             && self.cache_busts.is_empty()
@@ -385,6 +391,14 @@ impl Receipt {
                 (true, false) => verdict.red().bold().to_string(),
             };
             rows.push(format!("{lead}{verdict}{tail}{model}"));
+        }
+
+        for commit in &self.commits {
+            rows.push(format!(
+                "  {}{}",
+                pad("committed", LABEL_WIDTH),
+                truncate_one_line(commit, MAX_REASON_CHARS)
+            ));
         }
 
         // unverified rows.

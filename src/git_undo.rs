@@ -41,6 +41,38 @@ fn git_cmd(repo_root: &Path) -> Command {
     cmd
 }
 
+/// The commit `HEAD` points to in the repository containing `dir`, if any.
+pub fn head_commit(dir: &Path) -> Option<String> {
+    let out = git_cmd(dir)
+        .args(["rev-parse", "--verify", "--quiet", "HEAD"])
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    let sha = String::from_utf8(out.stdout).ok()?.trim().to_string();
+    (out.status.success() && !sha.is_empty()).then_some(sha)
+}
+
+/// Commits on `HEAD` made at or after `since` (Unix seconds) that `before` does
+/// not have, oldest first, as `<short hash> <subject>`. The time keeps out older
+/// commits that a checkout, pull or merge brought in. At most 20.
+pub fn commits_since(dir: &Path, before: Option<&str>, since: u64) -> Vec<String> {
+    let head = head_commit(dir);
+    if head.is_none() || head.as_deref() == before {
+        return Vec::new();
+    }
+    let range = before.map_or("HEAD".to_string(), |sha| format!("{sha}..HEAD"));
+    let Ok(out) = git_cmd(dir)
+        .args(["log", "--no-show-signature", "--no-color", "--format=%h %s", "--max-count=20"])
+        .arg(format!("--since=@{since}"))
+        .args([&range, "--"])
+        .stderr(Stdio::null())
+        .output()
+    else {
+        return Vec::new();
+    };
+    String::from_utf8_lossy(&out.stdout).lines().rev().map(str::to_string).collect()
+}
+
 /// Return the canonical repository root if `codebase_path` is the top-level
 /// working tree of a git repository (including linked `--worktree` checkouts).
 /// Returns `None` outside a git repo or when `codebase_path` is only a
