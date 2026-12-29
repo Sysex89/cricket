@@ -20,10 +20,22 @@ struct TraceContext {
 
 static OBS_CONFIG: OnceLock<ObsConfig> = OnceLock::new();
 static OBS_FILE: OnceLock<Option<Mutex<File>>> = OnceLock::new();
-static TRACE_CTX: OnceLock<Mutex<TraceContext>> = OnceLock::new();
 
+#[cfg(not(test))]
 fn trace_ctx() -> &'static Mutex<TraceContext> {
+    static TRACE_CTX: OnceLock<Mutex<TraceContext>> = OnceLock::new();
     TRACE_CTX.get_or_init(|| Mutex::new(TraceContext::default()))
+}
+
+/// The program runs one turn at a time, but tests run many at once, each on its
+/// own thread, so each thread gets its own context.
+#[cfg(test)]
+fn trace_ctx() -> &'static Mutex<TraceContext> {
+    thread_local! {
+        static TRACE_CTX: &'static Mutex<TraceContext> =
+            Box::leak(Box::new(Mutex::new(TraceContext::default())));
+    }
+    TRACE_CTX.with(|ctx| *ctx)
 }
 
 fn current_trace() -> TraceContext {
@@ -550,6 +562,15 @@ mod tests {
         let id = gen_trace_id();
         assert_eq!(id.len(), 16);
         assert!(id.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
+    }
+
+    /// Agent tests run turns in parallel; one ending must not clear another's id.
+    #[test]
+    fn turn_ending_on_another_test_thread_leaves_this_one_active() {
+        let id = start_turn();
+        std::thread::spawn(end_turn).join().unwrap();
+        assert_eq!(current_trace().turn_id, Some(id));
+        end_turn();
     }
 
     #[test]
