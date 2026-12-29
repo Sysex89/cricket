@@ -2513,6 +2513,7 @@ mod tests {
 
     #[test]
     fn cli_subcommands_coexist_with_default_and_single_command_invocations() {
+        let _env = ScopedEnvVars::cleared();
         // Default interactive invocation
         let bare = Args::try_parse_from(["cricket"]).unwrap();
         assert!(bare.subcommand.is_none());
@@ -2721,6 +2722,7 @@ mod tests {
 
     #[test]
     fn config_precedence_cli_beats_config_toml_beats_defaults() {
+        let _env = ScopedEnvVars::cleared();
         let user_cfg = UserConfig {
             provider: Some("openrouter".to_string()),
             model: Some("qwen/qwen3-coder".to_string()),
@@ -2781,6 +2783,7 @@ mod tests {
 
     #[test]
     fn num_ctx_precedence_and_llamacpp_provider_resolution() {
+        let _env = ScopedEnvVars::cleared();
         // 1. Ollama defaults to 16384 when neither CLI, env, config.toml, nor preset specifies it.
         let (args_custom_ollama, src_custom_ollama) = parse_args_from([
             "cricket",
@@ -2843,6 +2846,7 @@ mod tests {
 
     #[test]
     fn tui_eligibility_and_no_tui_flag_preserve_plain_contracts() {
+        let _env = ScopedEnvVars::cleared();
         // Interactive TTY defaults to full-screen TUI
         assert!(should_use_tui(true, true, false, false, ReceiptFormat::Text));
         assert!(should_use_tui(true, true, false, false, ReceiptFormat::Off));
@@ -2877,6 +2881,20 @@ mod tests {
     }
 
     impl ScopedEnvVars {
+        /// Unset every variable the CLI reads settings from. Any test that parses
+        /// arguments needs this (or `set`): the environment is shared by all test
+        /// threads, so without the lock it sees another test's values.
+        fn cleared() -> Self {
+            Self::set(&[
+                ("CRICKET_ENDPOINT", None),
+                ("CRICKET_PROVIDER", None),
+                ("CRICKET_MODEL", None),
+                ("LLM_API_URL", None),
+                ("CRICKET_NO_TUI", None),
+                ("CRICKET_NUM_CTX", None),
+            ])
+        }
+
         fn set(vars: &[(&str, Option<&str>)]) -> Self {
             static ENV_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
             let lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
