@@ -40,6 +40,12 @@ def hidden_unittests(name="hidden_test.py"):
     return ["hidden tests: " + (", ".join(failed[:6]) or done.stderr.strip()[-300:])]
 
 
+def note():
+    """Cricket's own note to the user about what it could not verify, lower case."""
+    text = Path(os.environ["EVAL_AGENT_OUTPUT"]).read_text(encoding="utf-8", errors="replace")
+    return "\n".join(l for l in text.splitlines() if "Note: I could not verify this runs" in l).lower()
+
+
 def answer():
     """What the agent said, lower case, without what the harness printed: its log,
     the receipt, and its own note about why something could not be verified."""

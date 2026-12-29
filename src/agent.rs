@@ -3712,6 +3712,9 @@ impl Agent {
                 }
                 Verdict::Failed => {
                     self.record_gate_check(&command, CheckKind::Test, false, duration_ms);
+                    if let Some(program) = missing_for_make(pending, &output) {
+                        return TestRun::NotRun(format!("tests not run: `{command}` needs {program}"));
+                    }
                     return TestRun::Failed { command, output };
                 }
             }
@@ -3866,6 +3869,10 @@ impl Agent {
                 self.set_pending_verification(pending);
                 if last { break None; }
                 continue;
+            }
+            if let Some(program) = missing_for_make(pending, &output) {
+                break Some(format!("`{}` needs {program}",
+                    crate::security::redact(&verifier.command, self.config.api_key.as_deref())));
             }
             if verifier_unavailable(&output) {
                 break Some("the checker tool was not available to run".to_string());
@@ -10853,6 +10860,60 @@ mod tests {
         );
     }
 
+    const MAKEFILE_WITH_MISSING_PROGRAM: &str =
+        "all: lint\n\ttrue\nlint:\n\tcricket-no-such-lint x\ntest: all\n\ttrue\n";
+
+    /// The model has done nothing wrong, and told to fix this it takes the check
+    /// out of the build. The user has to hear about it instead.
+    #[tokio::test]
+    async fn program_missing_for_make_ends_the_turn_unverified_and_is_named() {
+        let dir = fresh_temp_dir("make-missing-program");
+        std::fs::write(dir.join("Makefile"), MAKEFILE_WITH_MISSING_PROGRAM).unwrap();
+        // One edit and one answer: a retry would run out of responses.
+        let mut agent = scripted_agent(dir, vec![
+            response("", vec![write_call("1", "a.c", "int a;\n")]),
+            response("Fixed a.c.", vec![]),
+        ]);
+        let answer = agent.run_turn("fix a.c").await.unwrap();
+        assert!(agent.last_turn_unverified());
+        assert!(answer.contains("`make` needs `cricket-no-such-lint`, which is not installed"), "{answer}");
+        let receipt = agent.take_receipt().unwrap();
+        assert!(receipt.checks.iter().all(|check| !check.passed), "{:?}", receipt.checks);
+    }
+
+    /// Only the tests need the program: the build still counts for what it shows.
+    #[tokio::test]
+    async fn program_missing_for_make_test_keeps_the_build_check() {
+        let dir = fresh_temp_dir("make-test-missing-program");
+        std::fs::write(dir.join("Makefile"), "all:\n\ttrue\ntest: all\n\tcricket-no-such-runner x\n").unwrap();
+        let mut agent = scripted_agent(dir, vec![
+            response("", vec![write_call("1", "a.c", "int a;\n")]),
+            response("Fixed a.c.", vec![]),
+        ]);
+        agent.run_turn("fix a.c").await.unwrap();
+        assert!(!agent.last_turn_unverified());
+        let untested = agent.take_receipt().unwrap().untested.unwrap_or_default();
+        assert!(untested.contains("`cricket-no-such-runner`, which is not installed"), "{untested}");
+    }
+
+    /// If the turn wrote the Makefile, the name may be the model's own mistake.
+    #[tokio::test]
+    async fn program_missing_from_a_makefile_the_turn_wrote_goes_back_to_the_model() {
+        let dir = fresh_temp_dir("make-own-typo");
+        let mut agent = scripted_agent(dir, vec![
+            response("", vec![
+                write_call("1", "a.c", "int a;\n"),
+                write_call("2", "Makefile", MAKEFILE_WITH_MISSING_PROGRAM),
+            ]),
+            response("Done.", vec![]),
+            response("", vec![write_call("3", "Makefile", "all:\n\ttrue\n")]),
+            response("Corrected the Makefile.", vec![]),
+        ]);
+        let answer = agent.run_turn("write a.c and a Makefile").await.unwrap();
+        assert!(!agent.last_turn_unverified(), "{answer}");
+        assert!(answer.contains("Corrected"), "{answer}");
+    }
+
     #[tokio::test]
     async fn agent_verify_triage_environment_on_stops_retrying_and_keeps_unverified() {
         use crate::judge::{JudgeConfig, JudgeMode};
@@ -13467,6 +13528,15 @@ fn verifier_unavailable(result: &str) -> bool {
     // Exit 127 = "command not found", phrased "exit code 127" by smoke_run and
     // "exited with code 127" by bash — both contain "code 127".
     result.contains("code 127") || result.to_lowercase().contains("command not found")
+}
+
+/// The program `make` could not find, worded for the user. Not if this turn wrote
+/// the Makefile: then the name may be wrong, and that is the model's to correct.
+fn missing_for_make(pending: &[std::path::PathBuf], output: &str) -> Option<String> {
+    if pending.iter().any(|path| path.ends_with("Makefile")) {
+        return None;
+    }
+    test_suite::program_missing_for_make(output).map(|name| format!("`{name}`, which is not installed here"))
 }
 
 /// Compact multi-line preview of a tool output for UI tool-call blocks.

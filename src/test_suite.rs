@@ -171,6 +171,32 @@ pub fn failure_line(output: &str) -> String {
         .to_string()
 }
 
+/// The program `make` stopped for because this machine does not have it. `make`
+/// itself exits 2 then; only its text has the shell's 127. `None` if something
+/// else failed too, or if the name is a path: that file is the project's to supply.
+pub fn program_missing_for_make(output: &str) -> Option<&str> {
+    let mut before_error = None;
+    for (at, line) in output.lines().enumerate() {
+        let Some((_, code)) = line.split_once("*** [").and_then(|(_, rest)| rest.rsplit_once("] Error ")) else {
+            continue;
+        };
+        match code.trim() {
+            "127" => before_error = before_error.or(Some(at)),
+            // An outer make passing on the failure of the one it started.
+            "2" if before_error.is_some() => {}
+            _ => return None,
+        }
+    }
+    let name = output.lines().take(before_error?).filter_map(|line| {
+        let line = line.trim_end();
+        [": No such file or directory", ": command not found", ": Command not found", ": not found"]
+            .iter()
+            .find_map(|ending| line.strip_suffix(ending))
+            .and_then(|rest| rest.rsplit(": ").next())
+    }).last()?;
+    (!name.is_empty() && !name.contains(['/', ' '])).then_some(name)
+}
+
 /// Whether running a Python file by path failed only because it belongs to a
 /// package: it uses relative imports, or imports a module that exists in this
 /// project but is not on the path. Correct code fails that way too, so the
@@ -453,6 +479,35 @@ mod tests {
         assert!(TestSuite::Node.commands(root, &sources(&[]))[0].ends_with("npm test"));
         std::fs::write(root.join("pnpm-lock.yaml"), "").unwrap();
         assert!(TestSuite::Node.commands(root, &sources(&[]))[0].ends_with("pnpm test"));
+    }
+
+    /// What GNU make prints when a recipe's program cannot be found.
+    #[test]
+    fn names_the_program_make_could_not_find() {
+        let cases = [
+            ("unitlint x\nmake: unitlint: No such file or directory\nmake: *** [Makefile:4: lint] Error 127", Some("unitlint")),
+            ("make: unitlint: Command not found\nmake: *** [lint] Error 127", Some("unitlint")),
+            ("/bin/sh: line 1: unitlint: command not found\nmake: *** [Makefile:4: lint] Error 127", Some("unitlint")),
+            ("/bin/sh: 1: unitlint: not found\nmake: *** [Makefile:4: lint] Error 127", Some("unitlint")),
+            // From a make started by make, which reports its own failure as 2.
+            ("make[1]: unitlint: No such file or directory\nmake[1]: *** [Makefile:2: lint] Error 127\n\
+              make[1]: Leaving directory '/x'\nmake: *** [Makefile:8: all] Error 2", Some("unitlint")),
+            // An ignored failure earlier on is not what stopped it.
+            ("make: optional: No such file or directory\nmake: [Makefile:2: a] Error 127 (ignored)\n\
+              make: unitlint: No such file or directory\nmake: *** [Makefile:4: lint] Error 127", Some("unitlint")),
+            // A script of the project's own is the project's to supply.
+            ("make: ./gen.sh: No such file or directory\nmake: *** [Makefile:6: gen] Error 127", None),
+            // The code is broken as well, so there is something to fix.
+            ("make: unitlint: No such file or directory\nmake: *** [Makefile:4: lint] Error 127\n\
+              a.c:1:1: error: unknown type name 'x'\nmake: *** [Makefile:7: a.o] Error 1", None),
+            // A test that reports a missing program itself has failed.
+            ("sh: jq: command not found\nmake: *** [test] Error 1", None),
+            ("cat: data: No such file or directory\nmake: *** [Makefile:2: all] Error 1", None),
+            ("make: *** No rule to make target 'x'.  Stop.", None),
+        ];
+        for (output, program) in cases {
+            assert_eq!(program_missing_for_make(output), program, "{output}");
+        }
     }
 
     /// Outputs below are what the runners print, behind the shell tool's banner.
