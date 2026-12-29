@@ -3,6 +3,10 @@
 The standard measure for Cricket: 16 tasks, 3 trials each, Jev in shadow mode.
 Compare a model, or a change to Cricket, against the numbers here.
 
+Cricket is for small models, so Mistral 5 Nano is the one that counts. The Flash
+columns only show what a bigger model does with the same tasks; no change to
+Cricket is made or judged for Flash.
+
 ## How to measure
 
 ```bash

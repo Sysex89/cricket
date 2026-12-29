@@ -14,16 +14,16 @@ passing with `RUSTFLAGS="-D warnings"`). See [README.md](README.md) and
 
 ## Open items (Live / Empirical Evaluation)
 
-[evals/BASELINE.md](evals/BASELINE.md) is the standard measure. Mistral 5 Nano and
-Flash both score 48/48.
+[evals/BASELINE.md](evals/BASELINE.md) is the standard measure. Mistral 5 Nano
+scores 48/48.
 
 1. **Edits to the build a check runs:** when a turn changes the Makefile (or another
    file that decides what the check does), a passing check says less. Mention it on
    the receipt.
 
-2. **Flash's extra tool calls:** `add_file_size_tool` takes Flash 124 calls on average
-   since `650b2d2` and took 58 on `9e15c65`. Run both versions with more trials to
-   see whether masking is the cause, then try `-- --compact-threshold 96000`.
+2. **Baseline for smaller models:** Cricket is for small models, and Nano passes all 16
+   standard tasks. Score `ministral-8b-2512` and `ministral-3b-2512`, where the harness
+   has more to make up for, and work on what fails there.
 
 3. **Live Jev shadow-mode calibration:** collect real sessions with
    `--judge shadow` and `CRICKET_OBS`, including false claims and failing checks,
