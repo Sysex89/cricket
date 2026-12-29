@@ -11397,19 +11397,19 @@ for line in sys.stdin:
         let original_sid = agent.session_id().to_string();
 
         // Hot-swap within Mistral to a curated preset: unpinned compact_threshold scales.
-        let devstral = crate::catalog::resolve_model_target(
-            "devstral-small-latest",
+        let codestral = crate::catalog::resolve_model_target(
+            "codestral-latest",
             agent.config().provider,
             agent.config().api_url.as_deref(),
         )
         .unwrap();
         let msg = agent
-            .switch_model(devstral, dir.path(), Some("dummy-mistral-key"))
+            .switch_model(codestral, dir.path(), Some("dummy-mistral-key"))
             .await
             .unwrap();
-        assert!(msg.contains("devstral-small-latest"));
-        assert_eq!(agent.config().model, "devstral-small-latest");
-        assert_eq!(agent.session.model, "devstral-small-latest");
+        assert!(msg.contains("codestral-latest"));
+        assert_eq!(agent.config().model, "codestral-latest");
+        assert_eq!(agent.session.model, "codestral-latest");
         assert_eq!(agent.session_id(), original_sid);
         assert_eq!(agent.compact_threshold(), 24_000);
         assert_eq!(agent.router().light_model(), "ministral-3b-2512");

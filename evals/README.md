@@ -19,7 +19,7 @@ Minimal eval suite for Cricket. Each task runs in a fresh disposable copy of the
 cd /home/pavlos/repos/cricket
 make eval
 # or directly (multi-provider benchmarking & multi-trial pass@k / pass^k)
-./evals/run.sh --provider mistral --model devstral-small-latest --jobs 4 --trials 3
+./evals/run.sh --provider mistral --model mistral-5-0-nano --jobs 4 --trials 3
 ./evals/run.sh --provider openai --api-url https://openrouter.ai/api/v1/chat/completions --model qwen/qwen3-coder --jobs 4 --trials 3
 ./evals/run.sh --provider ollama --model qwen2.5-coder:7b --num-ctx 16384 --jobs 1 --trials 3
 ./evals/run.sh --provider llamacpp --model qwen3-8b --jobs 1 --trials 3

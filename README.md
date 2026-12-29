@@ -244,7 +244,7 @@ permissions; symlinks are rejected). Precedence is strictly:
 
 ```toml
 provider = "mistral"          # mistral | openai | openrouter | ollama | llamacpp
-model = "devstral-small-latest"
+model = "ministral-8b-2512"
 compact_threshold = 24000
 
 [endpoints.home-gpu]
