@@ -142,7 +142,7 @@ fn preset_id(id: &str) -> &str {
 /// Whether a model answers only at its own temperature, making any other an
 /// error. Models missing here are found out on their first request.
 pub fn has_fixed_temperature(model: &str) -> bool {
-    preset_id(model) == "mistral-5-nano"
+    matches!(preset_id(model), "mistral-5-nano" | "mistral-5-flash")
 }
 
 /// Approximate published per-million-token USD pricing for a hosted model.
@@ -349,7 +349,7 @@ pub const PRESETS: &[ModelPreset] = &[
         num_ctx: None,
         supports_tools: true,
         supports_strict_tools: false,
-        supports_reasoning: false,
+        supports_reasoning: true,
         recommended_light_model: Some("ministral-3b-2512"),
         notes: "Larger sibling of Mistral 5 Nano with 1M context",
     },

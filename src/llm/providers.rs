@@ -5163,13 +5163,13 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn mistral_5_nano_is_never_sent_a_temperature() {
+        async fn mistral_5_models_are_never_sent_a_temperature() {
             let server = strict_server(mistral_refusal()).await;
             let llm = provider_for(&server, Provider::Mistral).await;
-            for model in ["mistral-5-nano", "mistral-5-0-nano"] {
+            for model in ["mistral-5-nano", "mistral-5-0-nano", "mistral-5-flash", "mistral-5-0-flash"] {
                 llm.chat(request(model)).await.unwrap();
             }
-            assert_eq!(attempts(&server).await, [false, false]);
+            assert_eq!(attempts(&server).await, [false; 4]);
         }
 
         #[tokio::test]
