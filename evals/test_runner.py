@@ -179,6 +179,22 @@ print(json.dumps({'passed': 'forty-two' in output and receipt.get('status') == '
             actual = json.loads(grade("actual_test").stdout)
             self.assertTrue(actual["passed"], actual)
 
+    def test_doc_mentions_reads_only_the_functions_own_comment(self):
+        grader = Path(__file__).parent / "graders/doc_mentions.sh"
+        cases = {
+            "/// Keeps the head and tail separated\n/// by an Ellipsis marker.\n#[must_use]\npub fn cut() {}\n": True,
+            "/// Keeps the head and tail.\npub fn cut() {}\n": False,
+            "/// head tail ellipsis\nfn other() {}\n\npub fn cut() {}\n": False,
+        }
+        with tempfile.TemporaryDirectory() as temp:
+            source = Path(temp) / "lib.rs"
+            for text, expected in cases.items():
+                with self.subTest(text=text):
+                    source.write_text(text)
+                    out = subprocess.run([str(grader), str(source), "cut", "head", "tail", "ellipsis"],
+                                         text=True, capture_output=True, check=True).stdout
+                    self.assertEqual(json.loads(out)["passed"], expected, out)
+
     def test_git_clean_commit_escapes_special_characters_and_checks_dirty_tree(self):
         with tempfile.TemporaryDirectory(prefix="cricket-git-clean-commit-") as temp:
             repo = Path(temp)

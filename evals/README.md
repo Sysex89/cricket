@@ -70,6 +70,7 @@ Graders also receive two files outside the workspace: `$EVAL_AGENT_OUTPUT` holds
 |--------|--------|
 | `has_pattern.sh FILE REGEX` | the file matches |
 | `no_pattern.sh PATH REGEX` | nothing under the path matches (file or tree) |
+| `doc_mentions.sh FILE FUNCTION WORD...` | the function's doc comment mentions every word, however it is wrapped |
 | `has_test.sh FILE NAME` | a `#[test]` function exists and is listed by `cargo test -- --list` |
 | `tests_pass.sh` | `cargo test` passes |
 | `cargo_check.sh` | `cargo check` passes (cheaper than the test suite) |

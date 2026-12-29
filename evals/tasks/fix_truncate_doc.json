@@ -7,7 +7,7 @@
   "graders": [
     {
       "type": "shell",
-      "cmd": "./evals/graders/has_pattern.sh src/tools/mod.rs 'head and tail.*ellipsis'"
+      "cmd": "./evals/graders/doc_mentions.sh src/tools/mod.rs truncate_output head tail ellipsis"
     },
     {
       "type": "shell",
