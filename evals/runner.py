@@ -5,7 +5,9 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import contextlib
 import datetime as dt
+import fcntl
 import hashlib
 import json
 import math
@@ -18,7 +20,11 @@ import subprocess
 import sys
 import tempfile
 import time
-from typing import Any
+from typing import Any, Iterator
+
+
+# Cargo jobs and test threads for the whole run, shared between --jobs workers.
+MAX_CARGO_JOBS = 8
 
 
 def ignored_copy(directory: str, names: list[str], repo_root: Path) -> set[str]:
@@ -111,6 +117,66 @@ def agent_environment(workspace: Path, cricket_home: Path) -> dict[str, str]:
     return env
 
 
+def cargo_environment(target: Path, jobs: int) -> dict[str, str]:
+    """Settings that give one workspace its own build folder and its share of the CPU."""
+    share = str(max(1, MAX_CARGO_JOBS // jobs))
+    return {"CARGO_TARGET_DIR": str(target),
+            "CARGO_BUILD_JOBS": os.environ.get("CARGO_BUILD_JOBS", share),
+            "RUST_TEST_THREADS": os.environ.get("RUST_TEST_THREADS", share)}
+
+
+class BuildFolders:
+    """A private Cargo target dir per workspace, copied from one warm build.
+
+    Cargo names a crate's artifacts by its path relative to the workspace, so
+    equal copies of the checkout get equal names, and it judges freshness by
+    mtime. In a shared target dir (a user's Cargo config can set one) a trial
+    would be graded on another trial's binary.
+    """
+
+    def __init__(self, repo_root: Path, jobs: int):
+        self.jobs = jobs
+        self.seed: Path | None = None
+        target = cargo_target_directory(repo_root) if (repo_root / "Cargo.toml").is_file() else None
+        # On the build disk, not in /tmp: a debug build can outgrow a tmpfs.
+        self.base = target / "evals" if target else None
+        if self.base is None:
+            return
+        name = hashlib.sha256(str(repo_root).encode()).hexdigest()[:12]
+        self.seed = self.base / f"seed-{name}"
+        self.base.mkdir(parents=True, exist_ok=True)
+        self.lock = self.base / f"seed-{name}.lock"
+        print("eval: warming the build cache", file=sys.stderr)
+        env = {**os.environ, "CARGO_TARGET_DIR": str(self.seed)}
+        with self.lock.open("w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            for command in (["test", "--no-run"], ["check"]):
+                done = subprocess.run(["cargo", *command, "--quiet", "-j", str(MAX_CARGO_JOBS)],
+                                      cwd=repo_root, env=env, stdout=sys.stderr)
+                if done.returncode:
+                    raise RuntimeError(f"cargo {command[0]} failed on the unmodified checkout")
+
+    @contextlib.contextmanager
+    def workspace(self) -> Iterator[dict[str, str]]:
+        """Yield the Cargo environment for one workspace; its build folder goes afterwards."""
+        with tempfile.TemporaryDirectory(prefix="run-", dir=self.base, ignore_cleanup_errors=True) as temp:
+            target = Path(temp) / "target"
+            if self.seed:
+                with self.lock.open("r") as lock:
+                    fcntl.flock(lock, fcntl.LOCK_SH)
+                    copy_tree_cheaply(self.seed, target)
+            yield cargo_environment(target, self.jobs)
+
+
+def copy_tree_cheaply(source: Path, destination: Path) -> None:
+    """Copy keeping mtimes, sharing disk blocks where the filesystem can."""
+    done = subprocess.run(["cp", "-a", "--reflink=auto", str(source), str(destination)],
+                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    if done.returncode:  # no GNU cp
+        shutil.rmtree(destination, ignore_errors=True)
+        shutil.copytree(source, destination, symlinks=True)
+
+
 def grader_snapshot(workspace: Path) -> dict[str, str]:
     directory = workspace / "evals/graders"
     if not directory.exists():
@@ -138,7 +204,8 @@ def last_receipt(output: str) -> dict[str, Any] | None:
 
 
 def run_task(task_file: Path, repo_root: Path, agent: str, transcript_dir: Path,
-             trial: int | None = None, global_agent_args: list[str] | None = None) -> dict[str, Any]:
+             trial: int | None = None, global_agent_args: list[str] | None = None,
+             cargo_env: dict[str, str] | None = None) -> dict[str, Any]:
     task = json.loads(task_file.read_text(encoding="utf-8"))
     task_id = str(task.get("id", task_file.stem))
     task_name = str(task.get("name", task_id))
@@ -160,9 +227,9 @@ def run_task(task_file: Path, repo_root: Path, agent: str, transcript_dir: Path,
         grader_home = temp_root / "grader-home"
         cricket_home.mkdir()
         grader_home.mkdir()
-        grader_env = grader_environment(workspace, grader_home)
+        grader_env = {**grader_environment(workspace, grader_home), **(cargo_env or {})}
         copy_workspace(repo_root, workspace, grader_env)
-        agent_env = agent_environment(workspace, cricket_home)
+        agent_env = {**agent_environment(workspace, cricket_home), **(cargo_env or {})}
         transcript_header = f"task: {task_id} ({task_name})"
         if trial is not None:
             transcript_header += f" [trial {trial}]"
@@ -407,18 +474,24 @@ def format_summary_table(summary: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
-def release_binary(repo_root: Path) -> Path | None:
-    """Where Cargo puts this checkout's release binary, or None if Cargo can't say.
+def cargo_target_directory(repo_root: Path) -> Path | None:
+    """Where Cargo builds this checkout, or None if Cargo can't say.
 
-    Not always ./target: Cargo config and CARGO_TARGET_DIR can both move it, and
-    a binary left behind in ./target would be evaluated instead of this checkout.
+    Not always ./target: Cargo config and CARGO_TARGET_DIR can both move it.
     """
     try:
         done = subprocess.run(["cargo", "metadata", "--no-deps", "--format-version", "1"],
                               cwd=repo_root, capture_output=True, text=True, check=True)
-        return Path(json.loads(done.stdout)["target_directory"]) / "release/cricket"
+        return Path(json.loads(done.stdout)["target_directory"])
     except (OSError, subprocess.CalledProcessError, ValueError, KeyError):
         return None
+
+
+def release_binary(repo_root: Path) -> Path | None:
+    """This checkout's release binary. A binary left behind in ./target would be
+    evaluated instead if this assumed the default location."""
+    target = cargo_target_directory(repo_root)
+    return target / "release/cricket" if target else None
 
 
 def main() -> int:
@@ -491,7 +564,7 @@ def main() -> int:
         return 2
     if not agent:
         print("eval: building release binary", file=sys.stderr)
-        build = subprocess.run(["cargo", "build", "--release"], cwd=repo_root)
+        build = subprocess.run(["cargo", "build", "--release", "-j", str(MAX_CARGO_JOBS)], cwd=repo_root)
         if build.returncode:
             return build.returncode
         built = release_binary(repo_root)
@@ -514,6 +587,11 @@ def main() -> int:
     if not task_files:
         print(f"eval: no task JSON files matched in {tasks_dir}", file=sys.stderr)
         return 2
+    try:
+        build_folders = BuildFolders(repo_root, args.jobs)
+    except RuntimeError as exc:
+        print(f"eval: {exc}", file=sys.stderr)
+        return 2
     results_dir.mkdir(parents=True, exist_ok=True)
     stamp = dt.datetime.now().strftime("%Y%m%d_%H%M%S_%f")
     run_transcripts_dir = transcripts_dir / stamp
@@ -527,8 +605,9 @@ def main() -> int:
 
     def execute_item(task_file: Path, trial: int | None) -> dict[str, Any]:
         try:
-            return run_task(task_file, repo_root, agent, run_transcripts_dir,
-                            trial=trial, global_agent_args=global_agent_args)
+            with build_folders.workspace() as cargo_env:
+                return run_task(task_file, repo_root, agent, run_transcripts_dir, trial=trial,
+                                global_agent_args=global_agent_args, cargo_env=cargo_env)
         except Exception as exc:  # preserve a machine-readable failure record
             record: dict[str, Any] = {
                 "task": task_file.stem, "passed": False, "details": f"runner error: {exc}",

@@ -1,7 +1,7 @@
 {
   "id": "add_test_for_parse_value",
   "name": "Add unit test for parse_value integer",
-  "prompt": "Add a unit test in src/tools/mod.rs inside the tests module for the parse_value function that verifies parsing the string '123' returns integer 123 (Value::from(123)). Follow the existing style.",
+  "prompt": "Add a unit test named test_parse_value_int in src/tools/mod.rs inside the tests module for the parse_value function that verifies parsing the string '123' returns integer 123 (Value::from(123)). Follow the existing style.",
   "setup": "python3 evals/setup/reset_task.py add_test_for_parse_value",
   "cleanup": "",
   "graders": [

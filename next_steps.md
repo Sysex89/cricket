@@ -1,6 +1,6 @@
 # Cricket — Next Steps
 
-Updated 2026-12-26. Phases 1–5, TUI power-user polish (OSC 52 copy, `/diff` &
+Updated 2026-12-29. Phases 1–5, TUI power-user polish (OSC 52 copy, `/diff` &
 `/undo` preview modals, session rename/delete/search, `tok/s` & cost telemetry),
 self-hosted/remote GPU endpoints (`[endpoints.<name>]`, `-e/--endpoint`,
 URL-first `cricket local add`, Tailscale peer discovery, ephemeral SSH tunnels),
@@ -8,7 +8,7 @@ Kitty Graphics Protocol Orbitron logo rendering (Konsole + TUI welcome card &
 `/about` overlay with explicit lifecycle cleanup and block fallback),
 multi-provider eval runner & cross-terminal TUI test coverage, and TypeSafe Jev
 Candidate #2 (fail-open verify-gate `code` vs. `environment` failure triage) are
-implemented on `main` (598 Rust unit tests + 15 offline eval-runner tests
+implemented on `main` (725 Rust unit tests + 16 offline eval-runner tests
 passing with `RUSTFLAGS="-D warnings"`). See [README.md](README.md) and
 [AGENTS.md](AGENTS.md) for the current architecture and feature reference.
 

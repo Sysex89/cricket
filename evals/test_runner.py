@@ -2,6 +2,7 @@ import json
 import math
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -517,6 +518,52 @@ esac
                     logs = "".join(p.read_text() for p in transcripts.rglob("*.log"))
                     self.assertIn("FRESH BINARY", logs)
                     self.assertNotIn("STALE BINARY", logs)
+
+    @unittest.skipUnless(shutil.which("cargo"), "needs cargo")
+    def test_parallel_workspaces_do_not_grade_each_others_binaries(self):
+        """Broken code must fail even when a good copy was built after it was written.
+
+        Cargo gives equal copies of a crate equal artifact names and judges
+        freshness by mtime, so a shared target dir would run the good binary.
+        """
+        with tempfile.TemporaryDirectory(prefix="cricket-eval-target-") as temp:
+            base = Path(temp)
+            repo = base / "repo"
+            (repo / "evals/tasks").mkdir(parents=True)
+            (repo / "src").mkdir()
+            (repo / "Cargo.toml").write_text(
+                '[package]\nname = "probe"\nversion = "0.1.0"\nedition = "2021"\n[workspace]\n')
+            (repo / "src/lib.rs").write_text("#[test] fn t() { assert_eq!(1, 1) }\n")
+            agent = base / "agent"
+            write_executable(agent, f"""#!/usr/bin/env python3
+import pathlib, sys, time
+base = pathlib.Path({str(base)!r})
+def wait(name):
+    end = time.time() + 60
+    while not (base / name).exists():
+        assert time.time() < end, name
+        time.sleep(0.05)
+if sys.argv[-1] == 'bad':
+    pathlib.Path('src/lib.rs').write_text('#[test] fn t() {{ assert_eq!(1, 2) }}\\n')
+    (base / 'bad-written').touch()
+    wait('good-built')
+else:
+    wait('bad-written')
+    time.sleep(1.1)
+    pathlib.Path('src/lib.rs').write_text('#[test] fn t() {{ assert_eq!(2, 2) }}\\n')
+""")
+            grade = "cargo test -q >/dev/null 2>&1 && P=true || P=false; %s echo '{\"passed\": '$P'}'"
+            for name, after in (("good", f"touch '{base}/good-built';"), ("bad", "")):
+                task = {"id": name, "prompt": name, "timeout_seconds": 120,
+                        "graders": [{"type": "shell", "cmd": grade % after}]}
+                (repo / f"evals/tasks/{name}.json").write_text(json.dumps(task))
+            proc = invoke(repo, agent, base / "results", base / "transcripts",
+                          extra_env={"CARGO_TARGET_DIR": str(base / "shared")},
+                          extra_args=["--jobs", "2"])
+            payload = json.loads(next((base / "results").glob("results_*.json")).read_text())
+            passed = {item["task"]: item["passed"] for item in payload}
+            self.assertEqual(passed, {"good": True, "bad": False}, proc.stderr)
+            self.assertEqual(list((base / "shared/evals").glob("run-*")), [], "build folders left behind")
 
     def test_invalid_jobs_and_trials_rejected(self):
         with tempfile.TemporaryDirectory(prefix="cricket-eval-invalid-") as temp:

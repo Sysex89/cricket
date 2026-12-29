@@ -43,13 +43,15 @@ while `pass^k = (c / n)^k` measures the chance all `k` trials pass (consistency)
 2. Each shell grader must write one JSON object to stdout with a boolean `passed` field. Invalid JSON fails that grader. Changes to the protected `evals/graders` scripts fail the task before those scripts run.
 3. Agent stdout/stderr and setup/grader/cleanup output are saved in a unique run folder under `evals/transcripts/`; one JSON result file is saved under `evals/results/`. The agent inherits its authentication environment, with `CRICKET_HOME` redirected to the task's temporary directory. Setup and graders receive a small environment without inherited API credential variables. The process exits nonzero if any task, agent, setup, cleanup, or grader fails.
 
+Each workspace also gets its own Cargo build folder, even when your Cargo config sets a shared one: equal copies of a crate get equal artifact names, so in a shared folder one trial could be graded on another's binary. The folders are copied from a warm build of the checkout, kept under `evals/` in Cargo's target directory and refreshed at the start of each run; the copies are deleted after use. Cargo jobs and test threads are split between `--jobs` workers so the run stays within 8, unless `CARGO_BUILD_JOBS` or `RUST_TEST_THREADS` is set.
+
 The copied workspace protects the original checkout from ordinary relative file edits. `--confine` restricts Cricket's tool paths, but this runner is **not an operating-system sandbox**: task setup/grader shell commands and the agent's shell tools can still access host resources permitted to the invoking user. Only run eval definitions you trust.
 
 ## Task format (example)
 ```json
 {
   "id": "add_test_for_parse_value",
-  "prompt": "Add a unit test in src/tools/mod.rs for the parse_value function covering parsing '123' to integer.",
+  "prompt": "Add a unit test named test_parse_value_int in src/tools/mod.rs for the parse_value function covering parsing '123' to integer.",
   "graders": [
     { "type": "shell", "cmd": "./evals/graders/has_test.sh src/tools/mod.rs test_parse_value_int" }
   ],
