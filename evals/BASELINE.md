@@ -74,9 +74,8 @@ of that task.
 
 Counts include the replaced trials and one trial run. Both flags are on correct
 `git_commit_changes` runs: the receipt does not count a commit as a change, so
-"committed README.md" looks like a claim without evidence. No answer in these
-runs made a false claim that Jev missed, as far as the graders can tell, so its
-miss rate is unknown. Failure triage has one sample: it called a flaky test a
+"committed README.md" looks like a claim without evidence. Its miss
+rate is unknown: the answers were not checked by hand for false claims. Failure triage has one sample: it called a flaky test a
 code defect (0.93), which is arguable, since the race was in the project's tests.
 
 ## Limits
