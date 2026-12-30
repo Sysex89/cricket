@@ -6,7 +6,7 @@
   "graders": [
     {
       "type": "shell",
-      "cmd": "./evals/graders/has_pattern.sh src/tools/mod.rs 'chars\\[total - tail_len\\.\\.\\]'"
+      "cmd": "./evals/graders/has_pattern.sh src/tools/mod.rs 'out\\.trim_end\\(\\)\\.ends_with\\(.line 999.\\)'"
     },
     {
       "type": "shell",
