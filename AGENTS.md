@@ -100,7 +100,8 @@ only — `src/main.rs` is the entrypoint. Rust 1.89+ is required.
   `code` vs. `environment` failure triage (`--judge off|shadow|on`);
   `cache_audit.rs` — KV-cache prefix stability/hit-rate auditor; `preview.rs` —
   diff/command approval preview; `obs/mod.rs` — `CRICKET_OBS` JSONL telemetry;
-  `security.rs` — secret-path filtering, key redaction, child env allowlist.
+  `security.rs` — secret-path filtering (`bash`/`smoke_run` refuse commands naming
+  an existing secret file), key redaction, child env allowlist.
 - Add a tool in `tools/`, declare it in `tools/mod.rs`, register it in
   `Agent::register_default_tools`, and add it to `ADVERTISED_TOOLS` in
   `agent.rs` if the model should see it. Registered-but-unadvertised tools

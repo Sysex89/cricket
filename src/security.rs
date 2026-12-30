@@ -367,6 +367,83 @@ pub(crate) fn is_secret_name(path: &Path) -> bool {
         || name.ends_with(".key")
 }
 
+/// Folders a single command can lead to, so that a long one stays cheap to check.
+const MAX_COMMAND_FOLDERS: usize = 32;
+
+/// The word of a shell command that leads to a secret file, if one does.
+///
+/// Words count only if such a file exists, seen from `cwd` or from a folder the
+/// command names (`cd deploy && cat key`): `key` and `event.key` are ordinary
+/// words in code. In `git show HEAD:.env` the name alone counts, because the
+/// file may be only in the history.
+///
+/// This stops a model that was refused a file from reaching for `cat`. It can't
+/// stop a program that finds the file by itself; the OS sandbox does that.
+pub fn secret_named_in_command(command: &str, cwd: &Path) -> Option<String> {
+    // Quotes and backslashes don't change which file a word names.
+    let mut plain: String = command.chars().filter(|c| !matches!(c, '"' | '\'' | '\\')).collect();
+    let home = std::env::var("HOME").unwrap_or_default();
+    if !home.is_empty() {
+        plain = plain.replace("${HOME}", &home).replace("$HOME", &home);
+    }
+    let in_word = |c: char| c.is_alphanumeric() || matches!(c, '.' | '_' | '-' | '/' | '~' | '*' | '?' | '+' | '%');
+
+    let mut folders = vec![cwd.to_path_buf()];
+    let mut before = ' ';
+    let mut rest = plain.as_str();
+    while let Some(start) = rest.find(in_word) {
+        before = rest[..start].chars().next_back().unwrap_or(before);
+        let end = rest[start..].find(|c| !in_word(c)).map_or(rest.len(), |len| start + len);
+        let word = &rest[start..end];
+        rest = &rest[end..];
+
+        if before == ':' && is_secret_name(Path::new(word)) {
+            return Some(word.to_owned());
+        }
+        let path = match word.strip_prefix("~/") {
+            Some(inside) if !home.is_empty() => Path::new(&home).join(inside),
+            _ => PathBuf::from(word),
+        };
+        let mut found = Vec::new();
+        for folder in &folders {
+            let path = folder.join(&path);
+            if leads_to_secret_file(&path) {
+                return Some(word.to_owned());
+            }
+            if path.is_dir() && !folders.contains(&path) {
+                found.push(path);
+            }
+        }
+        folders.extend(found);
+        folders.truncate(MAX_COMMAND_FOLDERS);
+    }
+    None
+}
+
+/// Whether `path`, whose parts may contain `*` and `?`, is a secret file.
+fn leads_to_secret_file(path: &Path) -> bool {
+    let is_pattern = |part: &std::ffi::OsStr| part.to_string_lossy().contains(['*', '?']);
+    let Some(name) = path.file_name() else { return false };
+    let folder = path.parent().unwrap_or(Path::new(""));
+    if folder.iter().any(is_pattern) {
+        // Which folders it means is the shell's business; the name decides.
+        return is_secret_name(path);
+    }
+    if !is_pattern(name) {
+        return path.is_file() && is_secret_path(path);
+    }
+    let pattern = name.to_string_lossy();
+    let Ok(entries) = std::fs::read_dir(folder) else { return false };
+    entries.flatten().any(|entry| {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        (pattern.starts_with('.') || !name.starts_with('.'))
+            && crate::permissions::glob_match(&pattern, &name, false)
+            && entry.path().is_file()
+            && is_secret_path(&entry.path())
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

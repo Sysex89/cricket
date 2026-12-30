@@ -8,7 +8,7 @@ Kitty Graphics Protocol Orbitron logo rendering (Konsole + TUI welcome card &
 `/about` overlay with explicit lifecycle cleanup and block fallback),
 multi-provider eval runner & cross-terminal TUI test coverage, and TypeSafe Jev
 Candidate #2 (fail-open verify-gate `code` vs. `environment` failure triage) are
-implemented on `main` (733 Rust unit tests + 27 offline eval tests
+implemented on `main` (737 Rust unit tests + 27 offline eval tests
 passing with `RUSTFLAGS="-D warnings"`). See [README.md](README.md) and
 [AGENTS.md](AGENTS.md) for the current architecture and feature reference.
 

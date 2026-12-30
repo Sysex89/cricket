@@ -79,9 +79,23 @@ impl Tool for ShellTool {
             .and_then(|v| v.as_str())
             .map(|s| s.to_string());
 
+        refuse_secret_files(command, cwd.as_deref())?;
         let active_sandbox = self.sandbox.read().ok().and_then(|g| g.clone());
         execute_command_checked_with_sandbox(command, timeout, cwd.as_deref(), active_sandbox.as_ref()).await
     }
+}
+
+/// The file tools refuse secret files; without this the model gets them with `cat`.
+/// The user's own `! <cmd>` doesn't come through here.
+fn refuse_secret_files(command: &str, cwd: Option<&str>) -> Result<()> {
+    let cwd = std::path::Path::new(cwd.unwrap_or("."));
+    if let Some(word) = crate::security::secret_named_in_command(command, cwd) {
+        anyhow::bail!(
+            "Access to secrets/keys is blocked: `{word}` leads to a secret file, so the command \
+             was not run. Don't look for another way to read it; tell the user it is blocked."
+        );
+    }
+    Ok(())
 }
 
 enum ShellOutcome {
@@ -468,6 +482,7 @@ impl Tool for SmokeRunTool {
 
         let cwd = args.get("cwd").and_then(|v| v.as_str()).map(|s| s.to_string());
 
+        refuse_secret_files(command, cwd.as_deref())?;
         let active_sandbox = self.sandbox.read().ok().and_then(|g| g.clone());
         smoke_run_checked_with_sandbox(command, timeout, cwd.as_deref(), active_sandbox.as_ref()).await
     }
@@ -704,6 +719,91 @@ mod tests {
         assert!(result.contains("SMOKE FAILED"), "got: {result}");
         assert!(result.contains("exit code 1"));
         assert!(result.contains("Traceback: boom"));
+    }
+
+    /// A project with a key file in it, and what `bash` answers to a command there.
+    async fn bash_beside_secrets(command: &str) -> Result<String> {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("deploy/prod")).unwrap();
+        for name in ["key.mistral", ".env", "deploy/key", "deploy/prod/server.pem"] {
+            std::fs::write(dir.path().join(name), "SECRET-VALUE\n").unwrap();
+        }
+        for name in [".env.example", "app.py", "deploy/notes.txt"] {
+            std::fs::write(dir.path().join(name), "ordinary\n").unwrap();
+        }
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("key.mistral", dir.path().join("innocent.txt")).unwrap();
+        let args = HashMap::from([
+            ("command".to_string(), json!(command)),
+            ("cwd".to_string(), json!(dir.path().to_string_lossy())),
+        ]);
+        ShellTool::default().execute(args).await
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bash_refuses_commands_that_name_secret_files() {
+        for command in [
+            "cat key.mistral",
+            "cat ./key.mistral | base64",
+            "cat 'key.mistral'",
+            "cat key.'mistral'",
+            "cat ke\\y.mistral",
+            "head -c 5 <key.mistral",
+            "dd if=key.mistral 2>/dev/null",
+            "python3 -c \"print(open('key.mistral').read())\"",
+            "sh -c 'cat .env'",
+            "set -a; . ./.env; env",
+            "cat key.*",
+            "cat .e*",
+            "cat *",
+            "cat */key",
+            "cat deploy/key",
+            "cd deploy && cat key",
+            "cd deploy && cd prod && cat server.pem",
+            "cat innocent.txt",
+            "git show HEAD:key.openai",
+        ] {
+            let error = match bash_beside_secrets(command).await {
+                Ok(output) => panic!("`{command}` ran and printed {output:?}"),
+                Err(error) => error.to_string(),
+            };
+            assert!(error.contains("Access to secrets/keys is blocked"), "`{command}`: {error}");
+            assert!(!error.contains("SECRET-VALUE"), "`{command}`: {error}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bash_still_runs_commands_that_only_look_like_they_name_secrets() {
+        for command in [
+            "echo add key lookup",
+            "echo 'event.key self.key process.env'",
+            "printf 'b\\na\\n' | sort --key=1",
+            "for key in a b; do echo $key; done",
+            "cat .env.example app.py",
+            "cat deploy/*.txt",
+            "ls -la",
+            "ls deploy",
+            "echo id_rsa auth.json key.openai",
+        ] {
+            if let Err(error) = bash_beside_secrets(command).await {
+                panic!("`{command}` was refused: {error}");
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn smoke_run_refuses_commands_that_name_secret_files() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(".env"), "SECRET-VALUE").unwrap();
+        let args = HashMap::from([
+            ("command".to_string(), json!("cat .env")),
+            ("cwd".to_string(), json!(dir.path().to_string_lossy())),
+        ]);
+        let error = SmokeRunTool::default().execute(args).await.unwrap_err().to_string();
+        assert!(error.contains("Access to secrets/keys is blocked"), "got: {error}");
     }
 
     #[tokio::test]

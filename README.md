@@ -392,6 +392,11 @@ aliases). Child processes receive an allowlisted environment without API keys,
 and known key values are redacted from tool outputs, previews, hooks, receipts,
 and diagnostics.
 
+The model's `bash` and `smoke_run` refuse a command that names such a file, also
+through a wildcard, a symlink or `cd`. That stops a model from reaching for `cat`,
+not a program that finds the file by itself: use `--sandbox` for that. Your own
+`! <cmd>` is not checked.
+
 ### Lifecycle Hooks & Allowlisted MCP Servers
 
 - **Hooks (`~/.cricket/hooks.json`)**: Loaded exclusively from `CRICKET_HOME`

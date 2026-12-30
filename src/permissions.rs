@@ -822,7 +822,7 @@ fn tokenize_glob(pattern: &str, cross_slash: bool) -> Vec<GlobToken> {
 /// any character including `/`. When false (paths), `*` and `?` do not cross
 /// `/`, `**` matches across `/`, and `**/` matches zero or more directory
 /// segments.
-fn glob_match(pattern: &str, target: &str, cross_slash: bool) -> bool {
+pub(crate) fn glob_match(pattern: &str, target: &str, cross_slash: bool) -> bool {
     let tokens = tokenize_glob(pattern, cross_slash);
     let target_chars: Vec<char> = target.chars().collect();
     let n = target_chars.len();
