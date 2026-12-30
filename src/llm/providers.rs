@@ -124,6 +124,11 @@ fn is_retryable_status(status: reqwest::StatusCode) -> bool {
 
 const MAX_RETRY_DELAY: Duration = Duration::from_secs(30);
 
+/// llama-server and other local servers close a connection after 5 idle
+/// seconds. A request sent just as that happens is lost, so stop using the
+/// connection first; opening a new one costs next to nothing.
+const IDLE_CONNECTION_LIMIT: Duration = Duration::from_secs(3);
+
 /// Diagnostics are sanitized before construction; raw reqwest errors are not
 /// retained as sources because their URL may contain credentials.
 #[derive(Debug, thiserror::Error)]
@@ -1238,6 +1243,7 @@ pub async fn create_provider(config: &Config) -> Result<Arc<dyn LLMProvider>> {
     // non-streaming calls, while streaming responses need to stay open.
     let client = Client::builder()
         .connect_timeout(Duration::from_secs(config.timeout))
+        .pool_idle_timeout(IDLE_CONNECTION_LIMIT)
         .build()
         .context("Failed to create HTTP client")?;
 
@@ -3400,6 +3406,47 @@ mod tests {
                     "model":"mock", "choices":[{"message":{"role":"assistant","content":"recovered"}, "finish_reason":"stop"}],
                 }),
             }
+        }
+
+        /// Local servers close a connection left idle for 5 seconds, which is how
+        /// long any build takes. This one answers once per connection and hangs
+        /// up on a second request, as a server does when the two cross.
+        #[tokio::test]
+        async fn a_connection_left_idle_during_a_long_command_is_not_reused() {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            tokio::spawn(async move {
+                while let Ok((mut socket, _)) = listener.accept().await {
+                    tokio::spawn(async move {
+                        let mut seen = Vec::new();
+                        let mut chunk = [0u8; 4096];
+                        loop {
+                            let Ok(n) = socket.read(&mut chunk).await else { return };
+                            if n == 0 { return; }
+                            seen.extend_from_slice(&chunk[..n]);
+                            let text = String::from_utf8_lossy(&seen).to_lowercase();
+                            let Some((head, body)) = text.split_once("\r\n\r\n") else { continue };
+                            let length: usize = head.lines()
+                                .find_map(|line| line.strip_prefix("content-length:"))
+                                .and_then(|value| value.trim().parse().ok())
+                                .unwrap_or(0);
+                            if body.len() >= length { break; }
+                        }
+                        let body = success_body(Provider::Llamacpp).to_string();
+                        let reply = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                            body.len()
+                        );
+                        socket.write_all(reply.as_bytes()).await.unwrap();
+                        let _ = socket.read(&mut chunk).await;
+                    });
+                }
+            });
+            let client = create_provider(&cfg(&url, Provider::Llamacpp)).await.unwrap();
+            client.chat(LLMRequest::default()).await.unwrap();
+            tokio::time::sleep(IDLE_CONNECTION_LIMIT + Duration::from_millis(200)).await;
+            assert_eq!(client.chat(LLMRequest::default()).await.unwrap().content, "recovered");
         }
 
         #[tokio::test]
