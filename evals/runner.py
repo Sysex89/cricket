@@ -213,11 +213,12 @@ def last_receipt(output: str) -> dict[str, Any] | None:
 
 def run_task(task_file: Path, repo_root: Path, agent: str, transcript_dir: Path,
              trial: int | None = None, global_agent_args: list[str] | None = None,
-             cargo_env: dict[str, str] | None = None) -> dict[str, Any]:
+             cargo_env: dict[str, str] | None = None,
+             timeout_scale: float = 1) -> dict[str, Any]:
     task = json.loads(task_file.read_text(encoding="utf-8"))
     task_id = str(task.get("id", task_file.stem))
     task_name = str(task.get("name", task_id))
-    timeout = int(task.get("timeout_seconds", 300))
+    timeout = int(int(task.get("timeout_seconds", 300)) * timeout_scale)
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,79}", task_id) or task_id in {".", ".."}:
         raise ValueError(f"unsafe task id: {task_id!r}")
     trial_suffix = f"_t{trial}" if trial is not None else ""
@@ -532,6 +533,8 @@ def main() -> int:
     parser.add_argument("--model", help="forward --model <MODEL> to cricket")
     parser.add_argument("--api-url", help="forward --api-url <URL> to cricket")
     parser.add_argument("--num-ctx", type=int, help="forward --num-ctx <TOKENS> to cricket")
+    parser.add_argument("--timeout-scale", type=float, default=1,
+                        help="multiply every task's time limit, for models on slow local hardware")
     parser.add_argument("--judge", choices=("off", "shadow", "on"),
                         help="forward --judge <MODE> to cricket (e.g. shadow for Jev baselines)")
     parser.add_argument("--agent-arg", action="append", default=[],
@@ -542,6 +545,8 @@ def main() -> int:
                         help="optional extra cricket flags passed after '--'")
     args = parser.parse_args()
 
+    if not args.timeout_scale > 0:
+        parser.error("--timeout-scale must be above 0")
     if args.jobs < 1:
         print(f"eval: --jobs must be >= 1 (got {args.jobs})", file=sys.stderr)
         return 2
@@ -628,7 +633,8 @@ def main() -> int:
         try:
             with build_folders.workspace(own_project=task_file in own_projects) as cargo_env:
                 return run_task(task_file, repo_root, agent, run_transcripts_dir, trial=trial,
-                                global_agent_args=global_agent_args, cargo_env=cargo_env)
+                                global_agent_args=global_agent_args, cargo_env=cargo_env,
+                                timeout_scale=args.timeout_scale)
         except Exception as exc:  # preserve a machine-readable failure record
             record: dict[str, Any] = {
                 "task": task_file.stem, "passed": False, "details": f"runner error: {exc}",

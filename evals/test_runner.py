@@ -305,6 +305,21 @@ raise SystemExit(9)
             self.assertFalse(result["passed"])
             self.assertIn("agent failed after writing", Path(result["transcript"]).read_text())
 
+    def test_time_limit_can_be_stretched_for_slow_models(self):
+        with tempfile.TemporaryDirectory() as temp:
+            repo = Path(temp) / "repo"
+            repo.mkdir()
+            agent = Path(temp) / "agent"
+            agent.write_text("#!/bin/sh\nsleep 1.5\n")
+            agent.chmod(0o755)
+            task_path = Path(temp) / "slow.json"
+            task_path.write_text(json.dumps({"id": "slow", "prompt": "slow", "timeout_seconds": 1,
+                                             "graders": [{"type": "shell", "cmd": "echo '{\"passed\": true}'"}]}))
+            for scale, exit_code in ((1, 124), (20, 0)):
+                with self.subTest(scale=scale):
+                    result = runner.run_task(task_path, repo, str(agent), Path(temp), timeout_scale=scale)
+                    self.assertEqual(result["agent_exit"], exit_code)
+
     def test_timeout_kills_agent_descendants(self):
         with tempfile.TemporaryDirectory(prefix="cricket-eval-test-") as temp:
             base = Path(temp)
