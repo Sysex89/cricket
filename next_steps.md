@@ -45,7 +45,8 @@ scores 48/48.
      contains neither the solution nor the conversation that produced it, so that a
      misreading in the code is not copied into the test.
    - The test must cover each stated rule with inputs of its own, not only the request's
-     examples: of six wrong answers that broke a stated rule, four passed every example.
+     examples: of eight wrong answers that broke a stated rule and had examples to run,
+     four passed every one ([evals/POLYGLOT.md](evals/POLYGLOT.md)).
    - Run that test. A failure goes back to the model once per change, like a failing
      project test; the turn does not end as `verified` while it fails.
    - The generated test can be wrong too: show it on the receipt as its own kind of
@@ -57,8 +58,8 @@ scores 48/48.
 6. **Summaries lost to thinking:** `summarize` in `agent.rs` allows 512 tokens. A model
    that thinks first can spend them all before writing anything; the empty summary is
    dropped without a warning, the context stays as large as it was, and the next step
-   tries again. With MiniCPM5, at least 28 of 37 summaries that reached the limit were
-   lost, in 14 of 64 attempts. Leave room for thinking or turn it off for this call,
+   tries again. With MiniCPM5, 28 of 37 summaries that reached the limit were lost, in
+   13 of 68 attempts ([evals/POLYGLOT.md](evals/POLYGLOT.md)). Leave room for thinking or turn it off for this call,
    warn when a summary is empty, and do not retry on every step.
 
 7. **Other providers and terminals:**
