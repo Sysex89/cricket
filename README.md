@@ -1,128 +1,130 @@
 <p align="center">
-  <img src="assets/cricket-li.svg" alt="Cricket L I" width="420">
+  <img src="assets/cricket-li.svg" alt="cricket" width="420">
 </p>
 
-# Cricket
+# cricket
 
-A small coding agent for the command line, written in Rust, that I use to find out what
-makes agents work with **small models**. I try an idea, measure it, and write down
-whether it helped.
+[![CI](https://github.com/Sysex89/cricket/actions/workflows/ci.yml/badge.svg)](https://github.com/Sysex89/cricket/actions/workflows/ci.yml)
 
-It is a workbench, not a product. Some of what is in here works well, some does not, and
-some I have not measured yet. [docs/EXPERIMENTS.md](docs/EXPERIMENTS.md) says which is
-which. Fork it, swap a part, and see what happens.
+A coding agent for the terminal, written in Rust. It is made for small models, the kind
+you can run at home or rent for next to nothing.
 
-## The idea
-
-Large models recover from a clumsy harness; small ones do not. So Cricket gives the
-model as little as possible to get wrong and lets ordinary code check the rest: **the
-model proposes, the program verifies.** When the model says it is done, Cricket runs the
-code and the project's tests itself, and reports what it saw:
+I use it to try out ideas about agents and see which ones hold up. Expect rough edges.
+Things change often and some of them don't work.
 
 ```
+$ cricket -c "write calc.py so that the tests pass"
+...
   changed     calc.py                  +2 −0   (created)
   checked     python3 'calc.py'        ok     0.0s
   checked     python3 -B -m pytest -q  ok     0.2s
   verified    1/1 files · tests passed
 ```
 
-This receipt comes from Cricket, never from the model's own account. How far it can be
-trusted is one of the open questions below.
+## Features
 
-## What I have learned so far
+- reads, searches and edits files, runs shell commands and git
+- runs your code and your tests before it calls a task done
+- asks before it changes anything, with a diff
+- `/undo`
+- works with Ollama, llama.cpp, Mistral, OpenRouter and anything that speaks the OpenAI API
+- full-screen UI, or plain text for scripts and pipes
+- MCP servers, hooks, skills
+- optional sandbox (Linux, uses bubblewrap)
 
-| Finding | Evidence |
-|---|---|
-| Asking a small model to check its work did nothing. Checking it in the loop does | One task, same broken result with and without the request |
-| "It runs" is weak proof. Without project tests, 34 of 46 answers marked `verified` were wrong | [34 Python exercises](evals/POLYGLOT.md) |
-| The tools built for understanding code are hardly used: 33 of 4,491 calls | All standard and hard eval logs |
-| An edit format that suits one model breaks another: 1 of 49 edits failed for Mistral 5 Nano, 72 of 89 for Ministral 3B | Standard evals |
-| The measuring goes wrong as often as the agent: 8 of the first 9 failures were faults in my evals | [Lessons about measuring](docs/EXPERIMENTS.md#lessons-about-measuring) |
+## Install
 
-The numbers are small and mostly come from a few models, so read them as leads.
-[EXPERIMENTS.md](docs/EXPERIMENTS.md) has the details, including what backfired.
-
-## Try it
-
-Needs Rust 1.89 or later. Linux is where it is developed and tested.
+You need Rust 1.89 or newer. I only test on Linux.
 
 ```bash
 git clone https://github.com/Sysex89/cricket
 cd cricket
-cargo build --release
+make install
 ```
 
-Look at the tools without a model or an API key:
+This puts `cricket` in `~/.local/bin`. Use `make install PREFIX=/usr/local` to put it
+somewhere else and `make uninstall` to get rid of it.
+
+## Usage
+
+With a local model:
 
 ```bash
-cargo run --release -- --list-tools
-cargo run --release -- -c "repo_map(path='src/router.rs')"
+cricket local            # looks for Ollama and llama-server
+cricket --provider ollama --model qwen2.5-coder:7b
 ```
 
-Then give it a model. A local one is free:
-
-```bash
-cargo run --release -- local                             # finds Ollama and llama-server
-cargo run --release -- --provider ollama --model qwen2.5-coder:7b
-```
-
-or a hosted one:
+With a hosted one:
 
 ```bash
 export MISTRAL_API_KEY=...
-cargo run --release -- -p ~/some/project -c "why does the date parser fail on leap years?"
+cricket
 ```
 
-Cricket asks before it changes a file or runs a command. `--worktree` keeps its edits on a
-separate branch, `--sandbox` runs commands without network or access to your home folder
-(Linux, needs `bwrap`), and `/undo` takes back the last turn.
-[docs/USAGE.md](docs/USAGE.md) covers the rest.
+Run a single request and exit:
 
-## Fork it and play
+```bash
+cricket -c "why does the date parser fail on leap years?"
+```
 
-Good places to start, roughly from small to large:
+You can also call the tools yourself, no model or key needed:
 
-| Try | Where | What it could show |
-|---|---|---|
-| Hide a tool from the model | `ADVERTISED_TOOLS` in `src/agent.rs` | Whether a shorter list helps a small model |
-| Reword a tool's description | `description()` in `src/tools/` | How much behaviour lives in that one sentence |
-| Notice a model that is stuck without repeating itself | `LOOP_NUDGE_AFTER` in `src/agent.rs` | When to interrupt and when to wait |
-| Add a tool of your own | `src/tools/`, about 40 lines | Whether the model picks it up unprompted |
-| Replace how long conversations are shortened | `maybe_compact` in `src/agent.rs` | What a model needs to remember |
-| Decide differently when work is done | `run_verify_gate` in `src/agent.rs` | How to catch wrong code that runs |
+```bash
+cricket --list-tools
+cricket -c "repo_map(path='src/router.rs')"
+```
 
-[docs/DESIGN.md](docs/DESIGN.md) explains the loop, the reasons behind each part and how
-to add a tool. To see whether a change helped, run the same tasks before and after:
+Type `/help` once you are inside. All the options, config files and commands are in
+[docs/USAGE.md](docs/USAGE.md).
+
+## Hacking
+
+Fork it and break things. [docs/DESIGN.md](docs/DESIGN.md) explains how the loop works,
+where everything is and how to add a tool (about 40 lines).
+
+Some places to start:
+
+- take a tool away from the model: `ADVERTISED_TOOLS` in `src/agent.rs`
+- reword a tool's description in `src/tools/` and watch the model change its habits
+- change what gets forgotten in long sessions: `maybe_compact`
+- change when a task counts as done: `run_verify_gate`
+
+Run the tests with `make test`. To see if a change made the agent any better, run the evals
+before and after:
 
 ```bash
 ./evals/run.sh --provider ollama --model qwen2.5-coder:7b --trials 3 --timeout-scale 5
 ```
 
-[evals/README.md](evals/README.md) describes the three sets of tasks: 16 everyday ones, six
-made to go wrong, and 34 public exercises that compare Cricket with another agent. If
-you find that one of my conclusions is wrong, I would like to hear about it in an issue.
+See [evals/README.md](evals/README.md) for the tasks and
+[evals/BASELINE.md](evals/BASELINE.md) for scores.
 
-## Where things are
+## Notes
 
-| | |
-|---|---|
-| [docs/EXPERIMENTS.md](docs/EXPERIMENTS.md) | What I tried, what it showed, what is unmeasured |
-| [docs/DESIGN.md](docs/DESIGN.md) | How it works, why, and where to change it |
-| [docs/USAGE.md](docs/USAGE.md) | Options, configuration, commands, tools, providers |
-| [evals/](evals/README.md) | The tasks, the runners and the results |
-| [next_steps.md](next_steps.md) | What I plan to try next |
-| [AGENTS.md](AGENTS.md) | Notes for coding agents working on this repository |
+I keep a log of what I tried in [docs/EXPERIMENTS.md](docs/EXPERIMENTS.md). A few things
+from it:
 
-## Limits
+- Asking a small model to check its own work did nothing. Running the check for it did.
+- Code that runs is often still wrong. In one test, 34 of the 46 answers cricket marked as
+  verified were wrong, because there were no project tests to run.
+- I wrote three tools for finding your way around a code base. The models hardly touch them.
 
-- Results come from few trials and few models. Nothing here is a general benchmark.
-- `src/agent.rs` has grown to 5,300 lines plus its tests. It works, but it is the first
-  thing I would split.
-- The command sandbox works on Linux only. Without `--sandbox`, an approved command can do
-  anything you can.
-- Interfaces change whenever an experiment needs them to.
+## TODO
+
+- write a test from the request when the project has none
+- fix summaries that come back empty with models that think first
+- notice when the model is stuck but not repeating itself
+- more edit formats, the smallest models trip over the current one
+- split up `src/agent.rs`, it got huge
+
+More in [next_steps.md](next_steps.md).
+
+## Contributing
+
+Issues and pull requests are welcome. If you tried something and it didn't work, I'd like to
+hear about that too.
 
 ## License
 
-[MIT](LICENSE). The Orbitron font in `assets/` has its own licence, the
+MIT, see [LICENSE](LICENSE). The Orbitron font in `assets/` is under the
 [SIL Open Font License](assets/Orbitron/OFL.txt).
