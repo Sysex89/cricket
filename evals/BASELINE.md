@@ -30,7 +30,7 @@ Rules that keep scores comparable:
 
 ## Scores
 
-Measured on 2026-12-29. The agent code is that of commit `9e15c65`.
+Measured on 2026-12-29. The agent code is that of commit `5917f5b`.
 
 | | `mistral-5-0-nano` | `mistral-5-0-flash` |
 |---|---|---|
@@ -73,7 +73,7 @@ of that task.
 
 ## Hard tasks
 
-Same method with `--tasks-dir evals/hard`. The agent code is that of commit `650b2d2`,
+Same method with `--tasks-dir evals/hard`. The agent code is that of commit `576c21f`,
 except for `missing_tool`.
 Passes, then average tool calls and average cost in US cents per run.
 

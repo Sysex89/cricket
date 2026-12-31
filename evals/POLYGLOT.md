@@ -24,7 +24,7 @@ What 34 Python exercises show about where Cricket loses work, and what to change
 |---|---|
 | Model | MiniCPM5-15B-A2.5B, Q4_K_M, `llama-server` b13808 on an RTX 2060 12 GB |
 | Exercises | The 34 Python exercises of Aider's polyglot benchmark (`7e0611e`) |
-| Cricket | Commit `53a005f`, judge off, compaction from 20,000 tokens |
+| Cricket | Commit `74f6800`, judge off, compaction from 20,000 tokens |
 | mini-swe-agent | Its default configuration, which has no compaction |
 | Same for both | Task text, temperature 1.0, 32,768-token context, 12,000 tokens per reply, 50 steps, 10 minutes per attempt |
 | Attempts | Two. The second starts from the first answer and sees the test errors |
