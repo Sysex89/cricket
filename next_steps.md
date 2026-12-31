@@ -36,7 +36,23 @@ scores 48/48.
    `--judge shadow` and `CRICKET_OBS`, including false claims and failing checks,
    to measure misses as well as false alarms.
 
-5. **Other providers and terminals:**
+5. **Completion check from the request:** when a turn changes code and no test covers it,
+   the verify gate only proves that the file runs, and the receipt still says
+   `verified`. With MiniCPM5, 24 of 27 first answers to Exercism exercises were marked
+   `verified`, and all of them failed the exercise's tests. Planned behaviour:
+   - When the request states expected results (examples, or pasted test failures), have
+     the main model write a test from the request alone, in a fresh context that contains
+     neither the solution nor the conversation that produced it, so that a
+     misreading in the code is not copied into the test.
+   - Run that test. A failure goes back to the model once per change, like a failing
+     project test; the turn does not end as `verified` while it fails.
+   - The generated test can be wrong too: show it on the receipt as its own kind of
+     check, never as the project's tests, and keep it out of the project.
+   - Without expected results in the request, say that nothing was checked beyond running.
+   - Measure Cricket with and without it on the same exercises, then on another
+     language and another model.
+
+6. **Other providers and terminals:**
    - Run the baseline on OpenRouter, Ollama, and `llama-server`.
    - Manually exercise the full-screen TUI in real terminal emulators (Kitty,
      Ghostty, WezTerm, Konsole, Alacritty, tmux) for Kitty image alignment,
