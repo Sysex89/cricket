@@ -3,8 +3,8 @@ name = "cricket"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.89"
-authors = ["Cricket Agent"]
-description = "A CLI coding agent for codebase operations"
+authors = ["Pavlos Vasilantonakis"]
+description = "A small coding agent for trying out what makes agents work with small models"
 license = "MIT"
 readme = "README.md"
 

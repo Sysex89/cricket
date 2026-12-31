@@ -157,7 +157,7 @@ pub fn normalize_remote_base_url(raw: &str) -> String {
 ///
 /// - Full `http://` / `https://` URL -> `[normalized]`
 /// - `host:port` -> `https://` first on port 443, else `http://` then `https://`
-/// - Bare hostname / IP (e.g. `winpc-ts`, `gpu.tailnet.ts.net`, `192.168.1.42`)
+/// - Bare hostname / IP (e.g. `gpu-box`, `gpu.tailnet.ts.net`, `192.168.1.42`)
 ///   -> `https://<host>`, `http://<host>:8080`, `http://<host>:11434`, `http://<host>:8000`
 pub fn expand_candidate_urls(raw: &str) -> Result<Vec<String>> {
     let trimmed = raw.trim();
@@ -243,7 +243,7 @@ fn parse_explicit_port(host_spec: &str) -> Option<u16> {
 }
 
 /// Derive a clean default endpoint name from a host, URL, or SSH target
-/// (e.g. `https://winpc-ts.tailnet.ts.net` -> `"winpc-ts"`,
+/// (e.g. `https://gpu-box.tailnet.ts.net` -> `"gpu-box"`,
 /// `user@lab-gpu` -> `"lab-gpu"`, `192.168.1.42:8080` -> `"gpu-192-168-1-42"`).
 pub fn suggest_endpoint_name(raw: &str) -> String {
     let trimmed = raw.trim();
@@ -271,7 +271,7 @@ pub fn suggest_endpoint_name(raw: &str) -> String {
         }
     });
 
-    // Prefer the leading hostname label for FQDNs like `winpc-ts.tail123.ts.net`,
+    // Prefer the leading hostname label for FQDNs like `gpu-box.tail123.ts.net`,
     // while keeping full dashed octets for numeric IPv4 addresses.
     let is_ipv4 = host_part
         .split('.')
@@ -1792,20 +1792,20 @@ mod tests {
     #[test]
     fn expand_candidate_urls_handles_full_urls_ports_and_bare_hosts() {
         assert_eq!(
-            expand_candidate_urls("https://winpc.tailnet.ts.net/v1/chat/completions").unwrap(),
-            vec!["https://winpc.tailnet.ts.net"]
+            expand_candidate_urls("https://gpu-box.tailnet.ts.net/v1/chat/completions").unwrap(),
+            vec!["https://gpu-box.tailnet.ts.net"]
         );
         assert_eq!(
             expand_candidate_urls("192.168.1.42:8080").unwrap(),
             vec!["http://192.168.1.42:8080", "https://192.168.1.42:8080"]
         );
         assert_eq!(
-            expand_candidate_urls("winpc-ts:8080/v1").unwrap(),
-            vec!["http://winpc-ts:8080", "https://winpc-ts:8080"]
+            expand_candidate_urls("gpu-box:8080/v1").unwrap(),
+            vec!["http://gpu-box:8080", "https://gpu-box:8080"]
         );
         assert_eq!(
-            expand_candidate_urls("winpc-ts:8080/v1/chat/completions").unwrap(),
-            vec!["http://winpc-ts:8080", "https://winpc-ts:8080"]
+            expand_candidate_urls("gpu-box:8080/v1/chat/completions").unwrap(),
+            vec!["http://gpu-box:8080", "https://gpu-box:8080"]
         );
         assert_eq!(
             expand_candidate_urls("gpu.example.com:443/v1/models").unwrap(),
@@ -1816,12 +1816,12 @@ mod tests {
             vec!["https://gpu.example.com:443", "http://gpu.example.com:443"]
         );
         assert_eq!(
-            expand_candidate_urls("winpc-ts").unwrap(),
+            expand_candidate_urls("gpu-box").unwrap(),
             vec![
-                "https://winpc-ts",
-                "http://winpc-ts:8080",
-                "http://winpc-ts:11434",
-                "http://winpc-ts:8000",
+                "https://gpu-box",
+                "http://gpu-box:8080",
+                "http://gpu-box:11434",
+                "http://gpu-box:8000",
             ]
         );
         assert_eq!(
@@ -1853,10 +1853,10 @@ mod tests {
 
     #[test]
     fn suggest_endpoint_name_and_ssh_validation_work() {
-        assert_eq!(suggest_endpoint_name("https://winpc-ts.tail123.ts.net"), "winpc-ts");
-        assert_eq!(suggest_endpoint_name("winpc-ts:8080"), "winpc-ts");
+        assert_eq!(suggest_endpoint_name("https://gpu-box.tail123.ts.net"), "gpu-box");
+        assert_eq!(suggest_endpoint_name("gpu-box:8080"), "gpu-box");
         assert_eq!(suggest_endpoint_name("lab-gpu:11434"), "lab-gpu");
-        assert_eq!(suggest_endpoint_name("winpc-ts:8080/v1"), "winpc-ts");
+        assert_eq!(suggest_endpoint_name("gpu-box:8080/v1"), "gpu-box");
         assert_eq!(suggest_endpoint_name("192.168.1.42:8080"), "gpu-192-168-1-42");
         assert_eq!(suggest_endpoint_name("alice@lab-gpu"), "lab-gpu");
 
@@ -1887,8 +1887,8 @@ mod tests {
                     "Online": false
                 },
                 "nodekey:2": {
-                    "HostName": "winpc-ts",
-                    "DNSName": "winpc-ts.tailnet.ts.net.",
+                    "HostName": "gpu-box",
+                    "DNSName": "gpu-box.tailnet.ts.net.",
                     "TailscaleIPs": ["100.64.0.2", "fd7a::2"],
                     "OS": "windows",
                     "Online": true
@@ -1897,8 +1897,8 @@ mod tests {
         }"#;
         let peers = parse_tailscale_status_json(raw).unwrap();
         assert_eq!(peers.len(), 2);
-        assert_eq!(peers[0].hostname, "winpc-ts");
-        assert_eq!(peers[0].dns_name.as_deref(), Some("winpc-ts.tailnet.ts.net"));
+        assert_eq!(peers[0].hostname, "gpu-box");
+        assert_eq!(peers[0].dns_name.as_deref(), Some("gpu-box.tailnet.ts.net"));
         assert_eq!(peers[0].ipv4.as_deref(), Some("100.64.0.2"));
         assert!(peers[0].online);
         assert!(!peers[1].online);
@@ -2005,7 +2005,7 @@ mod tests {
     fn save_and_remove_endpoint_profile_persists_config_and_auth_token() {
         let dir = tempfile::tempdir().unwrap();
         let profile = EndpointProfile {
-            url: Some("https://winpc-ts.tailnet.ts.net".to_string()),
+            url: Some("https://gpu-box.tailnet.ts.net".to_string()),
             provider: "llamacpp".to_string(),
             model: Some("qwen3-coder-30b".to_string()),
             light_model: None,

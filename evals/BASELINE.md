@@ -61,6 +61,9 @@ Per task: passes, then average tool calls and average cost in US cents per run.
 | `rename_truncate_output` | 3/3 | 18 | 0.24 | 3/3 | 16 | 0.64 |
 | `write_fizzbuzz` | 3/3 | 3 | 0.06 | 3/3 | 5 | 0.32 |
 
+`add_quiet_flag` was measured with its options block in `README.md`; the block is now in
+`docs/USAGE.md`, so the row does not count for new comparisons until it is measured again.
+
 Four tasks were rerun in full after faults in the measure were fixed, and the
 table holds the reruns: `add_test_for_parse_value` and `rename_truncate_output` on
 Nano, `fix_truncate_doc` and `add_file_size_tool` on Flash. The set that Flash's

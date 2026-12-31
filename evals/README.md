@@ -17,8 +17,7 @@ Minimal eval suite for Cricket. Each task runs in a fresh disposable copy of the
 
 ## Quick start
 ```bash
-# From repo root
-cd /home/pavlos/repos/cricket
+# From the repository root
 make eval
 # or directly (multi-provider benchmarking & multi-trial pass@k / pass^k)
 ./evals/run.sh --provider mistral --model mistral-5-0-nano --jobs 4 --trials 3

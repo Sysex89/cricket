@@ -50,7 +50,7 @@ impl fmt::Display for Provider {
 /// repositories).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EndpointProfile {
-    /// Base URL or chat endpoint URL (e.g. `https://winpc-ts.tailnet.ts.net`,
+    /// Base URL or chat endpoint URL (e.g. `https://gpu-box.tailnet.ts.net`,
     /// `http://192.168.1.42:8080`, `http://10.0.0.12:8000`).
     /// Optional when `ssh` + `remote_port` are configured (connects over the
     /// ephemeral local forwarded port).
@@ -95,7 +95,7 @@ impl EndpointProfile {
     }
 }
 
-/// Normalize a self-hosted base URL (such as `https://winpc.ts.net` or
+/// Normalize a self-hosted base URL (such as `https://gpu-box.ts.net` or
 /// `http://10.0.0.12:8000`) into the provider's concrete chat endpoint URL.
 pub fn normalize_endpoint_chat_url(provider: Provider, raw: &str) -> String {
     let trimmed = raw.trim().trim_end_matches('/');
@@ -154,7 +154,7 @@ pub fn validate_endpoint_name(raw: &str) -> Result<String> {
     ];
     anyhow::ensure!(
         !RESERVED.contains(&name.as_str()),
-        "Endpoint name '{name}' is reserved; choose another name (e.g. 'home-gpu', 'winpc')"
+        "Endpoint name '{name}' is reserved; choose another name (e.g. 'home-gpu', 'gpu-box')"
     );
     Ok(name)
 }
@@ -1676,7 +1676,7 @@ mod tests {
             endpoints: BTreeMap::from([(
                 "home-gpu".to_string(),
                 EndpointProfile {
-                    url: Some("https://winpc-ts.tailnet.ts.net".to_string()),
+                    url: Some("https://gpu-box.tailnet.ts.net".to_string()),
                     provider: "llamacpp".to_string(),
                     model: Some("qwen3-coder-30b".to_string()),
                     light_model: None,
@@ -2061,24 +2061,24 @@ mod tests {
     #[test]
     fn normalize_llamacpp_chat_url_supports_subpath_reverse_proxies() {
         assert_eq!(
-            normalize_llamacpp_chat_url(Some("https://winpc.ts.net/llama")),
-            "https://winpc.ts.net/llama/v1/chat/completions"
+            normalize_llamacpp_chat_url(Some("https://gpu-box.ts.net/llama")),
+            "https://gpu-box.ts.net/llama/v1/chat/completions"
         );
         assert_eq!(
-            normalize_llamacpp_chat_url(Some("https://winpc.ts.net/llama/")),
-            "https://winpc.ts.net/llama/v1/chat/completions"
+            normalize_llamacpp_chat_url(Some("https://gpu-box.ts.net/llama/")),
+            "https://gpu-box.ts.net/llama/v1/chat/completions"
         );
         assert_eq!(
-            normalize_llamacpp_chat_url(Some("https://winpc.ts.net/llama/v1")),
-            "https://winpc.ts.net/llama/v1/chat/completions"
+            normalize_llamacpp_chat_url(Some("https://gpu-box.ts.net/llama/v1")),
+            "https://gpu-box.ts.net/llama/v1/chat/completions"
         );
         assert_eq!(
-            normalize_llamacpp_chat_url(Some("https://winpc.ts.net/llama/v1/chat/completions")),
-            "https://winpc.ts.net/llama/v1/chat/completions"
+            normalize_llamacpp_chat_url(Some("https://gpu-box.ts.net/llama/v1/chat/completions")),
+            "https://gpu-box.ts.net/llama/v1/chat/completions"
         );
         assert_eq!(
-            normalize_endpoint_chat_url(Provider::Llamacpp, "https://winpc.ts.net/llama"),
-            "https://winpc.ts.net/llama/v1/chat/completions"
+            normalize_endpoint_chat_url(Provider::Llamacpp, "https://gpu-box.ts.net/llama"),
+            "https://gpu-box.ts.net/llama/v1/chat/completions"
         );
     }
 

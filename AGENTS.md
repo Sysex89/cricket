@@ -106,6 +106,9 @@ only — `src/main.rs` is the entrypoint. Rust 1.89+ is required.
   `Agent::register_default_tools`, and add it to `ADVERTISED_TOOLS` in
   `agent.rs` if the model should see it. Registered-but-unadvertised tools
   remain callable via explicit `tool(...)` syntax.
+- Docs: `README.md` introduces the project, `docs/USAGE.md` is the reference for options
+  and commands, `docs/DESIGN.md` says where to change things, and `docs/EXPERIMENTS.md`
+  records what worked. Update the one your change touches.
 - `evals/runner.py` runs disposable task workspaces (`--jobs`, `--trials` for
   `pass@1`, `pass@k`, `pass^k`); `evals/BASELINE.md` holds the standard scores and
   `evals/hard/` harder tasks with hidden tests. `python3 -m unittest

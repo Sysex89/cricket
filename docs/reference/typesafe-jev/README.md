@@ -1,9 +1,10 @@
 # TypeSafe Jev reference for Cricket
 
-Original integration research notes, reviewed on 2026-11-01 against the
-[official TypeSafe documentation](https://docs.typesafe.ai/). The notes and
-synthetic examples are maintained by this project. Cricket's runtime has not
-been changed, and no authenticated inference requests were made.
+Research notes behind the optional judge in `src/judge.rs`, checked against the
+[official TypeSafe documentation](https://docs.typesafe.ai/) as of 2026-11-01. The
+notes and synthetic examples belong to this project. What the judge does today is
+described in [USAGE.md](../../USAGE.md), and how it performed in
+[EXPERIMENTS.md](../../EXPERIMENTS.md).
 
 Official documentation is linked below rather than redistributed. Local copies
 in `upstream/`, including the downloaded OpenAPI schema and retrieval manifest,
@@ -42,26 +43,26 @@ before considering vendoring that material. See [TypeSafe's terms](https://types
   not simply the probability assigned to the winning label, nor an independent
   guarantee of correctness. Noul answers have a `noul` probability, without a
   separate confidence field.
-- The official SDK convention is `TYPESAFE_API_KEY`; using it in Cricket would be
-  a new configuration decision, not an existing supported setting.
+- The official SDK reads its key from `TYPESAFE_API_KEY`. Cricket accepts that name and
+  `JEV_API_KEY`.
 
 The model documentation currently maps `jev-latest` and `jev-preview` to
 `jev-1.14.0`. Pinning a model version would make classifier evaluations easier to
 compare. Aliases may change after this review.
 
 The documented normal context limits are 64k tokens per request and 32k per
-question. Request bodies are limited to 32 MiB. These limits are dated research notes; confirm them before implementing a client. Organization-specific rate
+question. Request bodies are limited to 32 MiB. Confirm these limits before relying on them. Organization-specific rate
 limits are shown in the provider console. The errors page calls for exponential
 backoff on 429 and 529; the SDK retry reference also describes Retry-After handling.
 
 ## Integration recommendations
 
-A ranked, code-anchored proposal lives in [RECOMMENDATIONS.md](RECOMMENDATIONS.md)
-(2026-11-05). The considerations below are the earlier, general notes.
+[RECOMMENDATIONS.md](RECOMMENDATIONS.md) ranks six uses in Cricket. The first two are built.
+The considerations below are more general.
 
-## Proposed Cricket integration considerations
+## General considerations
 
-These are engineering suggestions, not TypeSafe guarantees or implemented behavior:
+These are engineering suggestions, not TypeSafe guarantees:
 
 1. Add a separate typed classifier client, alongside the existing conversational
    LLM provider interface. The System One request/response contract differs from chat.

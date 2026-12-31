@@ -1,9 +1,8 @@
 # Jev integration recommendations for Cricket
 
-Written 2026-11-05 against the compiled code (receipts, approval previews, verify
-gate, 16-task eval suite) and the research notes in [README.md](README.md). This
-is a design proposal; nothing here is implemented. Official docs are linked, not
-restated; confirm API details against them before writing a client.
+A design proposal based on the research notes in [README.md](README.md). Candidates 1
+(claim checker) and 2 (failure triage) are built, in `src/judge.rs`; the rest are ideas.
+Official docs are linked, not restated; confirm API details against them.
 
 ## Where Jev fits
 

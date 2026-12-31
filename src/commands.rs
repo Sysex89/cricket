@@ -1277,16 +1277,16 @@ mod tests {
             ReplInput::Command(SlashCommand::Local(LocalTarget::Tailscale))
         );
         assert_eq!(
-            parse_repl_input("/local add https://winpc-ts.tailnet.ts.net"),
+            parse_repl_input("/local add https://gpu-box.tailnet.ts.net"),
             ReplInput::Command(SlashCommand::Local(LocalTarget::Add {
-                host: "https://winpc-ts.tailnet.ts.net".to_string(),
+                host: "https://gpu-box.tailnet.ts.net".to_string(),
                 name: None,
             }))
         );
         assert_eq!(
-            parse_repl_input("/local add winpc-ts home-gpu"),
+            parse_repl_input("/local add gpu-box home-gpu"),
             ReplInput::Command(SlashCommand::Local(LocalTarget::Add {
-                host: "winpc-ts".to_string(),
+                host: "gpu-box".to_string(),
                 name: Some("home-gpu".to_string()),
             }))
         );

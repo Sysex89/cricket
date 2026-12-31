@@ -300,7 +300,7 @@ enum LocalCliAction {
     Tailscale,
     /// Auto-probe a self-hosted GPU host/URL (or register an SSH tunnel) and save to config.toml
     Add {
-        /// Hostname or URL (e.g. winpc-ts, https://gpu.tailnet.ts.net, http://192.168.1.42:8000)
+        /// Hostname or URL (e.g. gpu-box, https://gpu.tailnet.ts.net, http://192.168.1.42:8000)
         host: Option<String>,
         /// Friendly endpoint name for `-e <name>` (default: derived from host)
         #[arg(long)]
@@ -1395,7 +1395,7 @@ async fn handle_cli_local_add(
     let raw_host = host.ok_or_else(|| {
         anyhow::anyhow!(
             "Missing <host-or-url> (or pass --ssh <user@host> --remote-port <port>). \
-             Example: cricket local add https://winpc-ts.tailnet.ts.net"
+             Example: cricket local add https://gpu-box.tailnet.ts.net"
         )
     })?;
     let ep_name = match name {
@@ -2646,7 +2646,7 @@ mod tests {
             "cricket",
             "local",
             "add",
-            "https://winpc-ts.tailnet.ts.net",
+            "https://gpu-box.tailnet.ts.net",
             "--name",
             "home-gpu",
         ])
@@ -2656,7 +2656,7 @@ mod tests {
             Some(CliCommand::Local {
                 tailscale: false,
                 action: Some(LocalCliAction::Add {
-                    host: Some("https://winpc-ts.tailnet.ts.net".to_string()),
+                    host: Some("https://gpu-box.tailnet.ts.net".to_string()),
                     name: Some("home-gpu".to_string()),
                     provider: None,
                     model: None,
@@ -2684,7 +2684,7 @@ mod tests {
         ep_cfg.endpoints.insert(
             "home-gpu".to_string(),
             config::EndpointProfile {
-                url: Some("https://winpc-ts.tailnet.ts.net".to_string()),
+                url: Some("https://gpu-box.tailnet.ts.net".to_string()),
                 provider: "llamacpp".to_string(),
                 model: Some("qwen3-coder-30b".to_string()),
                 light_model: None,
@@ -2700,7 +2700,7 @@ mod tests {
         assert_eq!(eff_ep.model, "qwen3-coder-30b");
         assert_eq!(
             eff_ep.api_url.as_deref(),
-            Some("https://winpc-ts.tailnet.ts.net/v1/chat/completions")
+            Some("https://gpu-box.tailnet.ts.net/v1/chat/completions")
         );
         assert_eq!(eff_ep.num_ctx, Some(32_768));
 

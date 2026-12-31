@@ -1,7 +1,7 @@
 {
   "id": "add_quiet_flag",
   "name": "Add a CLI flag and document it",
-  "prompt": "Add a `--quiet` boolean flag to the CLI in src/main.rs that suppresses the per-turn receipt (equivalent to --receipt off). Document it in the README's command line options block. The crate must still build.",
+  "prompt": "Add a `--quiet` boolean flag to the CLI in src/main.rs that suppresses the per-turn receipt (equivalent to --receipt off). Document it in the command line options block in docs/USAGE.md. The crate must still build.",
   "graders": [
     {
       "type": "shell",
@@ -9,7 +9,7 @@
     },
     {
       "type": "shell",
-      "cmd": "./evals/graders/has_pattern.sh README.md '\\-\\-quiet'"
+      "cmd": "./evals/graders/has_pattern.sh docs/USAGE.md '\\-\\-quiet'"
     },
     {
       "type": "shell",
