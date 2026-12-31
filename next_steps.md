@@ -38,12 +38,14 @@ scores 48/48.
 
 5. **Completion check from the request:** when a turn changes code and no test covers it,
    the verify gate only proves that the file runs, and the receipt still says
-   `verified`. With MiniCPM5, 24 of 27 first answers to Exercism exercises were marked
+   `verified`. With MiniCPM5, 29 of 34 first answers to Exercism exercises were marked
    `verified`, and all of them failed the exercise's tests. Planned behaviour:
-   - When the request states expected results (examples, or pasted test failures), have
-     the main model write a test from the request alone, in a fresh context that contains
-     neither the solution nor the conversation that produced it, so that a
+   - When the request states expected results (rules, examples, or pasted test failures),
+     have the main model write a test from the request alone, in a fresh context that
+     contains neither the solution nor the conversation that produced it, so that a
      misreading in the code is not copied into the test.
+   - The test must cover each stated rule with inputs of its own, not only the request's
+     examples: of six wrong answers that broke a stated rule, four passed every example.
    - Run that test. A failure goes back to the model once per change, like a failing
      project test; the turn does not end as `verified` while it fails.
    - The generated test can be wrong too: show it on the receipt as its own kind of
@@ -52,7 +54,14 @@ scores 48/48.
    - Measure Cricket with and without it on the same exercises, then on another
      language and another model.
 
-6. **Other providers and terminals:**
+6. **Summaries lost to thinking:** `summarize` in `agent.rs` allows 512 tokens. A model
+   that thinks first can spend them all before writing anything; the empty summary is
+   dropped without a warning, the context stays as large as it was, and the next step
+   tries again. With MiniCPM5, at least 28 of 37 summaries that reached the limit were
+   lost, in 14 of 64 attempts. Leave room for thinking or turn it off for this call,
+   warn when a summary is empty, and do not retry on every step.
+
+7. **Other providers and terminals:**
    - Run the baseline on OpenRouter, Ollama, and `llama-server`.
    - Manually exercise the full-screen TUI in real terminal emulators (Kitty,
      Ghostty, WezTerm, Konsole, Alacritty, tmux) for Kitty image alignment,

@@ -10,6 +10,7 @@ Minimal eval suite for Cricket. Each task runs in a fresh disposable copy of the
 - `run.sh` / `runner.py` - shell entrypoint and Python standard-library runner.
 - `BASELINE.md` - the standard measure: how to run it, its rules, and the current scores per model.
 - `hard/` - harder tasks, each a small project with tests the agent never sees (see "Hard tasks").
+- `polyglot.py` - the same model with Cricket and with mini-swe-agent, on public exercises (see "Polyglot exercises").
 - `test_hard_tasks.py` - checks offline that each hard task rejects wrong fixes and accepts the right one.
 - `test_runner.py` - offline regression test using fake agent and grader executables.
 
@@ -117,6 +118,27 @@ small model is prone to. They are scored apart from the standard 16.
 Each task has `<id>.json` and `<id>/`: `project/` (the workspace), `check.py` and the
 hidden tests, `solution/` (passes) and `near_miss/` (a plausible fix that must fail).
 `python3 -m unittest evals.test_hard_tasks` checks all of that without a model.
+
+## Polyglot exercises
+
+`polyglot.py` gives one local model the 34 Python exercises of Aider's polyglot
+benchmark, once in Cricket and once in mini-swe-agent, which offers little more than a
+shell. Its purpose is to show where Cricket loses time or accepts wrong work, so read
+the logs in `OUT/logs/` as well as the totals. Each agent gets two attempts of ten
+minutes; the second sees the test errors. Agents run in `bwrap` with 2 GB of memory and
+no network but the model server; the tests stay hidden. It needs Linux with
+user namespaces, a systemd user session, and `socat`. The script's docstring describes the
+folder it expects and its commands.
+
+MiniCPM5-15B-A2.5B (Q4_K_M, one pass, Cricket at `53a005f`):
+
+| Agent | Solved at the first attempt | Solved within two | Attempts out of time | Minutes |
+|-------|------|------|------|------|
+| Cricket | 0 of 34 | 16 of 34 | 12 | 303 |
+| mini-swe-agent | 5 of 34 | 11 of 34 | 19 | 441 |
+
+One pass is too little to call either agent better. Many first attempts fail on names or
+messages that only the hidden tests reveal.
 
 ## Adding tasks
 Create a new JSON file in `evals/tasks/`. Keep tasks small and deterministic (based on existing codebase). Avoid network calls. Put planted bugs and fixtures in `setup/reset_task.py` so they are reviewed with the task.
